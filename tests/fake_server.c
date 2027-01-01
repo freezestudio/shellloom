@@ -407,6 +407,12 @@ static void handle(int fd, const char *req, size_t reqlen) {
     } else if (strcmp(g_scenario, "deepseek_reasoning_once") == 0) {
         if (g_count == 1) responses_deepseek_reasoning_once(fd);
         else responses_final(fd, "Reasoning round trip done.");
+    } else if (strcmp(g_scenario, "env_once") == 0) {
+        if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"echo me=$ME secret=$SECRET_TOKEN added=$ADDED\\\"}");
+        else responses_final(fd, "Env checked.");
+    } else if (strcmp(g_scenario, "silent_progress") == 0) {
+        if (g_count <= 5) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
+        else responses_final(fd, "Progress done.");
     } else if (strcmp(g_scenario, "final_only") == 0) {
         if (anth) anth_final(fd, "Anthropic reply."); else if (chat) chat_final(fd, "Chat reply."); else responses_final(fd, "Responses reply.");
     } else {

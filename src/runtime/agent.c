@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <math.h>
 #include <pwd.h>
 #include <regex.h>
@@ -31,6 +32,8 @@
 #define USAGE_LIMIT_CODE "subscription_sharing_usage_limit_exceeded"
 
 static int regex_search_a(const char *pattern, const char *text, int icase);
+static void hooks_event_simple(Agent *a, const char *event, const char *status, const char *summary);
+static int item_role_is(const Json *it, const char *role);
 
 volatile sig_atomic_t sl_cancel = 0;
 static volatile sig_atomic_t g_child_pgid = 0;
@@ -382,6 +385,7 @@ int agent_start(Agent *a) {
         (void)locked;
         agent_repair_tool_pairs(a);
     }
+    hooks_event_simple(a, "on_session_start", NULL, NULL);
     return resumed;
 }
 
@@ -616,6 +620,7 @@ void agent_load_transcript_if_edited(Agent *a, const char *when) {
     j_obj_set_num(f, "bytes_after", (double)raw_len);
     if (t0 > 0) j_obj_set_num(f, "tokens_before", (double)t0);
     if (t1 >= 0) j_obj_set_num(f, "tokens_after_est", (double)t1);
+    if (a->cb.context_edit) a->cb.context_edit(f, a->cb.ud);
     agent_journal(a, "transcript_edit", f);
     j_free(old_items);
     j_free(tail);
@@ -946,6 +951,547 @@ static int parse_timeout(Json *args, long def) {
     return (int)def;
 }
 
+/* ------------------------------------------------------------------ 本地图片冻结与请求展开 */
+
+static const char *image_mime_from_bytes(const unsigned char *d, size_t n) {
+    if (n >= 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') return "image/png";
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return "image/jpeg";
+    if (n >= 6 && (memcmp(d, "GIF87a", 6) == 0 || memcmp(d, "GIF89a", 6) == 0)) return "image/gif";
+    if (n >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) return "image/webp";
+    return "";
+}
+
+static int is_hex_string(const char *s, size_t n) {
+    if (!s || strlen(s) != n) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static char *percent_decode_dup(const char *s) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (const char *p = s; *p; p++) {
+        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char hex[3] = {p[1], p[2], 0};
+            sb_addch(&sb, (char)strtol(hex, NULL, 16));
+            p += 2;
+        } else sb_addch(&sb, *p);
+    }
+    return sb_detach(&sb);
+}
+
+static int path_within_root(const char *root, const char *path) {
+    char rbuf[PATH_MAX], pbuf[PATH_MAX];
+    if (!realpath(root, rbuf) || !realpath(path, pbuf)) return 0;
+    size_t rl = strlen(rbuf);
+    if (rl == 0) return 0;
+    if (strcmp(rbuf, pbuf) == 0) return 1;
+    if (strncmp(pbuf, rbuf, rl) != 0) return 0;
+    return pbuf[rl] == '/';
+}
+
+static char *local_image_path(const char *raw, const char *workdir) {
+    if (!raw || !*raw) return NULL;
+    if (strncmp(raw, "file:", 5) == 0) {
+        const char *p = raw + 5;
+        if (strncmp(p, "//", 2) == 0) {
+            p += 2;
+            if (strncmp(p, "localhost/", 10) == 0) p += 9;
+            else if (*p != '/') {
+                /* 只接受空主机名或 localhost */
+                const char *slash = strchr(p, '/');
+                if (!slash || strncmp(p, "localhost", 9) != 0 || slash != p + 9) return NULL;
+                p = slash;
+            }
+        }
+        if (*p != '/') return NULL;
+        return percent_decode_dup(p);
+    }
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home && *home) return xasprintf("%s%s", home, raw + 1);
+    }
+    if (raw[0] == '/') return xstrdup(raw);
+    return path_join(workdir, raw);
+}
+
+/* 返回 shellloom-image:<sha256>（malloc）或错误说明（malloc，以 ! 开头不强制）。 */
+static char *freeze_local_image(Agent *a, const char *raw, char **err) {
+    *err = NULL;
+    const char *workdir = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : "/app";
+    char *path = local_image_path(raw, workdir);
+    if (!path) { *err = xstrdup("not a local image path."); return NULL; }
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        *err = xstrdup("image does not exist or is not a regular file.");
+        free(path);
+        return NULL;
+    }
+    long limit = 20000000;
+    if (a->cfg.image_max_bytes > 0 && a->cfg.image_max_bytes < limit) limit = a->cfg.image_max_bytes;
+    if (st.st_size <= 0 || st.st_size > limit) {
+        *err = xstrdup("image is too large.");
+        free(path);
+        return NULL;
+    }
+    int allowed = path_within_root(workdir, path);
+    char *tmpdir = getenv("TMPDIR") && *getenv("TMPDIR") ? xstrdup(getenv("TMPDIR")) : xstrdup("/tmp");
+    if (!allowed && path_within_root(tmpdir, path)) allowed = 1;
+    if (!allowed && strcmp(tmpdir, "/tmp") != 0 && path_within_root("/tmp", path)) allowed = 1;
+    char *sess_images = path_join(a->root, "images");
+    if (!allowed && path_within_root(sess_images, path)) allowed = 1;
+    free(sess_images);
+    free(tmpdir);
+    if (!allowed) {
+        *err = xstrdup("image is outside the working, attachment and temporary directories.");
+        free(path);
+        return NULL;
+    }
+    size_t len = 0;
+    char *data = read_file(path, &len);
+    free(path);
+    if (!data) { *err = xstrdup("could not read image."); return NULL; }
+    const char *mime = image_mime_from_bytes((const unsigned char *)data, len);
+    if (!*mime) {
+        *err = xstrdup("not a supported PNG, JPEG, GIF or WEBP image.");
+        free(data);
+        return NULL;
+    }
+    char hex[65];
+    sha256_hex(data, len, hex);
+    char *blob_dir = path_join(a->root, "image-blobs");
+    mkdir_p(blob_dir, 0700);
+    char *target = path_join(blob_dir, hex);
+    if (!file_exists(target)) write_file_atomic(target, data, len, 0600);
+    free(target);
+    free(blob_dir);
+    free(data);
+    return xasprintf("shellloom-image:%s", hex);
+}
+
+static char *part_local_image_ref(const Json *part) {
+    if (!part || part->type != J_OBJ) return NULL;
+    const char *t = j_get_str(part, "type");
+    if (!t) return NULL;
+    if (strcmp(t, "input_image") == 0 || strcmp(t, "image_url") == 0) {
+        Json *raw = j_get(part, "image_url");
+        if (raw && raw->type == J_STR) return xstrdup(raw->u.str);
+        if (raw && raw->type == J_OBJ) {
+            const char *u = j_get_str(raw, "url");
+            if (u) return xstrdup(u);
+        }
+        return NULL;
+    }
+    if (strcmp(t, "image") == 0) {
+        Json *src = j_get(part, "source");
+        if (src && src->type == J_OBJ) {
+            const char *st = j_get_str(src, "type");
+            const char *u = j_get_str(src, "url");
+            if (st && strcmp(st, "url") == 0 && u) return xstrdup(u);
+            if (st && strcmp(st, "base64") == 0) return NULL;
+        }
+        const char *p = j_get_str(part, "path");
+        if (p) return xstrdup(p);
+    }
+    return NULL;
+}
+
+static void part_set_image_ref(Json *part, const char *ref) {
+    const char *t = j_get_str(part, "type");
+    if (t && strcmp(t, "image") == 0) {
+        j_obj_del(part, "source");
+        j_obj_del(part, "path");
+        j_obj_set_str(part, "type", "input_image");
+        j_obj_set_str(part, "image_url", ref);
+        return;
+    }
+    Json *raw = j_get(part, "image_url");
+    if (raw && raw->type == J_OBJ) {
+        j_obj_set_str((Json *)raw, "url", ref);
+    } else {
+        j_obj_set_str(part, "image_url", ref);
+    }
+}
+
+static Json *capture_content_images(Agent *a, const Json *content, int *changed) {
+    if (!content || content->type != J_ARR) return j_dup(content);
+    Json *out = j_arr();
+    for (size_t i = 0; i < j_len(content); i++) {
+        Json *part = j_arr_get(content, i);
+        if (!part || part->type != J_OBJ) { j_arr_push(out, j_dup(part)); continue; }
+        char *ref = part_local_image_ref(part);
+        if (!ref) { j_arr_push(out, j_dup(part)); continue; }
+        if (strncmp(ref, "data:", 5) == 0 || strncmp(ref, "http://", 7) == 0 || strncmp(ref, "https://", 8) == 0 ||
+            strncmp(ref, "shellloom-image:", 16) == 0) {
+            free(ref);
+            j_arr_push(out, j_dup(part));
+            continue;
+        }
+        char *err = NULL;
+        char *blob = freeze_local_image(a, ref, &err);
+        free(ref);
+        if (blob) {
+            Json *np = j_dup(part);
+            part_set_image_ref(np, blob);
+            j_arr_push(out, np);
+            free(blob);
+            *changed = 1;
+        } else {
+            Json *note = j_obj();
+            j_obj_set_str(note, "type", "input_text");
+            char *msg = xasprintf("[harness] image not sent: %s", err ? err : "could not read image.");
+            j_obj_set_str(note, "text", msg);
+            free(msg);
+            free(err);
+            j_arr_push(out, note);
+            *changed = 1;
+        }
+    }
+    return out;
+}
+
+static void agent_capture_images(Agent *a, int *changed) {
+    *changed = 0;
+    for (size_t i = 0; i < j_len(a->items); i++) {
+        Json *it = j_arr_get(a->items, i);
+        if (!it || it->type != J_OBJ || !item_role_is(it, "user")) continue;
+        Json *content = j_get(it, "content");
+        if (!content || content->type != J_ARR) continue;
+        int c = 0;
+        Json *new_content = capture_content_images(a, content, &c);
+        if (c) {
+            j_obj_set(it, "content", new_content);
+            *changed = 1;
+        } else j_free(new_content);
+    }
+}
+
+static char *base64_encode(const unsigned char *data, size_t len) {
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_len = ((len + 2) / 3) * 4;
+    char *out = xmalloc(out_len + 1);
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned v = (unsigned)data[i] << 16;
+        if (i + 1 < len) v |= (unsigned)data[i + 1] << 8;
+        if (i + 2 < len) v |= data[i + 2];
+        out[o++] = b64[(v >> 18) & 63];
+        out[o++] = b64[(v >> 12) & 63];
+        out[o++] = (i + 1 < len) ? b64[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < len) ? b64[v & 63] : '=';
+    }
+    out[o] = '\0';
+    return out;
+}
+
+static Json *expand_image_refs(Agent *a, const Json *v) {
+    if (!v) return j_null();
+    if (v->type == J_OBJ) {
+        const char *t = j_get_str(v, "type");
+        int is_image = t && (strcmp(t, "input_image") == 0 || strcmp(t, "image_url") == 0 || strcmp(t, "image") == 0);
+        if (is_image) {
+            char *ref = part_local_image_ref(v);
+            if (ref && strncmp(ref, "shellloom-image:", 16) == 0) {
+                const char *hex = ref + 16;
+                if (is_hex_string(hex, 64)) {
+                    char *p = path_join(a->root, "image-blobs");
+                    char *f = path_join(p, hex);
+                    free(p);
+                    size_t len = 0;
+                    char *data = read_file(f, &len);
+                    free(f);
+                    if (data) {
+                        const char *mime = image_mime_from_bytes((const unsigned char *)data, len);
+                        char *b64 = base64_encode((const unsigned char *)data, len);
+                        char *url = xasprintf("data:%s;base64,%s", mime, b64);
+                        Json *np = j_dup(v);
+                        part_set_image_ref(np, url);
+                        free(url); free(b64); free(data); free(ref);
+                        return np;
+                    }
+                }
+                Json *note = j_obj();
+                j_obj_set_str(note, "type", "input_text");
+                j_obj_set_str(note, "text", "[harness] image not sent: attachment blob is missing.");
+                free(ref);
+                return note;
+            }
+            free(ref);
+        }
+        Json *out = j_obj();
+        for (size_t i = 0; i < v->u.obj.len; i++) {
+            j_obj_set(out, v->u.obj.mem[i].key, expand_image_refs(a, v->u.obj.mem[i].val));
+        }
+        return out;
+    }
+    if (v->type == J_ARR) {
+        Json *out = j_arr();
+        for (size_t i = 0; i < v->u.arr.len; i++) j_arr_push(out, expand_image_refs(a, v->u.arr.items[i]));
+        return out;
+    }
+    return j_dup(v);
+}
+
+/* ------------------------------------------------------------------ 子进程环境策略与 hooks */
+
+static char *upper_dup(const char *s) {
+    char *out = xstrdup(s ? s : "");
+    for (char *p = out; *p; p++) *p = (char)toupper((unsigned char)*p);
+    return out;
+}
+
+static int env_name_in_core(const char *name) {
+    static const char *const core[] = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL",
+                                       "TERM", "TMPDIR", "USER", "TZ", "SHELLLOOM_HOME", "SHELLLOOM_SESSION", NULL};
+    for (int i = 0; core[i]; i++) if (strcmp(name, core[i]) == 0) return 1;
+    return 0;
+}
+
+static int env_name_matches_any(const char *name, const Json *patterns) {
+    if (!patterns || patterns->type != J_ARR) return 0;
+    char *uname = upper_dup(name);
+    int hit = 0;
+    for (size_t i = 0; i < j_len(patterns); i++) {
+        Json *v = j_arr_get(patterns, i);
+        if (!v || v->type != J_STR || !v->u.str || !v->u.str[0]) continue;
+        char *pat = upper_dup(v->u.str);
+        if (fnmatch(pat, uname, 0) == 0) hit = 1;
+        free(pat);
+        if (hit) break;
+    }
+    free(uname);
+    return hit;
+}
+
+static void json_value_dup_str(const Json *v, char *buf, size_t n) {
+    buf[0] = '\0';
+    if (!v) return;
+    if (v->type == J_STR) snprintf(buf, n, "%s", v->u.str ? v->u.str : "");
+    else if (v->type == J_NUM) snprintf(buf, n, "%.15g", v->u.num);
+    else if (v->type == J_BOOL) snprintf(buf, n, "%s", v->u.b ? "true" : "false");
+}
+
+/* 在 fork 后的子进程里执行：按 shell_environment_policy 构造环境，再设置 SHELLLOOM_SESSION。 */
+static void child_apply_env_policy(const Json *policy, const char *session_root) {
+    if (!policy || policy->type != J_OBJ || j_len(policy) == 0) {
+        setenv("SHELLLOOM_SESSION", session_root, 1);
+        return;
+    }
+    const char *inherit = j_get_str(policy, "inherit");
+    int none = inherit && strcasecmp(inherit, "none") == 0;
+    int core = inherit && strcasecmp(inherit, "core") == 0;
+    int ignore_defaults = j_get_bool(policy, "ignore_default_excludes", 1);
+    Json *excludes = j_get(policy, "exclude");
+    Json *include_only = j_get(policy, "include_only");
+    int has_only = include_only && include_only->type == J_ARR && j_len(include_only) > 0;
+    static const char *const default_excludes[] = {"*KEY*", "*SECRET*", "*TOKEN*", NULL};
+
+    char **keep = NULL;
+    size_t nkeep = 0, cap = 0;
+    extern char **environ;
+    for (char **e = environ; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        char *name = xstrndup(*e, (size_t)(eq - *e));
+        int ok = 1;
+        if (none) ok = 0;
+        else if (core && !env_name_in_core(name)) ok = 0;
+        if (ok && !ignore_defaults) {
+            char *uname = upper_dup(name);
+            for (int i = 0; default_excludes[i]; i++) {
+                if (fnmatch(default_excludes[i], uname, 0) == 0) { ok = 0; break; }
+            }
+            free(uname);
+        }
+        if (ok && env_name_matches_any(name, excludes)) ok = 0;
+        if (ok && has_only && !env_name_matches_any(name, include_only)) ok = 0;
+        if (ok) {
+            if (nkeep == cap) {
+                cap = cap ? cap * 2 : 32;
+                keep = xrealloc(keep, cap * sizeof(char *));
+            }
+            keep[nkeep++] = xstrdup(*e);
+        }
+        free(name);
+    }
+    clearenv();
+    for (size_t i = 0; i < nkeep; i++) {
+        putenv(keep[i]);
+    }
+    free(keep);
+    Json *set = j_get(policy, "set");
+    if (set && set->type == J_OBJ) {
+        for (size_t i = 0; i < set->u.obj.len; i++) {
+            const char *key = set->u.obj.mem[i].key;
+            Json *v = set->u.obj.mem[i].val;
+            if (!key || !*key || !v || v->type == J_NULL) continue;
+            char val[1024];
+            json_value_dup_str(v, val, sizeof(val));
+            setenv(key, val, 1);
+        }
+    }
+    setenv("SHELLLOOM_SESSION", session_root, 1);
+}
+
+static char *read_fd_limited(int fd, size_t limit) {
+    if (lseek(fd, 0, SEEK_SET) < 0) return xstrdup("");
+    char *buf = xmalloc(limit + 1);
+    size_t off = 0;
+    while (off < limit) {
+        ssize_t n = read(fd, buf + off, limit - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    buf[off] = '\0';
+    return buf;
+}
+
+/* 执行一条 user hook；stdin 传 JSON，返回退出码/-1（启动失败/超时）。payload 必需。 */
+static int hooks_run_one(Agent *a, const char *command, double timeout_s, const Json *payload,
+                         int *timed_out, char **out_text, char **err_text) {
+    *timed_out = 0;
+    if (out_text) *out_text = NULL;
+    if (err_text) *err_text = NULL;
+    FILE *in = tmpfile();
+    FILE *out = tmpfile();
+    FILE *err = tmpfile();
+    if (!in || !out || !err) {
+        if (in) fclose(in);
+        if (out) fclose(out);
+        if (err) fclose(err);
+        return -1;
+    }
+    char *line = j_stringify_compact(payload);
+    if (line) {
+        fputs(line, in);
+        fputc('\n', in);
+        free(line);
+    }
+    fflush(in);
+    rewind(in);
+    const char *cwd = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : a->root;
+    pid_t pid = fork();
+    if (pid < 0) {
+        fclose(in); fclose(out); fclose(err);
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (dup2(fileno(in), STDIN_FILENO) < 0 || dup2(fileno(out), STDOUT_FILENO) < 0 ||
+            dup2(fileno(err), STDERR_FILENO) < 0) _exit(127);
+        if (fileno(in) > 2) close(fileno(in));
+        if (fileno(out) > 2) close(fileno(out));
+        if (fileno(err) > 2) close(fileno(err));
+        if (chdir(cwd) != 0) { /* hook 仍可在原目录运行，但尽量切到 workdir */ }
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    int prev_pgid = g_child_pgid;
+    if (prev_pgid == 0) g_child_pgid = pid;
+    double deadline = mono_now() + (timeout_s > 0 ? timeout_s : 15.0);
+    int status = 0, rc = -1;
+    while (1) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+            break;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        if (mono_now() >= deadline) {
+            *timed_out = 1;
+            kill(-pid, SIGTERM);
+            usleep(100000);
+            kill(-pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            rc = -1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (g_child_pgid == pid) g_child_pgid = prev_pgid;
+    if (out_text) *out_text = read_fd_limited(fileno(out), 65536);
+    if (err_text) *err_text = read_fd_limited(fileno(err), 65536);
+    fclose(in);
+    fclose(out);
+    fclose(err);
+    return rc;
+}
+
+/* 运行 settings 中 hooks[event] 的所有命令。blocking 时返回拒绝原因（malloc，可为 NULL）。 */
+static char *hooks_run_event(Agent *a, const char *event, const Json *fields, int blocking) {
+    Json *settings = settings_read();
+    Json *hooks = j_get(settings, "hooks");
+    Json *list = (hooks && hooks->type == J_OBJ) ? j_get(hooks, event) : NULL;
+    if (!list) { j_free(settings); return NULL; }
+    Json *payload = j_obj();
+    j_obj_set_str(payload, "event", event);
+    j_obj_set_str(payload, "session", path_basename(a->root));
+    j_obj_set_str(payload, "cwd", a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : a->root);
+    if (fields && fields->type == J_OBJ) {
+        for (size_t i = 0; i < fields->u.obj.len; i++) {
+            j_obj_set(payload, fields->u.obj.mem[i].key, j_dup(fields->u.obj.mem[i].val));
+        }
+    }
+    size_t nentries = (list->type == J_ARR) ? j_len(list) : 1;
+    char *blocked_reason = NULL;
+    for (size_t i = 0; i < nentries && !blocked_reason; i++) {
+        Json *entry = (list->type == J_ARR) ? j_arr_get(list, i) : list;
+        const char *command = NULL;
+        double timeout_s = 15.0;
+        if (entry && entry->type == J_STR) command = entry->u.str;
+        else if (entry && entry->type == J_OBJ) {
+            command = j_get_str(entry, "command");
+            Json *tv = j_get(entry, "timeout_s");
+            if (tv && tv->type == J_NUM) timeout_s = tv->u.num;
+            else if (tv && tv->type == J_STR) timeout_s = atof(tv->u.str);
+        }
+        if (!command || !*command) continue;
+        if (timeout_s < 1) timeout_s = 1;
+        if (timeout_s > 120) timeout_s = 120;
+        int timed_out = 0;
+        char *out_text = NULL, *err_text = NULL;
+        int rc = hooks_run_one(a, command, timeout_s, payload, &timed_out, &out_text, &err_text);
+        if (blocking && (timed_out || rc != 0)) {
+            char *trimmed_err = err_text ? trim_dup(err_text) : xstrdup("");
+            char *trimmed_out = out_text ? trim_dup(out_text) : xstrdup("");
+            const char *reason = trimmed_err[0] ? trimmed_err : trimmed_out;
+            if (timed_out) blocked_reason = xasprintf("hook timed out after %.1fs", timeout_s);
+            else if (reason && *reason) blocked_reason = utf8_truncate_dup(reason, 1000);
+            else blocked_reason = xasprintf("hook exited with status %d", rc);
+            free(trimmed_err);
+            free(trimmed_out);
+        }
+        free(out_text);
+        free(err_text);
+    }
+    j_free(payload);
+    j_free(settings);
+    return blocked_reason;
+}
+
+static void hooks_event_simple(Agent *a, const char *event, const char *status, const char *summary) {
+    Json *f = j_obj();
+    if (status) j_obj_set_str(f, "status", status);
+    if (summary) j_obj_set_str(f, "summary", summary);
+    char *reason = hooks_run_event(a, event, f, 0);
+    free(reason);
+    j_free(f);
+}
+
+void agent_session_end(Agent *a) {
+    if (!a || !a->state_loaded) return;
+    hooks_event_simple(a, "on_session_end", NULL, NULL);
+}
+
 /* 返回 malloc 的结果文本；*cancelled 置 1 表示被用户取消（此时返回 NULL）。 */
 static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     *cancelled = 0;
@@ -961,6 +1507,17 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     if (timeout < 1 || timeout > 86400) timeout = 120;
     const char *cwd = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : "/app";
     mkdir_p(cwd, 0755);
+    {
+        Json *hf = j_obj();
+        j_obj_set_str(hf, "command", cmd);
+        char *blocked = hooks_run_event(a, "pre_bash", hf, 1);
+        j_free(hf);
+        if (blocked) {
+            char *res = xasprintf("bash: blocked by hook: %s", blocked);
+            free(blocked);
+            return res;
+        }
+    }
     char *outfile = xasprintf("%s/t%03ld_c%d.txt", a->out_dir, meta_long(a->meta, "turn"), k);
     char *prefix = xasprintf("$ %s\n", cmd);
     double t1 = mono_now();
@@ -990,7 +1547,8 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
             dprintf(STDERR_FILENO, "bash: could not change to workdir %s: %s\n", cwd, strerror(errno));
             _exit(127);
         }
-        setenv("SHELLLOOM_SESSION", a->root, 1);
+        child_apply_env_policy(a->cfg.shell_environment_policy, a->root);
+        for (int f = 3; f < 1024; f++) close(f);
         execlp("bash", "bash", "-lc", cmd, (char *)NULL);
         dprintf(STDERR_FILENO, "bash: could not run bash: %s\n", strerror(errno));
         _exit(127);
@@ -1037,6 +1595,15 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
         return NULL;
     }
     double dur = mono_now() - t1;
+    {
+        Json *hf = j_obj();
+        j_obj_set_str(hf, "command", cmd);
+        j_obj_set_num(hf, "exit_code", (double)rc);
+        j_obj_set_num(hf, "duration_s", round_n(dur, 10.0));
+        char *reason = hooks_run_event(a, "post_bash", hf, 0);
+        free(reason);
+        j_free(hf);
+    }
     char *raw_out = read_command_output(outfile, cmd);
     meta_add(a->meta, "bash_calls", 1);
     Json *jf = j_obj();
@@ -1149,7 +1716,9 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
         err.retry_after = -1;
         http_set_cancel_check(cancel_check);
         a->got_text_delta = 0;
-        int rc = provider_send(&a->cfg, a->prompt, a->items, tools, session_id, token, on_delta_cb, a, reply, &err);
+        Json *wire_items = expand_image_refs(a, a->items);
+        int rc = provider_send(&a->cfg, a->prompt, wire_items, tools, session_id, token, on_delta_cb, a, reply, &err);
+        j_free(wire_items);
         if (rc == 0) {
             if (!a->got_text_delta && reply->reply && *reply->reply && a->cb.delta) {
                 a->cb.delta("text", reply->reply, a->cb.ud);
@@ -1305,6 +1874,8 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
     long max_turns = a->cfg.max_turns;
     long start_turn = meta_long(a->meta, "turn");
     int empty_replies = 0;
+    int progress_silent = 0, progress_sent = 0;
+    double progress_since = mono_now();
     while (1) {
         if (max_turns > 0 && meta_long(a->meta, "turn") - start_turn >= max_turns) {
             *status_out = xstrdup("stopped_max_turns");
@@ -1318,7 +1889,29 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
             return 0;
         }
         agent_load_transcript_if_edited(a, "before the call");
+        {
+            int imgs_changed = 0;
+            agent_capture_images(a, &imgs_changed);
+            if (imgs_changed) {
+                agent_save_transcript(a, 0);
+                agent_save_meta(a);
+            }
+        }
         flush_notes(a);
+        if (a->cfg.progress_updates && progress_silent > 0 && progress_sent < 3 &&
+            (progress_silent >= 5 || mono_now() - progress_since >= 60.0)) {
+            append_note(a, "[harness] The user hasn't heard from you in a while. As you continue, keep them updated "
+                           "when there's something to tell: a finding, a change of plan, or a blocker. One short "
+                           "sentence is enough; don't narrate internal deliberation or invent progress. If work "
+                           "remains, include the update with your next tool call in the same response.");
+            progress_sent++;
+            progress_silent = 0;
+            progress_since = mono_now();
+            Json *pf = j_obj();
+            j_obj_set_num(pf, "count", (double)progress_sent);
+            agent_journal(a, "progress_reminder", pf);
+            agent_save_transcript(a, 0);
+        }
         meta_add(a->meta, "turn", 1);
         if (a->cb.model_call) a->cb.model_call(meta_long(a->meta, "turn"), a->cb.ud);
         a->step_len = a->saved_len;
@@ -1517,6 +2110,15 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
             continue;
         }
         empty_replies = 0;
+        if (a->cfg.progress_updates) {
+            if (reply.reply && has_non_space(reply.reply)) {
+                progress_silent = 0;
+                progress_sent = 0;
+                progress_since = mono_now();
+            } else {
+                progress_silent++;
+            }
+        }
         for (size_t i = 0; i < j_len(reply.append_items); i++) {
             append_item(a, j_dup(j_arr_get(reply.append_items, i)));
         }
@@ -1703,6 +2305,14 @@ int agent_submit(Agent *a, const char *text, int interactive, char **status_out,
         agent_journal(a, "turn_end", f);
     }
     agent_save_meta(a);
+    {
+        Json *hf = j_obj();
+        j_obj_set_str(hf, "status", status);
+        j_obj_set_str(hf, "summary", summary);
+        char *reason = hooks_run_event(a, "post_turn", hf, 0);
+        free(reason);
+        j_free(hf);
+    }
     if (locked_here) agent_unlock_session(a);
     *status_out = status;
     *summary_out = summary;
@@ -1769,6 +2379,14 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
     int rc = 0;
     if (strcmp(status, "error") == 0 || strcmp(status, "stopped_usage_limit") == 0) rc = 1;
     else if (strcmp(status, "cancelled") == 0) rc = 130;
+    {
+        Json *hf = j_obj();
+        j_obj_set_str(hf, "status", status);
+        j_obj_set_str(hf, "summary", summary);
+        char *reason = hooks_run_event(a, "post_turn", hf, 0);
+        free(reason);
+        j_free(hf);
+    }
     if (status_out) *status_out = status; else free(status);
     if (summary_out) *summary_out = summary; else free(summary);
     agent_unlock_session(a);

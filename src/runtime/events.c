@@ -23,9 +23,6 @@ static void emit(Json *obj) {
     free(line);
 }
 
-static double turn_of(const Agent *a) {
-    return j_get_num(a->meta, "turn", 0);
-}
 
 static void on_session_start(int resumed, void *ud) {
     EventStream *ev = ud;
@@ -34,61 +31,61 @@ static void on_session_start(int resumed, void *ud) {
     session_read_info(a->root, &info);
     Json *o = j_obj();
     j_obj_set_str(o, "type", "session");
-    j_obj_set_str(o, "session_id", info.id ? info.id : "");
-    j_obj_set_str(o, "session_dir", a->root);
+    j_obj_set_num(o, "schema", 1);
+    j_obj_set_str(o, "id", info.id ? info.id : "");
+    j_obj_set_str(o, "path", a->root);
+    j_obj_set_str(o, "version", SL_VERSION);
+    j_obj_set_bool(o, "resumed", resumed ? 1 : 0);
     j_obj_set_str(o, "cwd", (a->cfg.workdir && *a->cfg.workdir) ? a->cfg.workdir : (info.cwd ? info.cwd : ""));
     j_obj_set_str(o, "created", info.created ? info.created : "");
     j_obj_set_str(o, "model", a->cfg.model ? a->cfg.model : "");
     j_obj_set_str(o, "provider", a->cfg.provider ? a->cfg.provider : "");
     j_obj_set_str(o, "api_base", a->cfg.api_base ? a->cfg.api_base : "");
-    j_obj_set_bool(o, "resumed", resumed ? 1 : 0);
     j_obj_set_bool(o, "interactive", 0);
     session_info_free(&info);
     emit(o);
 }
 
 static void on_model_call(long turn, void *ud) {
-    EventStream *ev = ud;
-    (void)ev;
+    (void)ud;
     Json *o = j_obj();
-    j_obj_set_str(o, "type", "turn_start");
+    j_obj_set_str(o, "type", "model_call");
     j_obj_set_num(o, "turn", (double)turn);
     emit(o);
 }
 
 static void on_delta(const char *kind, const char *text, void *ud) {
-    EventStream *ev = ud;
+    (void)ud;
     if (!text) return;
-    const char *type = "text_delta";
-    if (kind && strcmp(kind, "reasoning") == 0) type = "reasoning_delta";
+    const char *type = "text";
+    if (kind && strcmp(kind, "reasoning") == 0) type = "reasoning";
     else if (kind && *kind && strcmp(kind, "text") != 0) return;
     if (!*text) return;
     Json *o = j_obj();
     j_obj_set_str(o, "type", type);
-    j_obj_set_num(o, "turn", turn_of(ev->a));
-    j_obj_set_str(o, "text", text);
+    j_obj_set_str(o, "delta", text);
     emit(o);
 }
 
 static void on_tool_start(const char *name, const Json *args, const char *output_path, void *ud) {
     EventStream *ev = ud;
+    (void)ev;
     Json *o = j_obj();
-    j_obj_set_str(o, "type", "tool_call");
-    j_obj_set_num(o, "turn", turn_of(ev->a));
+    j_obj_set_str(o, "type", "tool_start");
     j_obj_set_str(o, "name", name ? name : "");
-    j_obj_set(o, "arguments", args ? j_dup(args) : j_obj());
+    j_obj_set(o, "args", args ? j_dup(args) : j_obj());
     if (output_path && *output_path) j_obj_set_str(o, "output_path", output_path);
     emit(o);
 }
 
 static void on_tool_end(const char *name, const Json *args, const char *result, void *ud) {
+    (void)args;
     EventStream *ev = ud;
+    (void)ev;
     Json *o = j_obj();
-    j_obj_set_str(o, "type", "tool_result");
-    j_obj_set_num(o, "turn", turn_of(ev->a));
+    j_obj_set_str(o, "type", "tool_end");
     j_obj_set_str(o, "name", name ? name : "");
-    j_obj_set(o, "arguments", args ? j_dup(args) : j_obj());
-    j_obj_set_str(o, "output", result ? result : "");
+    j_obj_set_str(o, "result", result ? result : "");
     emit(o);
 }
 
@@ -125,6 +122,19 @@ static void on_usage(long turn, const Json *meta, void *ud) {
     emit(o);
 }
 
+static void on_context_edit(const Json *fields, void *ud) {
+    EventStream *ev = ud;
+    (void)ev;
+    Json *o = j_obj();
+    j_obj_set_str(o, "type", "context_edit");
+    if (fields && fields->type == J_OBJ) {
+        for (size_t i = 0; i < fields->u.obj.len; i++) {
+            j_obj_set(o, fields->u.obj.mem[i].key, j_dup(fields->u.obj.mem[i].val));
+        }
+    }
+    emit(o);
+}
+
 EventStream *events_attach(Agent *a) {
     EventStream *ev = xcalloc(1, sizeof(*ev));
     ev->a = a;
@@ -137,6 +147,7 @@ EventStream *events_attach(Agent *a) {
     a->cb.tool_end = on_tool_end;
     a->cb.retry = on_retry;
     a->cb.usage = on_usage;
+    a->cb.context_edit = on_context_edit;
     a->quiet_stderr = 1;
     return ev;
 }
@@ -146,28 +157,33 @@ void events_free(EventStream *ev) {
 }
 
 void events_result(const Agent *a, const char *status, const char *summary, int exit_code) {
+    (void)exit_code;
     Json *o = j_obj();
     j_obj_set_str(o, "type", "result");
-    if (a) {
-        SessionInfo info;
-        session_read_info(a->root, &info);
-        j_obj_set_str(o, "session_id", info.id ? info.id : "");
-        j_obj_set_str(o, "session_dir", a->root);
-        session_info_free(&info);
-    }
     j_obj_set_str(o, "status", status ? status : "error");
     j_obj_set_str(o, "summary", summary ? summary : "");
-    j_obj_set_num(o, "exit_code", (double)exit_code);
     if (a) {
         const Json *meta = a->meta;
-        j_obj_set_num(o, "turns", j_get_num(meta, "turn", 0));
-        j_obj_set_num(o, "model_calls", j_get_num(meta, "model_calls", 0));
-        j_obj_set_num(o, "tool_calls", j_get_num(meta, "tool_calls", 0));
-        j_obj_set_num(o, "bash_calls", j_get_num(meta, "bash_calls", 0));
-        add_usage_fields(o, meta);
-        double t0 = j_get_num(meta, "t0", 0);
-        double elapsed = t0 > 0 ? now_ts() - t0 : 0;
-        j_obj_set_num(o, "duration_s", elapsed > 0 ? round(elapsed * 1000.0) / 1000.0 : 0);
+        j_obj_set_str(o, "session", a->root);
+        j_obj_set_str(o, "model", a->cfg.model ? a->cfg.model : "");
+        Json *u = j_obj();
+        j_obj_set_num(u, "model_calls", j_get_num(meta, "model_calls", 0));
+        j_obj_set_num(u, "tool_calls", j_get_num(meta, "tool_calls", 0));
+        j_obj_set_num(u, "input_tokens", j_get_num(meta, "input_tokens", 0));
+        j_obj_set_num(u, "cached_tokens", j_get_num(meta, "cached_tokens", 0));
+        j_obj_set_num(u, "cache_write_tokens", j_get_num(meta, "cache_write_tokens", 0));
+        j_obj_set_num(u, "output_tokens", j_get_num(meta, "output_tokens", 0));
+        j_obj_set_num(u, "cost_usd", j_get_num(meta, "cost_usd", 0));
+        j_obj_set(o, "usage", u);
     }
+    emit(o);
+}
+
+void events_result_error(const char *summary, const char *error_code) {
+    Json *o = j_obj();
+    j_obj_set_str(o, "type", "result");
+    j_obj_set_str(o, "status", "error");
+    j_obj_set_str(o, "summary", summary ? summary : "");
+    if (error_code && *error_code) j_obj_set_str(o, "error_code", error_code);
     emit(o);
 }

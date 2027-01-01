@@ -11,5 +11,6 @@ EventStream *events_attach(Agent *a);
 void events_free(EventStream *ev);
 /* 输出最终 result 事件；a 可为 NULL（例如尚未创建会话就失败）。 */
 void events_result(const Agent *a, const char *status, const char *summary, int exit_code);
+void events_result_error(const char *summary, const char *error_code);
 
 #endif

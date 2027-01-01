@@ -121,6 +121,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 ## 6. 流式与非流式
 
 - 新建会话固定把 `stream` 设为 true；会话 `config.json` 中可改成 false 使用一次性 JSON 响应（假服务与测试覆盖了两种路径，真实服务建议保持流式）。
+- 含本地路径的用户图片会在发送前冻结到会话 `image-blobs/`（校验 PNG/JPEG/GIF/WebP、路径范围与 `image_max_bytes`），transcript 保存短引用 `shellloom-image:<sha256>`，实际请求时再展开为 data URL；fork 会连同 blob 复制。
 - 流式请求的空闲超时由 `stream_idle_timeout_ms` 控制（默认 300000ms）；HTTP 层把每个数据块交给 SSE 解析器，解析器缓冲不完整的行并逐行分发 `event:` / `data:`。
 - 流提前结束、没有终止标记或流内 `error` 事件会被标记为 `interrupted` / `stream_failure`，交给上层决定是否重试。
 

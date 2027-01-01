@@ -459,6 +459,119 @@ check_eq "$RC" "0" "parallel anthropic exit code"
 check_has "$(req_chunk 1 "$REQLOG")" '"tool_choice":{"type":"auto","disable_parallel_tool_use":true}' "anthropic disables parallel tool use"
 stop_server
 
+# ------------------------------------------------------------------ 15e. shell_environment_policy
+new_case envpolicy env_once
+printf '%s\n' '{"shell_environment_policy":{"inherit":"all","ignore_default_excludes":false,"set":{"ADDED":"yes"}}}' > "$HOME_DIR/config.json"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy ME=visible SECRET_TOKEN=hidden SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY -p "check env" \
+    > "$CASE/stdout" 2> "$CASE/stderr" )
+RC=$?
+check_eq "$RC" "0" "env policy exit code"
+check_file_eq "$CASE/stdout" "Env checked." "env policy stdout"
+check_file_has "$(sd)/transcript.json" 'me=visible secret= added=yes' "env policy filters secret and applies set"
+check_file_not_has "$(sd)/transcript.json" 'hidden' "secret value removed from child env"
+stop_server
+
+# ------------------------------------------------------------------ 15f. progress_updates reminders
+new_case progress silent_progress
+printf '{"progress_updates": true}\n' > "$HOME_DIR/config.json"
+run_resp "work silently"
+check_eq "$RC" "0" "progress reminder exit code"
+check_file_eq "$CASE/stdout" "Progress done." "progress reminder stdout"
+check_file_has "$(sd)/transcript.json" "The user hasn't heard from you in a while" "progress reminder appended to transcript"
+check_file_has "$(sd)/log/journal.jsonl" '"kind":"progress_reminder"' "progress reminder journal"
+check_eq "$(req_count "$REQLOG")" "6" "progress reminder run made six requests"
+check_has "$(req_chunk 6 "$REQLOG")" "The user hasn't heard from you in a while" "progress reminder sent to model"
+stop_server
+
+# ------------------------------------------------------------------ 15g. user hooks
+new_case hooks_block basic
+mkdir -p "$CASE/hooks"
+cat > "$CASE/hooks/pre.sh" <<EOF
+#!/bin/sh
+cat > "$CASE/pre_payload.json"
+printf 'blocked by policy\n' >&2
+exit 1
+EOF
+cat > "$CASE/hooks/events.sh" <<EOF
+#!/bin/sh
+cat >> "$CASE/hook_events.jsonl"
+EOF
+cat > "$HOME_DIR/config.json" <<EOF
+{"hooks":{"on_session_start":["sh '$CASE/hooks/events.sh'"],"pre_bash":[{"command":"sh '$CASE/hooks/pre.sh'","timeout_s":5}],"post_bash":["sh '$CASE/hooks/events.sh'"],"post_turn":["sh '$CASE/hooks/events.sh'"]}}
+EOF
+run_resp "Create proof.txt"
+check_eq "$RC" "0" "blocking hook exit code"
+check_file_eq "$CASE/stdout" "All done. Created proof.txt." "blocking hook stdout"
+check_file_has "$(sd)/transcript.json" 'bash: blocked by hook: blocked by policy' "blocking hook reason sent to model"
+if [ ! -e "$WORK/proof.txt" ]; then t_ok; else t_fail "blocked hook command ran"; fi
+check_file_has "$CASE/pre_payload.json" '"event":"pre_bash"' "pre_bash payload event"
+check_file_has "$CASE/pre_payload.json" '"command":"echo hello > proof.txt && cat proof.txt"' "pre_bash payload command"
+check_file_has "$CASE/pre_payload.json" '"session":"' "pre_bash payload session"
+check_file_has "$CASE/hook_events.jsonl" '"event":"on_session_start"' "on_session_start hook ran"
+check_file_has "$CASE/hook_events.jsonl" '"event":"post_turn"' "post_turn hook ran"
+check_file_not_has "$CASE/hook_events.jsonl" '"event":"post_bash"' "blocked command skips post_bash"
+stop_server
+
+new_case hooks_allow basic
+mkdir -p "$CASE/hooks"
+cat > "$CASE/hooks/events.sh" <<EOF
+#!/bin/sh
+cat >> "$CASE/hook_events.jsonl"
+EOF
+cat > "$HOME_DIR/config.json" <<EOF
+{"hooks":{"pre_bash":["sh '$CASE/hooks/events.sh'"],"post_bash":["sh '$CASE/hooks/events.sh'"],"post_turn":["sh '$CASE/hooks/events.sh'"]}}
+EOF
+run_resp "Create proof.txt"
+check_eq "$RC" "0" "allowed hook exit code"
+check_file_eq "$WORK/proof.txt" "hello" "allowed hook command ran"
+check_file_has "$CASE/hook_events.jsonl" '"event":"pre_bash"' "allowed pre_bash hook ran"
+check_file_has "$CASE/hook_events.jsonl" '"event":"post_bash"' "post_bash hook ran"
+check_file_has "$CASE/hook_events.jsonl" '"exit_code":0' "post_bash payload exit_code"
+check_file_has "$CASE/hook_events.jsonl" '"event":"post_turn"' "allowed post_turn hook ran"
+stop_server
+
+# ------------------------------------------------------------------ 15h. 本地图片冻结与发送
+new_case local_image final_only
+mkdir -p "$CASE/sess"
+printf 'You are a coding agent. transcript={transcript_path} image={image_part}\n' > "$CASE/sess/prompt.md"
+cat > "$CASE/sess/config.json" <<EOF
+{"provider":"openai-responses","model":"fake-model","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":true,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"context_window":500000,"parallel_tool_calls":true,"image_max_bytes":4000000}
+EOF
+printf 'look at the image\n' > "$CASE/sess/task.md"
+printf '\211PNG\r\n\032\nPNGDATA' > "$WORK/pic.png"
+cat > "$CASE/sess/transcript.json" <<'EOF'
+{"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"pic.png"}]}]}
+EOF
+printf '\n' >> "$CASE/sess/transcript.json"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "local image exit code"
+check_file_eq "$CASE/stdout" "Responses reply." "local image stdout"
+check_file_has "$CASE/sess/transcript.json" '"image_url": "shellloom-image:' "local image frozen in transcript"
+check_file_not_has "$CASE/sess/transcript.json" '"pic.png"' "local path replaced in transcript"
+check_has "$(req_chunk 1 "$REQLOG")" '"type":"input_image","image_url":"data:image/png;base64,' "frozen image expanded for request"
+BLOBS=$(ls "$CASE/sess/image-blobs" 2>/dev/null | wc -l | tr -d ' ')
+check_eq "$BLOBS" "1" "frozen image blob saved"
+stop_server
+
+new_case local_image_big final_only
+mkdir -p "$CASE/sess"
+printf 'You are a coding agent. transcript={transcript_path} image={image_part}\n' > "$CASE/sess/prompt.md"
+cat > "$CASE/sess/config.json" <<EOF
+{"provider":"openai-responses","model":"fake-model","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":true,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"context_window":500000,"parallel_tool_calls":true,"image_max_bytes":4}
+EOF
+printf 'look\n' > "$CASE/sess/task.md"
+printf '\211PNG\r\n\032\nPNGDATA' > "$WORK/pic.png"
+cat > "$CASE/sess/transcript.json" <<'EOF'
+{"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"pic.png"}]}]}
+EOF
+printf '\n' >> "$CASE/sess/transcript.json"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "oversize image exit code"
+check_file_has "$CASE/sess/transcript.json" '[harness] image not sent: image is too large.' "oversize image replaced with note"
+check_not_has "$(req_chunk 1 "$REQLOG")" 'data:image/png' "oversize image not sent"
+stop_server
+
 # ------------------------------------------------------------------ 16. 采纳手工编辑的 transcript
 new_case edit basic
 run_resp "first task"
@@ -713,20 +826,19 @@ run_resp "Create proof.txt" --json
 check_eq "$RC" "0" "json events exit code"
 JSONOUT="$CASE/stdout"
 check_eq "$(grep -vc '^{' "$JSONOUT")" "0" "json stdout is one object per line"
-check_file_has "$JSONOUT" '"type":"session"' "json session event"
+check_file_has "$JSONOUT" '"type":"session","schema":1,"id":"' "json session event"
+check_file_has "$JSONOUT" '"version":"0.1.0"' "json session version"
 check_file_has "$JSONOUT" '"model":"fake-model"' "json session model"
 check_file_has "$JSONOUT" '"resumed":false' "json session resumed flag"
-check_file_has "$JSONOUT" '"type":"turn_start","turn":1' "json turn_start event"
-check_file_has "$JSONOUT" '"type":"text_delta","turn":1,"text":"I will create the file."' "json text delta event"
+check_file_has "$JSONOUT" '"type":"model_call","turn":1' "json model_call event"
+check_file_has "$JSONOUT" '"type":"text","delta":"I will create the file."' "json text delta event"
 check_file_has "$JSONOUT" '"type":"usage","turn":1,"context_tokens":100,"input_tokens":100,"cached_tokens":20' "json usage event"
-check_file_has "$JSONOUT" '"type":"tool_call","turn":1,"name":"bash","arguments":{"command":"echo hello > proof.txt && cat proof.txt","timeout_s":10}' "json tool_call event"
-check_file_has "$JSONOUT" '"output_path":"'"$(sd)"'/log/outputs/t001_c1.txt"' "json tool_call output path"
-check_file_has "$JSONOUT" '"type":"tool_result","turn":1,"name":"bash"' "json tool_result event"
-check_file_has "$JSONOUT" '"output":"hello\n[exit 0, ' "json tool_result carries output"
-check_file_has "$JSONOUT" '"type":"result"' "json result event"
-check_file_has "$JSONOUT" '"status":"done","summary":"All done. Created proof.txt.","exit_code":0' "json result fields"
-check_file_has "$JSONOUT" '"turns":2,"model_calls":2,"tool_calls":1,"bash_calls":1' "json result counters"
-check_file_has "$JSONOUT" '"input_tokens":250,"cached_tokens":50' "json result totals"
+check_file_has "$JSONOUT" '"type":"tool_start","name":"bash","args":{"command":"echo hello > proof.txt && cat proof.txt","timeout_s":10}' "json tool_start event"
+check_file_has "$JSONOUT" '"output_path":"'"$(sd)"'/log/outputs/t001_c1.txt"' "json tool_start output path"
+check_file_has "$JSONOUT" '"type":"tool_end","name":"bash"' "json tool_end event"
+check_file_has "$JSONOUT" '"result":"hello\n[exit 0, ' "json tool_end carries result"
+check_file_has "$JSONOUT" '"type":"result","status":"done","summary":"All done. Created proof.txt.","session":"' "json result fields"
+check_file_has "$JSONOUT" '"model":"fake-model","usage":{"model_calls":2,"tool_calls":1,"input_tokens":250,"cached_tokens":50' "json result usage"
 check_file_eq "$CASE/stderr" "" "json mode keeps stderr clean"
 check_file_has "$(sd)/log/result.md" '# done' "json mode still writes result.md"
 stop_server
@@ -745,7 +857,7 @@ check_eq "$RC" "1" "json error exit code"
 check_eq "$(grep -vc '^{' "$CASE/stdout")" "0" "json error stdout is one object per line"
 check_file_has "$CASE/stdout" '"type":"result"' "json error result event"
 check_file_has "$CASE/stdout" '"status":"error"' "json error status"
-check_file_has "$CASE/stdout" '"exit_code":1' "json error exit_code"
+check_file_has "$CASE/stdout" '"model":"fake-model","usage":' "json error result usage"
 stop_server
 
 new_case json_container final_only
@@ -759,7 +871,8 @@ printf 'say hello\n' > "$CASE/sess/task.md"
 check_eq "$?" "0" "json container exit code"
 check_eq "$(grep -vc '^{' "$CASE/stdout")" "0" "json container stdout is one object per line"
 check_file_has "$CASE/stdout" '"type":"session"' "json container session event"
-check_file_has "$CASE/stdout" '"type":"result","session_id"' "json container result event"
+check_file_has "$CASE/stdout" '"type":"result","status":"done"' "json container result event"
+check_file_has "$CASE/stdout" '"session":"'"$CASE"'/sess"' "json container result session"
 check_file_has "$CASE/stdout" '"status":"done"' "json container status"
 check_file_eq "$CASE/stderr" "" "json container keeps stderr clean"
 stop_server
@@ -804,8 +917,8 @@ new_bare_case json_bad_container
 RC=$?
 check_eq "$RC" "1" "missing SHELLLOOM_SESSION exit code"
 check_file_eq "$CASE/stderr" "" "missing SHELLLOOM_SESSION keeps stderr clean in json mode"
-check_file_has "$CASE/stdout" '"type":"result"' "missing SHELLLOOM_SESSION emits result event"
-check_file_has "$CASE/stdout" '"status":"error"' "missing SHELLLOOM_SESSION result status"
+check_file_has "$CASE/stdout" '"type":"result","status":"error"' "missing SHELLLOOM_SESSION emits result event"
+check_file_has "$CASE/stdout" '"error_code":"invalid_session"' "missing SHELLLOOM_SESSION error code"
 check_file_has "$CASE/stdout" 'not a session directory' "missing SHELLLOOM_SESSION result summary"
 if [ ! -e "$CASE/missing" ]; then t_ok; else t_fail "missing SHELLLOOM_SESSION directory was created"; fi
 mkdir -p "$CASE/empty_sess"
@@ -823,8 +936,8 @@ new_bare_case json_early_model
 RC=$?
 check_eq "$RC" "1" "json missing model exit code"
 check_file_eq "$CASE/stderr" "" "json missing model keeps stderr clean"
-check_file_has "$CASE/stdout" '"type":"result"' "json missing model emits result event"
-check_file_has "$CASE/stdout" '"status":"error"' "json missing model result status"
+check_file_has "$CASE/stdout" '"type":"result","status":"error"' "json missing model emits result event"
+check_file_has "$CASE/stdout" '"error_code":"missing_model"' "json missing model error code"
 check_file_has "$CASE/stdout" 'needs a model' "json missing model result summary"
 
 new_case repl_model final_only

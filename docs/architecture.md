@@ -38,9 +38,9 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 |---|---|---|
 | CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
 | TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
-| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、bash 工具、预算/停止条件、重试与退避、会话锁、计量 |
+| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
-| 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件：挂接 `AgentCallbacks`，输出 `session`/`turn_start`/`text_delta`/`reasoning_delta`/`usage`/`tool_call`/`tool_result`/`retry`/`result` |
+| 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类 |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
@@ -71,7 +71,7 @@ main()
  └─ 写 log/result.md，打印最终回复（stdout）与过程（stderr）
 ```
 
-交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件，并关闭 stderr 日志。续跑与容器模式在 `agent_start()` 之前挂接事件流，因此 `session` 事件带有 `resumed` 标记和最终生效的模型；无界面运行中的错误（缺少模型、无效 `SHELLLOOM_SESSION`、续跑找不到会话等）也只输出 `result` 事件而不写 stderr（CLI 参数用法错误仍返回 2 并打印到 stderr）。
+交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`context_edit`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件（`schema: 1`），并关闭 stderr 日志。续跑与容器模式在 `agent_start()` 之前挂接事件流，因此 `session` 事件带有 `resumed` 标记和最终生效的模型；无界面运行中的错误（缺少模型、无效 `SHELLLOOM_SESSION`、续跑找不到会话等）也只输出 `result` 事件而不写 stderr（CLI 参数用法错误仍返回 2 并打印到 stderr），启动错误的 `result` 带 `error_code`。
 
 ## 5. Transcript 的规范格式
 
@@ -89,7 +89,7 @@ main()
 
 ## 6. 上下文编辑协议
 
-- 每次模型调用前 `agent_load_transcript_if_edited()` 读取文件并与内存中的 SHA-256 比较；变化即解析 `{"items": [...]}`。
+- 每次模型调用前 `agent_load_transcript_if_edited()` 读取文件并与内存中的 SHA-256 比较；变化即解析 `{"items": [...]}`；本地图片引用经 `image_max_bytes`/路径范围/格式校验后冻结到 `image-blobs/`。
 - 解析失败：保留旧 transcript，并在下一条消息里告诉模型“编辑无法加载”；请求仍可继续。
 - 回合中途编辑：当前回合已经产生的尾部条目会被保留（避免丢掉工具调用/结果），若编辑只是在末尾追加图片消息则按“查看图片”处理。
 - 每次被 API 接受的 transcript 会保存到 `.state/transcript.last_good.json`。若 API 拒绝带编辑的请求（例如引用了不存在的工具调用），框架回退到这份快照并在上下文中说明原因。

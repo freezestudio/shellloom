@@ -334,5 +334,6 @@ int repl_run(Agent *a, const char *initial_message) {
         ui.at_line_start = 1;
     }
     le_clear_history();
+    agent_session_end(a);
     return exit_code;
 }

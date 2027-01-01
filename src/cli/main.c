@@ -484,19 +484,19 @@ static void apply_overrides_agent(Agent *a, const Json *ov) {
     if (changed) agent_save_config(a);
 }
 
-static int headless_fail(int json_mode, const char *message, int code) {
-    if (json_mode) events_result(NULL, "error", message, code);
+static int headless_fail_code(int json_mode, const char *message, int code, const char *error_code) {
+    if (json_mode) events_result_error(message, error_code);
     else fprintf(stderr, "%s\n", message);
     return code;
 }
 
 static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, int json_mode) {
     if (!task || !*task) {
-        return headless_fail(json_mode, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.", 1);
+        return headless_fail_code(json_mode, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.", 1, "empty_task");
     }
     char *dir = session_create(cwd, 0, cfgjson);
     if (!dir) {
-        return headless_fail(json_mode, "Could not create a session directory.", 1);
+        return headless_fail_code(json_mode, "Could not create a session directory.", 1, "session_create");
     }
     Config check;
     memset(&check, 0, sizeof(check));
@@ -505,7 +505,7 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
     char *problem = agent_credentials_problem(&check);
     config_free(&check);
     if (problem) {
-        int rc = headless_fail(json_mode, problem, 1);
+        int rc = headless_fail_code(json_mode, problem, 1, "credentials");
         free(problem);
         rm_rf(dir);
         free(dir);
@@ -732,7 +732,7 @@ int main(int argc, char **argv) {
         free(cfg_path);
         free(task_path);
         if (problem) {
-            int rc = headless_fail(json_mode, problem, 1);
+            int rc = headless_fail_code(json_mode, problem, 1, "invalid_session");
             free(problem);
             free(cwd);
             return rc;
@@ -770,7 +770,7 @@ int main(int argc, char **argv) {
             selected = session_resolve(resume_id, &matches);
             if (!selected) {
                 char *msg = xasprintf("No single session matches '%s' (see `shellloom sessions --all`).", resume_id);
-                if (has_print && json_mode) headless_fail(1, msg, 1);
+                if (has_print && json_mode) headless_fail_code(1, msg, 1, matches > 1 ? "session_not_unique" : "session_not_found");
                 else fprintf(stderr, "%s\n", msg);
                 free(msg);
                 free(cwd); return 1;
@@ -779,7 +779,7 @@ int main(int argc, char **argv) {
             selected = session_for_cwd(cwd, has_print ? 0 : 1);
             if (!selected) {
                 const char *msg = "No earlier session in this directory to resume.";
-                if (has_print && json_mode) headless_fail(1, msg, 1);
+                if (has_print && json_mode) headless_fail_code(1, msg, 1, "session_not_found");
                 else fprintf(stderr, "%s\n", msg);
                 free(cwd); return 1;
             }
@@ -794,7 +794,7 @@ int main(int argc, char **argv) {
         char *copy = session_fork(selected);
         if (!copy) {
             char *msg = xasprintf("Could not fork %s", selected);
-            if (has_print && json_mode) headless_fail(1, msg, 1);
+            if (has_print && json_mode) headless_fail_code(1, msg, 1, "session_fork");
             else fprintf(stderr, "%s\n", msg);
             free(msg);
             free(selected); free(cwd); return 1;
@@ -829,7 +829,7 @@ int main(int argc, char **argv) {
         if (!j_get_str(cfgjson, "model")) {
             const char *msg = "A chat-completions session needs a model: pass --model NAME (for example "
                               "`shellloom --provider openai-chat --api-base URL --api-key-env VAR --model MODEL -p TASK`).";
-            headless_fail(json_mode, msg, 1);
+            headless_fail_code(json_mode, msg, 1, "missing_model");
             j_free(cfgjson); j_free(settings); free(headless_task); free(cwd); j_free(ov); free(pos);
             return 1;
         }

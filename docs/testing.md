@@ -10,7 +10,7 @@
 | 端到端测试 | `tests/run_tests.sh` | `./tests/run_tests.sh` | 为每个用例创建临时 `HOME` 与工作目录，启动 `tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
 | PTY 测试 | `tests/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里验证行编辑（退格、历史、Ctrl-C/Ctrl-U、斜杠命令） |
 
-`make test` 依次构建并运行以上全部测试；`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**102 项单元检查、367 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 366 项）。
+`make test` 依次构建并运行以上全部测试；`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**102 项单元检查、402 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 401 项）。
 
 ## 2. 假模型服务 `tests/fake_server`
 
@@ -52,6 +52,8 @@ curl -sN -X POST http://127.0.0.1:18765/v1/responses \
 | `long_command` | 执行 `sleep 30`，用于验证取消与信号处理 |
 | `reasoning_once` | 第一次返回推理块，第二次最终回复 |
 | `deepseek_reasoning_once` | 第一次返回 DeepSeek 风格纯文本 reasoning 与工具调用（支持 SSE 与 `--json` 非流式），第二次最终回复 |
+| `env_once` | 第一次用 bash 打印环境变量验证 `shell_environment_policy`，第二次最终回复 |
+| `silent_progress` | 前 5 次返回无文本的 bash 调用（触发 `progress_updates` 提醒），第 6 次最终回复 |
 
 ## 3. 端到端测试的隔离方式
 
@@ -60,7 +62,7 @@ curl -sN -X POST http://127.0.0.1:18765/v1/responses \
 - 通过环境变量控制重试等待：`SHELLLOOM_RETRY_BASE_MS=2`，测试不必真的等待指数退避。
 - 测试脚本内的辅助函数：`run_resp`（Responses 无界面）、`run_chat`（Chat）、`run_anth`（Anthropic）、`run_pipe`（管道输入交互模式）、`client`（子命令）、`req_chunk N`（取第 N 个请求）等。
 - `tests/run_tests.sh` 以 `set -u` 运行，结束时清理临时目录与假服务进程。
-- 回归用例还覆盖 DeepSeek Responses 预设（`openai-responses` + `https://api.deepseek.com`）、请求省略不兼容字段、流式/非流式纯文本 reasoning 往返与 `reasoning_text` 流事件、`parallel_tool_calls=false` 在 Responses/Chat/Anthropic 三种协议上的映射，以及 `deepseek-flash` / `anthropic/claude-opus-5.5` 模型别名；`--json` 续跑/分叉（`session` 事件、`--model` 覆盖、删除 stderr 噪音）、无界面早期错误（缺少模型、无效 `SHELLLOOM_SESSION`）只输出 `result`、续跑保留会话 `api_base`、UTF-8 会话标题截断、`/model` 的 `api_switch` journal 字段等真实运行中发现的问题。
+- 回归用例还覆盖 `--json` `schema: 1` 事件流与 `error_code`、`shell_environment_policy` 过滤、`progress_updates` 静默提醒、用户 hooks 拦截/放行/post_turn、本地图片冻结/展开与 `image_max_bytes`、DeepSeek Responses 预设（`openai-responses` + `https://api.deepseek.com`）、请求省略不兼容字段、流式/非流式纯文本 reasoning 往返与 `reasoning_text` 流事件、`parallel_tool_calls=false` 在 Responses/Chat/Anthropic 三种协议上的映射，以及 `deepseek-flash` / `anthropic/claude-opus-5.5` 模型别名；`--json` 续跑/分叉（`session` 事件、`--model` 覆盖、删除 stderr 噪音）、无界面早期错误（缺少模型、无效 `SHELLLOOM_SESSION`）只输出 `result`、续跑保留会话 `api_base`、UTF-8 会话标题截断、`/model` 的 `api_switch` journal 字段等真实运行中发现的问题。
 
 ## 4. 增加一项测试
 

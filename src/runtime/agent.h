@@ -20,6 +20,7 @@ typedef struct {
     void (*tool_end)(const char *name, const Json *args, const char *result, void *ud);
     void (*retry)(const char *reason, double wait_s, int attempt, int max_attempts, void *ud);
     void (*usage)(long turn, const Json *meta, void *ud);
+    void (*context_edit)(const Json *fields, void *ud);
     void *ud;
 } AgentCallbacks;
 
@@ -92,5 +93,7 @@ void agent_add_note(Agent *a, const char *text);
 void agent_log(Agent *a, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* 切换后重新加载 prompt.md */
 void agent_reload_prompt(Agent *a);
+/* 交互界面离开会话时触发 on_session_end hook。 */
+void agent_session_end(Agent *a);
 
 #endif
