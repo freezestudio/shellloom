@@ -84,6 +84,22 @@ static void responses_final(int fd, const char *text) {
     sse_data(fd, NULL, ev);
 }
 
+static void responses_malformed_tool(int fd) {
+    if (!g_stream) {
+        send_json(fd, 200, NULL,
+                  "{\"id\":\"resp_bad\",\"model\":\"fake-model\",\"status\":\"completed\","
+                  "\"output\":[{\"type\":\"function_call\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}");
+        return;
+    }
+    sse_start(fd);
+    sse_data(fd, "response.output_item.done",
+             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\"}}");
+    sse_data(fd, "response.completed",
+             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bad\",\"model\":\"fake-model\","
+             "\"status\":\"completed\",\"output\":[{\"type\":\"function_call\"}],"
+             "\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}");
+}
+
 static void responses_tool_once(int fd) {
     char ev[4096];
     if (!g_stream) {
@@ -393,6 +409,8 @@ static void handle(int fd, const char *req, size_t reqlen) {
     } else if (strcmp(g_scenario, "empty_once") == 0) {
         if (g_count == 1) responses_empty_once(fd);
         else responses_final(fd, "Recovered from empty reply.");
+    } else if (strcmp(g_scenario, "malformed_tool") == 0) {
+        responses_malformed_tool(fd);
     } else if (strcmp(g_scenario, "retry_429") == 0) {
         if (g_count == 1) send_json(fd, 429, "Retry-After: 0\r\n", "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}");
         else responses_final(fd, "Retried and done.");

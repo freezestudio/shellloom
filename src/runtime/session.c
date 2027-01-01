@@ -8,9 +8,11 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -278,11 +280,24 @@ int session_trash(const char *dir) {
         free(root);
         return -1;
     }
+    /* 会话被另一个进程持锁运行时拒绝删除，避免把正在写入的目录移走。返回 -2 表示被占用。 */
+    char *lockpath = path_join(dir, ".state/lock");
+    int lock_fd = open(lockpath, O_RDWR);
+    free(lockpath);
+    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        close(lock_fd);
+        free(root);
+        return -2;
+    }
     char *trash = path_join(root, ".trash");
     mkdir_p(trash, 0700);
     char *dst = path_join(trash, path_basename(dir));
     int rc = rename(dir, dst);
     if (rc != 0) rc = rm_rf(dir);
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
+    }
     free(trash); free(dst); free(root);
     return rc;
 }

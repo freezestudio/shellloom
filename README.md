@@ -262,7 +262,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   120 项单元检查
-  run_tests.sh  530 项端到端检查
+  run_tests.sh  544 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -280,7 +280,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；530 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 529 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；544 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 543 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；

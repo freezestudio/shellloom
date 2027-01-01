@@ -922,6 +922,23 @@ check_file_has "$(sd)/log/result.md" '# cancelled' "interrupt result status"
 if pgrep -f '^sleep 30$' >/dev/null 2>&1; then t_fail "child sleep process survived interrupt"; else t_ok; fi
 stop_server
 
+# ------------------------------------------------------------------ 24b. 正在运行的会话拒绝被删除
+new_case delete_locked long_command
+( cd "$WORK" && exec env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY -p "sleep locked" ) \
+    > "$CASE/stdout" 2> "$CASE/stderr.agent" &
+DPID=$!
+sleep 1.0
+SD="$(sd)"
+DID="$(basename "$SD")"
+client sessions delete "$DID"
+check_ne "$RC" "0" "delete active session refused"
+check_has "$(cat "$CASE/stderr")" "in use" "delete active session explains lock"
+check_exists "$SD/transcript.json" "active session not moved to trash"
+kill -INT "$DPID" 2>/dev/null
+wait "$DPID" 2>/dev/null
+stop_server
+
 # ------------------------------------------------------------------ 25. --json 事件流
 new_case json_events basic
 run_resp "Create proof.txt" --json
@@ -1135,6 +1152,9 @@ printf 'old' > "$HOME_DIR/sessions/.trash/old-session/data"
 printf 'new' > "$HOME_DIR/sessions/.trash/new-session/data"
 printf 'trace' > "$HOME_DIR/trace/ghost/data"
 touch -t 202001010000 "$HOME_DIR/sessions/.trash/old-session"
+client gc --days nope
+check_ne "$RC" "0" "gc rejects invalid days"
+check_exists "$HOME_DIR/sessions/.trash/new-session" "gc invalid days deletes nothing"
 client gc --days 30 --dry-run
 check_eq "$RC" "0" "gc dry-run exit code"
 check_has "$(cat "$CASE/stdout")" "would remove trash" "gc dry-run reports trash"
@@ -1147,6 +1167,28 @@ if [ ! -e "$HOME_DIR/sessions/.trash/old-session" ]; then t_ok; else t_fail "gc 
 check_exists "$HOME_DIR/sessions/.trash/new-session" "gc keeps recent trash"
 if [ ! -e "$HOME_DIR/trace/ghost" ]; then t_ok; else t_fail "gc removed orphan trace"; fi
 check_exists "$HOME_DIR/sessions/live-session" "gc keeps live session"
+
+# ------------------------------------------------------------------ 25b2. 畸形工具调用与损坏元数据
+new_case malformed_tool malformed_tool
+run_resp "bad response"
+check_eq "$RC" "1" "malformed function_call ends with error"
+check_eq "$(req_count "$REQLOG")" "3" "malformed function_call does not loop to max_turns"
+check_file_has "$(sd)/.state/meta.json" '"status": "error"' "malformed function_call status error"
+check_file_not_has "$(sd)/transcript.json" '"type": "function_call"' "malformed function_call not appended"
+stop_server
+
+new_bare_case stats_weird
+mkdir -p "$HOME_DIR/sessions/weirdmeta/.state"
+printf '{"provider":"openai-responses","model":"fake-model"}' > "$HOME_DIR/sessions/weirdmeta/config.json"
+printf '{"t0":9999999999,"model_calls":1e308,"input_tokens":1e308,"cached_tokens":1e308,"output_tokens":-5,"cost_known":true,"cost_usd":1e308}' > "$HOME_DIR/sessions/weirdmeta/.state/meta.json"
+client stats --days 1
+check_eq "$RC" "0" "stats tolerates corrupted numeric fields"
+check_not_has "$(cat "$CASE/stdout")" "-9223372036854775808" "stats clamps overflowing token totals"
+check_not_has "$(cat "$CASE/stdout")" "nan" "stats rejects NaN costs"
+client stats --days nope
+check_ne "$RC" "0" "stats rejects invalid days"
+client stats --days -1
+check_ne "$RC" "0" "stats rejects negative days"
 
 # ------------------------------------------------------------------ 25c. sessions show / 用户命令 / 技能 / !command
 new_case sessions_show final_only

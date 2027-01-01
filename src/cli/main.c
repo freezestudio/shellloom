@@ -410,7 +410,13 @@ static int cmd_sessions(int argc, char **argv) {
         if (argc < 2) { fprintf(stderr, "Usage: shellloom sessions delete ID\n"); return 1; }
         char *dir = resolve_session_arg(argv[1]);
         if (!dir) { fprintf(stderr, "No single session matches %s.\n", argv[1]); return 1; }
-        if (session_trash(dir) != 0) {
+        int trc = session_trash(dir);
+        if (trc == -2) {
+            fprintf(stderr, "Session is in use by another shellloom process: %s\n", dir);
+            free(dir);
+            return 1;
+        }
+        if (trc != 0) {
             fprintf(stderr, "Could not delete %s\n", dir);
             free(dir);
             return 1;
@@ -670,6 +676,37 @@ static int cmd_skills(void) {
     return 0;
 }
 
+/* 严格解析 --days：拒绝非数字、NaN/inf 与负数，避免把非法输入当作 0 天清空数据。 */
+static int parse_days_value(const char *s, double *out) {
+    if (!s || !*s) return 0;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (!end || end == s || *end != '\0' || errno == ERANGE) return 0;
+    if (!(v >= 0.0) || v > 1e9) return 0;
+    *out = v;
+    return 1;
+}
+
+static long long meta_ll_clamped(const Json *meta, const char *key) {
+    double d = j_get_num(meta, key, 0);
+    if (!(d > 0)) return 0;
+    if (d > 1e12) d = 1e12;
+    return (long long)d;
+}
+
+static void sat_add_ll(long long *a, long long b) {
+    if (*a > LLONG_MAX - b) *a = LLONG_MAX;
+    else *a += b;
+}
+
+static double meta_cost_clamped(const Json *meta) {
+    double d = j_get_num(meta, "cost_usd", 0);
+    if (!(d > 0)) return 0;
+    if (d > 1e9) d = 1e9;
+    return d;
+}
+
 typedef struct {
     char *model;
     long calls;
@@ -693,9 +730,17 @@ static int cmd_stats(int argc, char **argv) {
     int by_model = 0;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--by-model") == 0) by_model = 1;
-        else if (strcmp(argv[i], "--days") == 0 && i + 1 < argc) days = atof(argv[++i]);
-        else if (starts_with(argv[i], "--days=")) days = atof(argv[i] + 7);
-        else { fprintf(stderr, "stats: unknown option %s\n", argv[i]); return 1; }
+        else if (strcmp(argv[i], "--days") == 0) {
+            if (i + 1 >= argc || !parse_days_value(argv[++i], &days)) {
+                fprintf(stderr, "stats: --days needs a non-negative number\n");
+                return 1;
+            }
+        } else if (starts_with(argv[i], "--days=")) {
+            if (!parse_days_value(argv[i] + 7, &days)) {
+                fprintf(stderr, "stats: --days needs a non-negative number\n");
+                return 1;
+            }
+        } else { fprintf(stderr, "stats: unknown option %s\n", argv[i]); return 1; }
     }
     int ns = 0;
     char **dirs = session_list_all(&ns);
@@ -717,19 +762,23 @@ static int cmd_stats(int argc, char **argv) {
         free(cp);
         const char *model = cfg && cfg->type == J_OBJ ? j_get_str(cfg, "model") : NULL;
         if (!model || !*model) model = "(unknown)";
-        long calls = (long)j_get_num(meta, "model_calls", 0);
-        long long in = (long long)j_get_num(meta, "input_tokens", 0);
-        long long cached = (long long)j_get_num(meta, "cached_tokens", 0);
-        long long out = (long long)j_get_num(meta, "output_tokens", 0);
-        long long reasoning = (long long)j_get_num(meta, "reasoning_tokens", 0);
+        long calls = (long)meta_ll_clamped(meta, "model_calls");
+        long long in = meta_ll_clamped(meta, "input_tokens");
+        long long cached = meta_ll_clamped(meta, "cached_tokens");
+        long long out = meta_ll_clamped(meta, "output_tokens");
+        long long reasoning = meta_ll_clamped(meta, "reasoning_tokens");
         int known = j_get_bool(meta, "cost_known", 1);
-        double cost = known ? j_get_num(meta, "cost_usd", 0) : 0;
+        double cost = known ? meta_cost_clamped(meta) : 0;
         StatRow *a = stats_row(&all, &nall, &call, "total");
-        a->calls += calls; a->input += in; a->cached += cached; a->output += out; a->reasoning += reasoning;
-        a->cost += cost; if (!known) a->cost_known = 0;
+        if (a->calls > LONG_MAX - calls) a->calls = LONG_MAX; else a->calls += calls;
+        sat_add_ll(&a->input, in); sat_add_ll(&a->cached, cached);
+        sat_add_ll(&a->output, out); sat_add_ll(&a->reasoning, reasoning);
+        a->cost += cost; if (a->cost > 1e12) a->cost = 1e12; if (!known) a->cost_known = 0;
         StatRow *b = stats_row(&by, &nbym, &cbym, model);
-        b->calls += calls; b->input += in; b->cached += cached; b->output += out; b->reasoning += reasoning;
-        b->cost += cost; if (!known) b->cost_known = 0;
+        if (b->calls > LONG_MAX - calls) b->calls = LONG_MAX; else b->calls += calls;
+        sat_add_ll(&b->input, in); sat_add_ll(&b->cached, cached);
+        sat_add_ll(&b->output, out); sat_add_ll(&b->reasoning, reasoning);
+        b->cost += cost; if (b->cost > 1e12) b->cost = 1e12; if (!known) b->cost_known = 0;
         shown++;
         j_free(meta);
         j_free(cfg);
@@ -788,9 +837,17 @@ static int cmd_gc(int argc, char **argv) {
     int dry = 0;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) dry = 1;
-        else if (strcmp(argv[i], "--days") == 0 && i + 1 < argc) days = atof(argv[++i]);
-        else if (starts_with(argv[i], "--days=")) days = atof(argv[i] + 7);
-        else { fprintf(stderr, "gc: unknown option %s\n", argv[i]); return 1; }
+        else if (strcmp(argv[i], "--days") == 0) {
+            if (i + 1 >= argc || !parse_days_value(argv[++i], &days)) {
+                fprintf(stderr, "gc: --days needs a non-negative number\n");
+                return 1;
+            }
+        } else if (starts_with(argv[i], "--days=")) {
+            if (!parse_days_value(argv[i] + 7, &days)) {
+                fprintf(stderr, "gc: --days needs a non-negative number\n");
+                return 1;
+            }
+        } else { fprintf(stderr, "gc: unknown option %s\n", argv[i]); return 1; }
     }
     char *home = sl_home();
     char *sessions = path_join(home, "sessions");

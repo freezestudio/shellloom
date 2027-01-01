@@ -1179,16 +1179,27 @@ static void responses_consume(const Json *response, const Config *cfg, ModelRepl
                     sb_add(&text, content->u.str);
                 }
             } else if (t && strcmp(t, "function_call") == 0) {
+                const char *name = j_get_str(it, "name");
+                if (!name || !*name) continue;
+                const char *call_id = j_get_str(it, "call_id");
+                char *gen_id = NULL;
+                if (!call_id || !*call_id) {
+                    char rnd[13];
+                    random_hex(rnd, 6);
+                    gen_id = xasprintf("call_%d_%s", out->ncalls + 1, rnd);
+                    call_id = gen_id;
+                }
                 Json *cp = j_obj();
                 j_obj_set_str(cp, "type", "function_call");
-                static const char *keys[] = {"id", "call_id", "name", "arguments", NULL};
-                for (int k = 0; keys[k]; k++) {
-                    Json *v = j_get(it, keys[k]);
-                    if (v && v->type == J_STR) j_obj_set_str(cp, keys[k], v->u.str);
-                }
-                if (!j_get(cp, "arguments")) j_obj_set_str(cp, "arguments", "{}");
+                Json *idv = j_get(it, "id");
+                if (idv && idv->type == J_STR) j_obj_set_str(cp, "id", idv->u.str);
+                j_obj_set_str(cp, "call_id", call_id);
+                j_obj_set_str(cp, "name", name);
+                const char *args = j_get_str(it, "arguments");
+                j_obj_set_str(cp, "arguments", args && *args ? args : "{}");
                 j_arr_push(out->append_items, cp);
-                add_call(out, j_get_str(it, "call_id"), j_get_str(it, "name"), j_get_str(it, "arguments"), NULL);
+                add_call(out, call_id, name, args, NULL);
+                free(gen_id);
             } else {
                 j_arr_push(out->append_items, j_dup(it));
             }
@@ -2788,9 +2799,10 @@ static void anth_consume(const Json *content, const char *stop_reason, const Jso
             if (!b || b->type != J_OBJ) continue;
             const char *t = j_get_str(b, "type");
             if (!t || strcmp(t, "tool_use") != 0) continue;
+            const char *name = j_get_str(b, "name");
+            if (!name || !*name) continue;
             call_no++;
             const char *id = j_get_str(b, "id");
-            const char *name = j_get_str(b, "name");
             Json *inp = j_get(b, "input");
             char *args = inp ? j_stringify_compact(inp) : xstrdup("{}");
             char *gen = NULL;
