@@ -1,0 +1,92 @@
+/* shellloom — 智能体循环：会话状态、transcript 编辑采纳、bash 工具、计量与模型调用重试。 */
+#ifndef SHELLLOOM_AGENT_H
+#define SHELLLOOM_AGENT_H
+
+#include "config.h"
+#include "json.h"
+#include "provider.h"
+#include "util.h"
+
+#include <signal.h>
+
+typedef struct Agent Agent;
+
+typedef struct {
+    void (*log)(const char *message, void *ud);
+    void (*model_call)(long turn, void *ud);
+    void (*delta)(const char *kind, const char *text, void *ud);
+    void (*tool_start)(const char *name, const Json *args, const char *output_path, void *ud);
+    void (*tool_end)(const char *name, const Json *args, const char *result, void *ud);
+    void (*retry)(const char *reason, double wait_s, int attempt, int max_attempts, void *ud);
+    void *ud;
+} AgentCallbacks;
+
+struct Agent {
+    char *root;
+    char *log_dir;
+    char *state_dir;
+    char *out_dir;
+    Config cfg;
+    char *prompt;
+    Json *items;
+    char transcript_sha[65];
+    long saved_len;
+    long saved_bytes;
+    long step_len;             /* 最近一次模型调用开始时的 saved_len；中途编辑时保留其后的条目 */
+    int edited_pending;
+    Json *edit_tail;
+    long context_est;
+    int has_context_est;
+    StrBuf notes;
+    Json *meta;
+    int state_loaded;
+    int interactive;
+    int log_stderr;
+    char *shell_user;
+    AgentCallbacks cb;
+    int lock_fd;
+    double last_retry_waited;
+    int got_text_delta;
+};
+
+/* 全局取消状态与信号处理 */
+extern volatile sig_atomic_t sl_cancel;
+void agent_reset_cancel(void);
+int agent_cancelled(void);
+void agent_request_cancel(void);
+void agent_install_signal_handlers(void);
+
+Agent *agent_new(const char *session_dir, int interactive);
+void agent_free(Agent *a);
+/* 加载状态/配置/提示词；返回是否恢复了已有会话。 */
+int agent_start(Agent *a);
+/* 恢复会话时修复未配对的工具调用。 */
+int agent_repair_tool_pairs(Agent *a);
+
+/* 无界面运行 task.md；返回进程退出码。status_out 与 summary_out 为 malloc 结果，可为 NULL。 */
+int agent_run_headless(Agent *a, char **status, char **summary);
+/* 在已有（或新建后未运行）的会话上以无界面方式提交一条消息。 */
+int agent_run_headless_message(Agent *a, const char *task, char **status, char **summary);
+/* 提交一条用户消息并运行到回合结束。status: replied / done / error / cancelled / context_full ... */
+int agent_submit(Agent *a, const char *text, int interactive, char **status, char **summary);
+/* 当前回合被中断后的收尾（关闭未完成的工具调用）。 */
+void agent_interrupted(Agent *a);
+/* transcript.json 编辑采纳；when 为 "before the call" / "mid-turn" / "between turns" */
+void agent_load_transcript_if_edited(Agent *a, const char *when);
+void agent_save_transcript(Agent *a, int good);
+void agent_save_meta(Agent *a);
+void agent_save_mid_turn(Agent *a);
+char *agent_status_line(Agent *a);
+char *agent_failure_text(Agent *a, const ProviderError *err);
+/* 凭据检查：返回可为空的可读问题说明（NULL 表示可以继续）。 */
+char *agent_credentials_problem(const Config *cfg);
+/* 交互命令使用：保存修改后的配置到会话目录。 */
+int agent_save_config(Agent *a);
+void agent_journal(Agent *a, const char *kind, Json *fields);
+/* 在下一次模型调用前追加一条 developer 提示（立即进入 transcript）。 */
+void agent_add_note(Agent *a, const char *text);
+void agent_log(Agent *a, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* 切换后重新加载 prompt.md */
+void agent_reload_prompt(Agent *a);
+
+#endif

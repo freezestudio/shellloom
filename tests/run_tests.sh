@@ -1,0 +1,638 @@
+#!/usr/bin/env bash
+# ShellLoom 集成测试：使用 tests/fake_server 回放 Responses / Chat / Anthropic 协议。
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/shellloom"
+SRV="$ROOT/tests/fake_server"
+TMPBASE="$(mktemp -d "${TMPDIR:-/tmp}/shellloom-tests.XXXXXX")"
+PORT=18600
+PASS=0
+FAIL=0
+CASE=""
+CASE_NAME=""
+HOME_DIR=""
+WORK=""
+REQLOG=""
+SRVOUT=""
+SRV_PID=""
+RC=0
+MODEL="fake-model"
+
+cleanup() {
+    if [ -n "${SRV_PID:-}" ]; then kill "$SRV_PID" 2>/dev/null || true; fi
+    rm -rf "$TMPBASE"
+}
+trap cleanup EXIT
+
+t_ok() { PASS=$((PASS + 1)); }
+t_fail() { FAIL=$((FAIL + 1)); echo "FAIL [$CASE_NAME] $1" >&2; }
+check_eq() { if [ "$1" = "$2" ]; then t_ok; else t_fail "$3: expected [$2], got [$1]"; fi; }
+check_ne() { if [ "$1" != "$2" ]; then t_ok; else t_fail "$3: did not expect [$2]"; fi; }
+check_has() { case "$1" in *"$2"*) t_ok ;; *) t_fail "$3: missing [$2]" ;; esac; }
+check_not_has() { case "$1" in *"$2"*) t_fail "$3: unexpected [$2]" ;; *) t_ok ;; esac; }
+check_file_has() { if grep -qF -- "$2" "$1" 2>/dev/null; then t_ok; else t_fail "$3: $1 missing [$2]"; fi; }
+check_file_not_has() { if grep -qF -- "$2" "$1" 2>/dev/null; then t_fail "$3: $1 unexpectedly has [$2]"; else t_ok; fi; }
+check_file_eq() { local got=""; [ -f "$1" ] && got="$(cat "$1")"; check_eq "$got" "$2" "$3"; }
+check_exists() { if [ -e "$1" ]; then t_ok; else t_fail "$2: missing file $1"; fi; }
+
+start_server() { # scenario logfile [extra flags]
+    local scenario="$1" log="$2" extra="${3:-}"
+    : > "$SRVOUT"
+    if [ "$extra" = "--json" ]; then
+        "$SRV" "$PORT" "$scenario" "$log" --json > "$SRVOUT" 2>&1 &
+    else
+        "$SRV" "$PORT" "$scenario" "$log" > "$SRVOUT" 2>&1 &
+    fi
+    SRV_PID=$!
+    local i=0
+    while [ "$i" -lt 100 ]; do
+        if grep -q "listening" "$SRVOUT" 2>/dev/null; then return 0; fi
+        sleep 0.03
+        i=$((i + 1))
+    done
+    echo "fake_server did not start ($scenario)" >&2
+    return 1
+}
+
+stop_server() {
+    if [ -n "${SRV_PID:-}" ]; then
+        kill "$SRV_PID" 2>/dev/null || true
+        wait "$SRV_PID" 2>/dev/null || true
+        SRV_PID=""
+    fi
+}
+
+new_case() { # name scenario [extra]
+    CASE_NAME="$1"
+    CASE="$TMPBASE/$1"
+    HOME_DIR="$CASE/home"
+    WORK="$CASE/work"
+    REQLOG="$CASE/req.log"
+    SRVOUT="$CASE/srv.out"
+    mkdir -p "$HOME_DIR" "$WORK"
+    PORT=$((PORT + 1))
+    MODEL="fake-model"
+    start_server "$2" "$REQLOG" "${3:-}"
+}
+
+new_bare_case() {
+    CASE_NAME="$1"
+    CASE="$TMPBASE/$1"
+    HOME_DIR="$CASE/home"
+    WORK="$CASE/work"
+    mkdir -p "$HOME_DIR" "$WORK"
+}
+
+sd() { ls -dt "$HOME_DIR"/sessions/*/ 2>/dev/null | head -1 | sed 's:/$::'; }
+all_sds() { ls -d "$HOME_DIR"/sessions/*/ 2>/dev/null | sort | sed 's:/$::'; }
+req_count() { local n; n=$(grep -c '^=====REQUEST ' "$1" 2>/dev/null); echo "${n:-0}"; }
+req_chunk() { awk -v n="$1" '/^=====REQUEST /{c++} c==n {print}' "$2"; }
+
+run_resp() { # task [extra client args...]
+    local task="$1"; shift
+    ( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+        "$BIN" --model "$MODEL" --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY "$@" -p "$task" \
+        > "$CASE/stdout" 2> "$CASE/stderr" )
+    RC=$?
+}
+
+run_chat() { # task [extra client args...]
+    local task="$1"; shift
+    ( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy ANTHROPIC_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+        "$BIN" --provider openai-chat --model "${CHAT_MODEL:-fake-chat}" \
+        --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY "$@" -p "$task" \
+        > "$CASE/stdout" 2> "$CASE/stderr" )
+    RC=$?
+}
+
+run_anth() { # task [extra client args...]
+    local task="$1"; shift
+    ( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" ANTHROPIC_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+        "$BIN" --provider anthropic --model "${ANTH_MODEL:-fake-claude}" \
+        --api-base "http://127.0.0.1:$PORT" --api-key-env ANTHROPIC_API_KEY "$@" -p "$task" \
+        > "$CASE/stdout" 2> "$CASE/stderr" )
+    RC=$?
+}
+
+run_pipe() { # printf-format-input [client args...]
+    local input="$1"; shift
+    ( cd "$WORK" && printf "%b" "$input" | env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy ANTHROPIC_API_KEY=dummy \
+        SHELLLOOM_RETRY_BASE_MS=2 "$BIN" "$@" > "$CASE/stdout" 2> "$CASE/stderr" )
+    RC=$?
+}
+
+client() { # subcommand or full args, no task
+    ( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy ANTHROPIC_API_KEY=dummy \
+        SHELLLOOM_RETRY_BASE_MS=2 "$BIN" "$@" > "$CASE/stdout" 2> "$CASE/stderr" )
+    RC=$?
+}
+
+# ------------------------------------------------------------------ 1. Responses 基本闭环
+new_case basic basic
+run_resp "Create proof.txt"
+check_eq "$RC" "0" "basic exit code"
+check_file_eq "$CASE/stdout" "All done. Created proof.txt." "basic stdout"
+check_file_eq "$WORK/proof.txt" "hello" "bash created proof.txt"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"type": "function_call"' "transcript keeps the tool call"
+check_file_has "$SD/transcript.json" '"type": "function_call_output"' "transcript keeps the tool result"
+check_file_has "$SD/transcript.json" '"output": "hello\n[exit 0, 0.0s]"' "tool result has output and exit status"
+check_file_has "$SD/transcript.json" '[harness] turn 1 | context 100 tokens | total in 100 (cached 20) out 15 | 0.0 min elapsed' "status line after turn 1"
+check_file_has "$SD/transcript.json" '[harness] turn 2 | context 150 tokens | total in 250 (cached 50) out 35 | 0.0 min elapsed' "status line after turn 2"
+check_file_has "$SD/.state/meta.json" '"turn": 2' "meta turn counter"
+check_file_has "$SD/.state/meta.json" '"model_calls": 2' "meta model_calls"
+check_file_has "$SD/.state/meta.json" '"input_tokens": 250' "meta input tokens"
+check_file_has "$SD/.state/meta.json" '"cached_tokens": 50' "meta cached tokens"
+check_file_has "$SD/.state/meta.json" '"output_tokens": 35' "meta output tokens"
+check_file_has "$SD/.state/meta.json" '"bash_calls": 1' "meta bash_calls"
+check_file_has "$SD/.state/meta.json" '"cost_known": false' "unknown model marks cost_known false"
+check_file_has "$SD/.state/meta.json" '"status": "done"' "meta final status"
+check_file_has "$SD/log/result.md" '# done' "result.md written"
+check_file_has "$SD/log/result.md" 'All done. Created proof.txt.' "result.md summary"
+check_file_has "$SD/log/journal.jsonl" '"kind":"user"' "journal user"
+check_file_has "$SD/log/journal.jsonl" '"kind":"assistant"' "journal assistant"
+check_file_has "$SD/log/journal.jsonl" '"kind":"tool_call"' "journal tool_call"
+check_file_has "$SD/log/journal.jsonl" '"kind":"tool_result"' "journal tool_result"
+check_file_has "$SD/log/journal.jsonl" '"kind":"finish"' "journal finish"
+check_file_has "$SD/log/outputs/t001_c1.txt" 'hello' "full tool output saved under log/outputs"
+check_eq "$(req_count "$REQLOG")" "2" "basic made two model requests"
+REQ1="$(req_chunk 1 "$REQLOG")"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ1" 'POST /v1/responses HTTP/1.1' "Responses endpoint"
+check_has "$REQ1" 'Authorization: Bearer dummy' "Bearer token sent"
+check_has "$REQ1" 'session_id: ' "session affinity header"
+check_has "$REQ1" '"store":false' "store=false"
+check_has "$REQ1" '"include":["reasoning.encrypted_content"]' "encrypted reasoning requested"
+check_has "$REQ1" '"reasoning":{"effort":"high"}' "reasoning effort sent"
+check_has "$REQ1" '"stream":true' "streaming requested"
+check_has "$REQ1" '"parallel_tool_calls":true' "parallel_tool_calls sent"
+check_has "$REQ1" '"name":"bash"' "bash tool spec"
+check_has "$REQ1" "$SD/transcript.json" "prompt names the live transcript path"
+check_has "$REQ1" "an input_image part" "prompt placeholder filled with provider image part"
+check_has "$REQ1" '<environment>' "first user message carries the environment context"
+check_has "$REQ1" 'Create proof.txt' "task text sent"
+check_has "$REQ2" '"type":"function_call_output"' "second request carries the tool result"
+check_has "$REQ2" '[harness] turn 1 | context 100 tokens' "second request carries the status line"
+check_has "$REQ2" 'I will create the file.' "assistant text is kept in history"
+check_has "$(cat "$CASE/stderr")" 'turn 1 | context 100 tokens' "status logged to stderr in headless mode"
+stop_server
+
+# ------------------------------------------------------------------ 2. 计费
+new_case priced basic
+MODEL=gpt-6.1-sol
+run_resp "Create proof.txt"
+SD="$(sd)"
+check_eq "$RC" "0" "priced exit code"
+check_file_has "$SD/.state/meta.json" '"cost_known": true' "known model has known cost"
+COST=$(sed -n 's/.*"cost_usd": \([0-9.eE+-]*\).*/\1/p' "$SD/.state/meta.json" | head -1)
+if awk -v c="$COST" 'BEGIN{exit !(c > 0.000754 && c < 0.000756)}'; then t_ok; else t_fail "price math: expected ~0.000755, got $COST"; fi
+check_file_has "$REQLOG" '"model":"gpt-6.1-sol"' "priced request sends configured model"
+stop_server
+
+# ------------------------------------------------------------------ 3. Chat Completions
+new_case chat basic
+run_chat "make chat.txt"
+check_eq "$RC" "0" "chat exit code"
+check_file_eq "$CASE/stdout" "All done from chat." "chat stdout"
+check_file_eq "$WORK/chat.txt" "chat-ok" "chat command created chat.txt"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"reasoning_content": "Let me think."' "chat reasoning kept in transcript"
+check_file_has "$SD/transcript.json" '"call_id": "call_1"' "chat tool call canonicalized"
+REQ1="$(req_chunk 1 "$REQLOG")"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ1" 'POST /v1/chat/completions HTTP/1.1' "chat endpoint"
+check_has "$REQ1" '"stream_options":{"include_usage":true}' "chat stream usage requested"
+check_has "$REQ1" '"type":"function","function":{"name":"bash"' "chat tool schema"
+check_has "$REQ1" '"role":"system"' "chat system prompt message"
+check_has "$REQ2" '"tool_calls"' "chat second request replays tool_calls"
+check_has "$REQ2" '"tool_call_id":"call_1"' "chat second request replays tool result"
+check_has "$REQ2" '[harness] turn 1' "chat status line sent as user note"
+check_file_has "$SD/.state/meta.json" '"input_tokens": 120' "chat usage totals"
+stop_server
+
+# 3b. DeepSeek 风格的 reasoning_content 回传
+new_case chat_reason basic
+CHAT_MODEL=deepseek-v4-pro
+run_chat "make chat.txt"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_eq "$RC" "0" "deepseek-style chat exit code"
+check_has "$REQ2" '"reasoning_content":"Let me think."' "interleaved reasoning sent back on tool-call turns"
+check_has "$REQ2" '"tool_calls"' "deepseek-style assistant message keeps tool_calls"
+stop_server
+
+# ------------------------------------------------------------------ 4. Anthropic Messages
+new_case anth basic
+run_anth "make anth.txt"
+check_eq "$RC" "0" "anthropic exit code"
+check_file_eq "$CASE/stdout" "All done from Claude." "anthropic stdout"
+check_exists "$WORK/anth.txt" "anthropic bash tool ran"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"anthropic_thinking"' "thinking blocks kept separately in canonical transcript"
+check_file_has "$SD/transcript.json" '"signature": "sig_abc"' "thinking signature kept"
+REQ1="$(req_chunk 1 "$REQLOG")"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ1" 'POST /v1/messages HTTP/1.1' "anthropic endpoint"
+check_has "$REQ1" 'x-api-key: dummy' "anthropic key header"
+check_has "$REQ1" 'anthropic-version: 2023-06-01' "anthropic version header"
+check_has "$REQ1" '"input_schema"' "anthropic tool input_schema"
+check_has "$REQ1" '"stream":true' "anthropic stream requested"
+check_has "$REQ2" '"type":"thinking"' "anthropic second request replays thinking"
+check_has "$REQ2" '"signature":"sig_abc"' "anthropic second request replays signature"
+check_has "$REQ2" '"type":"tool_use"' "anthropic second request replays tool_use"
+check_has "$REQ2" '"type":"tool_result"' "anthropic second request replays tool_result"
+stop_server
+
+# ------------------------------------------------------------------ 5. 并行工具调用
+new_case multi multi
+run_resp "run both"
+check_eq "$RC" "0" "multi exit code"
+check_file_eq "$CASE/stdout" "Both commands ran." "multi stdout"
+check_file_eq "$WORK/one.txt" "one" "first command ran"
+check_file_eq "$WORK/two.txt" "two" "second command ran"
+SD="$(sd)"
+check_file_has "$SD/.state/meta.json" '"bash_calls": 2' "two bash calls recorded"
+check_file_has "$SD/.state/meta.json" '"tool_calls": 2' "two tool calls recorded"
+check_not_has "$(cat "$SD/transcript.json")" 'NO RESULT' "no missing tool result in transcript"
+stop_server
+
+# ------------------------------------------------------------------ 6. 空回复重试
+new_case empty empty_once
+run_resp "say something"
+check_eq "$RC" "0" "empty reply exit code"
+check_file_eq "$CASE/stdout" "Recovered from empty reply." "empty reply retried"
+check_eq "$(req_count "$REQLOG")" "2" "empty reply made two requests"
+check_file_has "$(sd)/.state/meta.json" '"model_calls": 2' "empty attempt counted"
+check_file_not_has "$(sd)/transcript.json" '"content": []' "empty assistant item not kept"
+stop_server
+
+# ------------------------------------------------------------------ 7. 重试
+for SCEN in retry_429 retry_500 stream_fail_once; do
+    case "$SCEN" in
+        retry_429) EXPECT="Retried and done." ;;
+        retry_500) EXPECT="Recovered from 500." ;;
+        *) EXPECT="Recovered from a failed stream." ;;
+    esac
+    new_case "$SCEN" "$SCEN"
+    run_resp "retry please"
+    check_eq "$RC" "0" "$SCEN exit code"
+    check_file_eq "$CASE/stdout" "$EXPECT" "$SCEN stdout"
+    check_eq "$(req_count "$REQLOG")" "2" "$SCEN made two requests"
+    check_file_has "$(sd)/.state/meta.json" '"throttle_waits": 1' "$SCEN wait recorded"
+    check_file_has "$(sd)/log/result.md" '# done' "$SCEN finished done"
+    stop_server
+done
+
+# ------------------------------------------------------------------ 8. 分类器拒绝
+new_case refusal refusal
+run_resp "something disallowed"
+check_eq "$RC" "0" "refusal exit code"
+check_has "$(cat "$CASE/stdout")" "declined this turn (cyber)" "refusal category reported"
+check_has "$(cat "$CASE/stdout")" "nothing from that response was kept or run" "refusal wording"
+check_file_has "$(sd)/log/result.md" '# stopped_refusal' "refusal result status"
+check_file_has "$(sd)/.state/meta.json" '"status": "stopped_refusal"' "refusal meta status"
+check_file_not_has "$(sd)/transcript.json" 'I cannot help' "refused content not kept in transcript"
+check_eq "$(req_count "$REQLOG")" "1" "refusal not retried"
+check_file_has "$(sd)/log/journal.jsonl" '"kind":"refusal"' "refusal journal event"
+stop_server
+
+# ------------------------------------------------------------------ 9. 超出上下文窗口（无自动压缩兜底）
+new_case ctxfull context_full
+run_resp "too big"
+check_eq "$RC" "0" "context_full exit code"
+check_has "$(cat "$CASE/stdout")" "context no longer fits the model's window" "context_full message"
+check_file_has "$(sd)/log/result.md" '# context_full' "context_full status"
+check_eq "$(req_count "$REQLOG")" "1" "context_full not retried"
+stop_server
+
+# ------------------------------------------------------------------ 10. 认证失败
+new_case authfail auth_fail
+run_resp "hello"
+check_eq "$RC" "1" "auth failure exit code"
+check_eq "$(cat "$CASE/stdout")" "" "auth failure writes nothing to stdout"
+check_has "$(cat "$CASE/stderr")" "did not accept the API key (HTTP 401)" "auth failure wording"
+check_has "$(cat "$CASE/stderr")" "Incorrect API key provided" "service detail included"
+check_file_has "$(sd)/log/result.md" '# error' "auth failure status"
+stop_server
+
+# ------------------------------------------------------------------ 11. 超时终止
+new_case timeout timeout
+START=$(date +%s)
+run_resp "sleep"
+END=$(date +%s)
+check_eq "$RC" "0" "timeout exit code"
+check_file_eq "$CASE/stdout" "Command timed out." "timeout stdout"
+check_file_has "$(sd)/transcript.json" '[killed after 1s timeout]' "timeout tail in tool result"
+check_file_has "$(sd)/.state/meta.json" '"bash_calls": 1' "timed-out bash counted"
+DUR=$((END - START))
+if [ "$DUR" -ge 1 ] && [ "$DUR" -le 4 ]; then t_ok; else t_fail "timeout duration out of range: ${DUR}s"; fi
+stop_server
+
+# ------------------------------------------------------------------ 12. 非法参数与未知工具
+new_case badargs bad_args_json
+run_resp "bad json"
+check_eq "$RC" "0" "bad args exit code"
+check_file_has "$(sd)/transcript.json" 'arguments are not valid JSON' "invalid JSON args reported to model"
+check_file_has "$(sd)/.state/meta.json" '"bash_calls": 0' "invalid args did not run bash"
+stop_server
+
+new_case missingcmd missing_command
+run_resp "missing command"
+check_eq "$RC" "0" "missing command exit code"
+check_file_has "$(sd)/transcript.json" 'missing or invalid argument(s) command; nothing was run' "missing command reported"
+check_file_has "$(sd)/.state/meta.json" '"bash_calls": 0' "missing command did not run bash"
+stop_server
+
+new_case unknowntool unknown_tool
+run_resp "unknown tool"
+check_eq "$RC" "0" "unknown tool exit code"
+check_file_has "$(sd)/transcript.json" 'unknown tool web_search' "unknown tool reported"
+check_file_has "$(sd)/.state/meta.json" '"bash_calls": 0' "unknown tool did not run bash"
+stop_server
+
+# ------------------------------------------------------------------ 13. 大输出截断
+new_case bigoutput big_output
+run_resp "big output"
+check_eq "$RC" "0" "big output exit code"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" 'chars truncated; full output:' "middle truncation marker in transcript"
+FULLSIZE=$(wc -c < "$SD/log/outputs/t001_c1.txt" | tr -d ' ')
+if [ "$FULLSIZE" -gt 100000 ]; then t_ok; else t_fail "full output should be >100000 bytes, got $FULLSIZE"; fi
+TRANSIZE=$(wc -c < "$SD/transcript.json" | tr -d ' ')
+if [ "$TRANSIZE" -lt 60000 ]; then t_ok; else t_fail "transcript should stay small after truncation, got $TRANSIZE"; fi
+stop_server
+
+# ------------------------------------------------------------------ 14. 非零退出码与 stderr 合并
+new_case nonzero non_zero
+run_resp "fail"
+check_eq "$RC" "0" "non-zero tool exit still finishes the turn"
+check_file_eq "$CASE/stdout" "Handled failure." "non-zero stdout"
+check_file_has "$(sd)/transcript.json" 'oops\n[exit 7, 0.0s]' "stderr merged and exit code shown"
+stop_server
+
+# ------------------------------------------------------------------ 15. 加密推理条目往返
+new_case reasoning reasoning_once
+run_resp "think then act"
+check_eq "$RC" "0" "reasoning exit code"
+check_file_eq "$CASE/stdout" "Reasoning round trip done." "reasoning stdout"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"encrypted_content": "enc_abc"' "encrypted reasoning kept in transcript"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ2" '"type":"reasoning"' "reasoning item sent back"
+check_has "$REQ2" '"encrypted_content":"enc_abc"' "encrypted content sent back"
+check_not_has "$REQ2" '"id":"rs_1"' "reasoning item id stripped on send"
+check_not_has "$REQ2" '"id":"fc_r"' "function call id stripped on send"
+stop_server
+
+# ------------------------------------------------------------------ 16. 采纳手工编辑的 transcript
+new_case edit basic
+run_resp "first task"
+SD="$(sd)"
+check_eq "$RC" "0" "edit first run exit code"
+stop_server
+sed 's/first task/first task EDIT_MARKER_XYZ/' "$SD/transcript.json" > "$SD/transcript.json.new"
+mv "$SD/transcript.json.new" "$SD/transcript.json"
+start_server final_only "$CASE/req2.log"
+run_resp "second question" -c
+check_eq "$RC" "0" "edit continuation exit code"
+check_file_eq "$CASE/stdout" "Responses reply." "edit continuation stdout"
+check_eq "$(req_count "$CASE/req2.log")" "1" "edit continuation made one request"
+REQ="$(req_chunk 1 "$CASE/req2.log")"
+check_has "$REQ" 'EDIT_MARKER_XYZ' "edited transcript content sent"
+check_has "$REQ" 'second question' "new user message appended after edit"
+check_file_has "$SD/.state/meta.json" '"transcript_edits": 1' "edit counted"
+check_file_has "$SD/transcript.json" 'loaded your edited transcript.json' "harness note about edit"
+check_file_has "$SD/log/journal.jsonl" '"kind":"transcript_edit"' "edit journal event"
+stop_server
+
+# ------------------------------------------------------------------ 17. API 拒绝编辑后回退
+new_case reject basic
+run_resp "first task"
+SD="$(sd)"
+stop_server
+sed 's/first task/first task BAD_EDIT_MARKER/' "$SD/transcript.json" > "$SD/transcript.json.new"
+mv "$SD/transcript.json.new" "$SD/transcript.json"
+start_server reject_400_once "$CASE/req2.log"
+run_resp "second question" -c
+check_eq "$RC" "0" "rejected edit exit code"
+check_file_eq "$CASE/stdout" "Restored and answered." "rejected edit recovered"
+check_eq "$(req_count "$CASE/req2.log")" "2" "rejected edit retried once"
+REQ1="$(req_chunk 1 "$CASE/req2.log")"
+REQ2="$(req_chunk 2 "$CASE/req2.log")"
+check_has "$REQ1" 'BAD_EDIT_MARKER' "first request carried the rejected edit"
+check_not_has "$REQ2" 'BAD_EDIT_MARKER' "restored transcript drops the rejected edit"
+check_has "$REQ2" 'second question' "restored transcript keeps the current turn's user message"
+check_file_has "$SD/transcript.json" 'the API rejected your edited transcript (HTTP 400); the last accepted transcript was restored' "restore note in transcript"
+check_file_not_has "$SD/transcript.json" 'BAD_EDIT_MARKER' "rejected edit removed from saved transcript"
+check_file_has "$SD/log/journal.jsonl" '"kind":"transcript_revert"' "revert journal event"
+stop_server
+
+# ------------------------------------------------------------------ 18. 继续、分叉、列表、导出、删除
+new_case sessions basic
+run_resp "first task"
+SD="$(sd)"
+FIRST_ID="$(basename "$SD")"
+stop_server
+client sessions
+check_eq "$RC" "0" "sessions list exit code"
+check_has "$(cat "$CASE/stdout")" "$FIRST_ID" "sessions lists the session"
+check_has "$(cat "$CASE/stdout")" "first task" "session title comes from the user's text"
+check_not_has "$(cat "$CASE/stdout")" "<context>" "session title hides the context block"
+start_server final_only "$CASE/req2.log"
+run_resp "second question" -c
+check_eq "$RC" "0" "continue exit code"
+check_file_eq "$CASE/stdout" "Responses reply." "continue stdout"
+REQ="$(req_chunk 1 "$CASE/req2.log")"
+check_has "$REQ" 'first task' "continued session keeps earlier messages"
+check_has "$REQ" 'second question' "continued session adds the new message"
+check_file_has "$SD/.state/meta.json" '"turn": 3' "continued session kept turn numbering"
+stop_server
+start_server final_only "$CASE/req3.log"
+run_resp "fork follow-up" -c --fork
+check_eq "$RC" "0" "fork exit code"
+check_has "$(cat "$CASE/stderr")" "Forked $FIRST_ID into" "fork message"
+SD2="$(sd)"
+SECOND_ID="$(basename "$SD2")"
+check_ne "$SECOND_ID" "$FIRST_ID" "fork created a new session"
+check_file_has "$SD2/transcript.json" 'fork follow-up' "fork contains the new message"
+check_file_has "$SD2/transcript.json" 'first task' "fork copied earlier transcript"
+check_file_not_has "$SD/transcript.json" 'fork follow-up' "original session untouched by fork"
+stop_server
+client sessions export "$FIRST_ID" -o "$CASE/export.md"
+check_eq "$RC" "0" "markdown export exit code"
+check_file_has "$CASE/export.md" '## User' "markdown export has user section"
+check_file_has "$CASE/export.md" 'first task' "markdown export has user text"
+check_file_not_has "$CASE/export.md" '<context>' "markdown export hides context block"
+client export --html "$FIRST_ID" -o "$CASE/export.html"
+check_eq "$RC" "0" "html export exit code"
+check_file_has "$CASE/export.html" '<!DOCTYPE html>' "html export document"
+check_file_has "$CASE/export.html" 'Responses reply.' "html export includes assistant reply"
+client sessions delete "$SECOND_ID"
+check_eq "$RC" "0" "delete exit code"
+if [ -d "$HOME_DIR/sessions/.trash/$SECOND_ID" ]; then t_ok; else t_fail "deleted session moved to trash"; fi
+client sessions
+check_not_has "$(cat "$CASE/stdout")" "$SECOND_ID" "deleted session no longer listed"
+
+# ------------------------------------------------------------------ 19. 信任与 AGENTS.md
+new_case trust final_only
+printf '# Rules\nProject rule: always mention PROJECT_RULE.\n' > "$WORK/AGENTS.md"
+run_resp "headless check"
+check_eq "$RC" "0" "untrusted headless exit code"
+check_has "$(cat "$CASE/stderr")" "not trusted, so its AGENTS.md" "untrusted headless notice"
+check_not_has "$(req_chunk 1 "$REQLOG")" 'PROJECT_RULE' "untrusted project instructions left out"
+stop_server
+start_server final_only "$CASE/req2.log"
+run_pipe "y\nhello there\n/quit\n" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "trusted interactive exit code"
+check_has "$(cat "$CASE/stderr")" "Trust this folder" "interactive trust prompt shown"
+check_has "$(req_chunk 1 "$CASE/req2.log")" 'PROJECT_RULE' "trusted project instructions sent"
+WORK_REAL="$(cd "$WORK" && pwd -P)"
+check_file_has "$HOME_DIR/config.json" "$WORK_REAL" "trust decision saved in settings"
+check_file_has "$HOME_DIR/config.json" '"trusted"' "trust value saved in settings"
+check_file_has "$(sd)/config.json" '"project_instructions": true' "session config records trust"
+check_has "$(cat "$CASE/stdout")" "Responses reply." "interactive turn completed"
+stop_server
+
+# ------------------------------------------------------------------ 20. 非流式 JSON（容器式会话目录）
+new_case jsonapi basic --json
+mkdir -p "$CASE/sess"
+printf 'You are a coding agent. transcript={transcript_path} image={image_part}\n' > "$CASE/sess/prompt.md"
+cat > "$CASE/sess/config.json" <<EOF
+{"provider":"openai-responses","model":"fake-model","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":false,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"context_window":500000,"parallel_tool_calls":true,"prompt_cache_key":true,"keep_reasoning_items":true,"send_reasoning":"auto"}
+EOF
+printf 'create proof.txt\n' > "$CASE/sess/task.md"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "non-stream responses exit code"
+check_file_eq "$CASE/stdout" "All done. Created proof.txt." "non-stream responses stdout"
+check_file_eq "$WORK/proof.txt" "hello" "non-stream responses ran the tool"
+check_file_has "$REQLOG" '"stream":false' "non-stream request flag"
+check_file_has "$CASE/sess/transcript.json" '"type": "function_call_output"' "non-stream transcript kept"
+stop_server
+start_server basic "$CASE/req2.log" --json
+mkdir -p "$CASE/sess2"
+cp "$CASE/sess/prompt.md" "$CASE/sess2/prompt.md"
+cat > "$CASE/sess2/config.json" <<EOF
+{"provider":"anthropic","model":"claude-opus-5-5","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT","api_key_env":"ANTHROPIC_API_KEY","auth":"auto","stream":false,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"context_window":1000000,"parallel_tool_calls":true,"prompt_cache_key":true,"keep_reasoning_items":true,"send_reasoning":"auto"}
+EOF
+printf 'create anth.txt\n' > "$CASE/sess2/task.md"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess2" SHELLLOOM_HOME="$HOME_DIR" ANTHROPIC_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "non-stream anthropic exit code"
+check_file_eq "$CASE/stdout" "All done from Claude." "non-stream anthropic stdout"
+check_exists "$WORK/anth.txt" "non-stream anthropic ran the tool"
+stop_server
+start_server basic "$CASE/req3.log" --json
+mkdir -p "$CASE/sess3"
+cp "$CASE/sess/prompt.md" "$CASE/sess3/prompt.md"
+cat > "$CASE/sess3/config.json" <<EOF
+{"provider":"openai-chat","model":"fake-chat","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":false,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"parallel_tool_calls":true,"prompt_cache_key":true,"keep_reasoning_items":true,"send_reasoning":"auto"}
+EOF
+printf 'create chat.txt\n' > "$CASE/sess3/task.md"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess3" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "non-stream chat exit code"
+check_file_eq "$CASE/stdout" "All done from chat." "non-stream chat stdout"
+check_exists "$WORK/chat.txt" "non-stream chat ran the tool"
+stop_server
+
+# ------------------------------------------------------------------ 21. max_turns 停止条件
+new_case maxturns basic
+mkdir -p "$CASE/sess"
+cp "$CASE/work/../sess/prompt.md" "$CASE/sess/prompt.md" 2>/dev/null || printf 'You are a coding agent. transcript={transcript_path} image={image_part}\n' > "$CASE/sess/prompt.md"
+cat > "$CASE/sess/config.json" <<EOF
+{"provider":"openai-responses","model":"fake-model","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":true,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1,"parallel_tool_calls":true}
+EOF
+printf 'budget one turn\n' > "$CASE/sess/task.md"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "max_turns exit code"
+check_file_has "$CASE/sess/log/result.md" '# stopped_max_turns' "max_turns status"
+check_has "$(cat "$CASE/stdout")" "max_turns=1 reached" "max_turns summary"
+check_eq "$(req_count "$REQLOG")" "1" "max_turns stopped before second model call"
+stop_server
+
+# ------------------------------------------------------------------ 22. 登录 / 状态 / 医生 / 登出
+new_bare_case account
+GRC=0
+printf 'sk-test-123\n' | env SHELLLOOM_HOME="$HOME_DIR" "$BIN" login openai --default > "$CASE/stdout" 2> "$CASE/stderr" || GRC=$?
+check_eq "$GRC" "0" "login exit code"
+check_file_has "$HOME_DIR/config.json" '"gpt-6.1-sol"' "login set default model"
+check_file_has "$HOME_DIR/config.json" '"openai-responses"' "login set default provider"
+check_file_has "$HOME_DIR/auth.json" '"OPENAI_API_KEY": "sk-test-123"' "key saved in auth.json"
+PERM=$(stat -f '%Lp' "$HOME_DIR/auth.json" 2>/dev/null || stat -c '%a' "$HOME_DIR/auth.json" 2>/dev/null)
+check_eq "$PERM" "600" "auth.json is private (0600)"
+( cd "$WORK" && env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY SHELLLOOM_HOME="$HOME_DIR" "$BIN" status > "$CASE/stdout" 2> "$CASE/stderr" )
+RC=$?
+check_eq "$RC" "0" "status exit code"
+check_has "$(cat "$CASE/stdout")" "openai-responses · gpt-6.1-sol · https://api.openai.com/v1" "status shows defaults"
+check_has "$(cat "$CASE/stdout")" "saved in auth.json" "status shows saved key presence"
+client doctor
+check_eq "$RC" "0" "doctor exit code"
+check_has "$(cat "$CASE/stdout")" "[ok] profile directory writable" "doctor home check"
+check_has "$(cat "$CASE/stdout")" "[ok] bash available" "doctor bash check"
+check_has "$(cat "$CASE/stdout")" "[ok] libcurl:" "doctor libcurl check"
+client logout openai
+check_eq "$RC" "0" "logout exit code"
+check_not_has "$(cat "$HOME_DIR/auth.json")" "sk-test-123" "logout removed saved key"
+client logout openai
+check_has "$(cat "$CASE/stdout")" "No saved key" "second logout reports nothing saved"
+
+# ------------------------------------------------------------------ 23. 交互式（管道输入）
+new_case repl basic
+run_pipe "/help\n/status\nplease create proof.txt\n/export out.md\n/export out.html\n/cost\n/quit\n" \
+    --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "repl pipe exit code"
+OUT="$(cat "$CASE/stdout")"
+check_has "$OUT" "Commands:" "repl help"
+check_has "$OUT" "model:" "repl status"
+check_has "$OUT" '$ echo hello > proof.txt && cat proof.txt' "repl shows tool command"
+check_has "$OUT" "All done. Created proof.txt." "repl streams final reply"
+check_has "$OUT" "model calls: 2" "repl cost command"
+check_has "$(req_chunk 1 "$REQLOG")" '<context>' "fresh interactive first message carries context"
+check_has "$(req_chunk 1 "$REQLOG")" 'please create proof.txt' "interactive user text sent"
+check_exists "$WORK/out.md" "repl /export markdown"
+check_file_has "$WORK/out.md" '## Assistant' "exported markdown has assistant section"
+check_file_has "$WORK/out.md" 'All done. Created proof.txt.' "exported markdown has final reply"
+check_exists "$WORK/out.html" "repl /export html"
+check_file_has "$WORK/out.html" '<!DOCTYPE html>' "exported html document"
+check_file_has "$(sd)/session.json" '"interactive": true' "interactive session recorded"
+stop_server
+
+# 位置参数作为首条交互消息
+new_case initial final_only
+run_pipe "/quit\n" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY "hello from argv"
+check_eq "$RC" "0" "positional initial message exit code"
+check_has "$(req_chunk 1 "$REQLOG")" 'hello from argv' "positional initial message sent"
+check_has "$(cat "$CASE/stdout")" "Responses reply." "positional initial reply shown"
+stop_server
+
+# ------------------------------------------------------------------ 24. 中断（SIGINT 终止子进程组并收尾 transcript）
+new_case interrupt long_command
+( cd "$WORK" && exec env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY -p "sleep long" ) \
+    > "$CASE/stdout" 2> "$CASE/stderr" &
+CPID=$!
+sleep 1.2
+kill -INT "$CPID" 2>/dev/null
+wait "$CPID"
+IRC=$?
+check_eq "$IRC" "130" "interrupted headless exit code"
+check_file_has "$(sd)/transcript.json" '[interrupted by the user before this finished]' "open tool call closed on interrupt"
+check_file_has "$(sd)/transcript.json" 'the user interrupted your previous turn' "interrupt note for the model"
+check_file_has "$(sd)/log/result.md" '# cancelled' "interrupt result status"
+if pgrep -f '^sleep 30$' >/dev/null 2>&1; then t_fail "child sleep process survived interrupt"; else t_ok; fi
+stop_server
+
+# ------------------------------------------------------------------ 25. 可选：真实 PTY 行编辑测试
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then
+    CASE_NAME="pty"
+    if python3 "$ROOT/tests/test_pty.py" "$BIN" "$SRV" "$TMPBASE/pty" > "$TMPBASE/pty.out" 2>&1; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL [pty] see output:" >&2
+        cat "$TMPBASE/pty.out" >&2
+    fi
+fi
+
+echo
+echo "passed: $PASS, failed: $FAIL"
+if [ "$FAIL" -ne 0 ]; then exit 1; fi
+exit 0

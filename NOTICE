@@ -1,0 +1,11 @@
+ShellLoom 是对 microsoft/FreeHand（https://github.com/microsoft/FreeHand，
+MIT License，Copyright (c) Microsoft Corporation）核心智能体运行框架的独立纯 C 重写。
+
+以下内容直接取自或派生自上游项目，并遵循其 MIT 许可证：
+- 内置系统提示词（src/prompt_text.h，来自 src/freehand/prompt.md）
+- 默认配置字段与说明（src/default_config_json.h，来自 runtime/agent.py 的 DEFAULT_CONFIG）
+- 模型价格表与上下文窗口表（src/tables.h，来自 runtime/agent.py 的 PRICING 与 session.py 的 CONTEXT_WINDOWS）
+- 单 bash 工具的描述、状态行格式与交互说明文字
+
+ShellLoom 与 Microsoft 无关联，也未获得 Microsoft 背书。
+上游项目的完整许可证文本见其仓库 LICENSE 文件（与本文件同目录的 MIT 条款一致）。

@@ -1,0 +1,87 @@
+/* shellloom — 会话配置、全局设置、凭据与价格/上下文窗口表。 */
+#ifndef SHELLLOOM_CONFIG_H
+#define SHELLLOOM_CONFIG_H
+
+#include "json.h"
+#include "tables.h"
+#include "util.h"
+
+#define SL_PROVIDER_RESPONSES "openai-responses"
+#define SL_PROVIDER_ANTHROPIC "anthropic"
+#define SL_PROVIDER_CHAT "openai-chat"
+
+typedef struct {
+    char *model;
+    char *api_base;
+    char *provider;
+    char *api_key_env;      /* 配置中显式指定的变量名，可为 NULL */
+    char *auth;
+    char *reasoning_effort;
+    char *reasoning_summary;
+    char *service_tier;
+    char *workdir;
+    char *send_reasoning;
+    int stream;
+    int prompt_cache_key;
+    int parallel_tool_calls;
+    int keep_reasoning_items;
+    int progress_updates;
+    int status_line;
+    int unbounded_connection_retries;
+    long max_output_tokens;      /* 0 = 不限制 */
+    long max_turns;              /* 0 = 不限制 */
+    long tool_output_max_chars;
+    long image_max_bytes;
+    long bash_timeout_s;
+    long cache_keepalive_s;
+    long stream_idle_timeout_ms;
+    long request_max_retries;
+    long stream_max_retries;
+    long context_window;         /* 0 = 未设置 */
+    double max_cost_usd;
+    int has_max_cost;
+    double retry_budget_s;
+    int has_retry_budget;
+    Json *pricing_per_token;
+    Json *request_extra;
+    Json *accounts;
+    Json *compaction;
+    Json *shell_environment_policy;
+    Json *gateway;
+    Json *model_defaults;
+    Json *model_options;
+    Json *raw;                   /* 完整会话 config.json 对象 */
+} Config;
+
+/* 运行时默认值（容器模式） */
+void config_init_defaults(Config *cfg);
+/* 从会话目录读取 config.json；缺失时写出默认配置。note 非空时追加说明。 */
+int config_load(Config *cfg, const char *session_dir, StrBuf *notes);
+void config_free(Config *cfg);
+/* 把当前配置字段写回 cfg->raw 并保存到会话目录 */
+int config_save_session(const Config *cfg, const char *session_dir);
+/* 读取/写入完整会话 config.json 对象（CLI 新建会话时用） */
+int config_write_json(const char *path, const Json *obj);
+Json *config_read_json(const char *path);
+/* 新建会话的 config.json 对象：全局设置 + 运行覆盖项（model/effort/provider/api_base/api_key_env）。 */
+Json *config_new_session_json(const char *cwd, int interactive, const Json *settings, const Json *overrides);
+
+const char *provider_default_api_base(const char *provider);
+const char *provider_default_api_key_env(const char *provider);
+const char *provider_default_model(const char *provider);
+const char *provider_image_part(const char *provider);
+/* 有效密钥环境变量名：配置显式指定；否则仅当 api_base 为官方地址时使用提供方默认变量 */
+const char *config_key_env(const Config *cfg);
+
+/* 价格与上下文窗口 */
+const PriceEntry *pricing_lookup(const char *model);
+long long context_window_for_model(const char *model);
+
+/* 全局设置 ~/.shellloom/config.json */
+Json *settings_read(void);
+int settings_write(const Json *settings);
+int settings_trust(const char *cwd);      /* 1 信任，0 不信任，-1 未决定 */
+int settings_set_trust(const char *cwd, int trusted);
+int settings_is_trusted(int trust_value);
+
+#endif

@@ -1,0 +1,253 @@
+# ShellLoom
+
+> **用一个 shell、一份可编辑的记忆和一块计量表，把其余决定留给模型。**
+>
+> ShellLoom 是 [microsoft/FreeHand](https://github.com/microsoft/FreeHand) 核心智能体运行框架的**纯 C11 重写**：只保留一个 `bash` 工具、约 200 词的系统提示词、由模型自行编辑的 `transcript.json`、严格的状态行计量，以及完整的流式模型协议支持。运行时不需要 Python、Node 或任何解释器。
+
+**推荐项目名称：`ShellLoom`（命令 `shellloom`）**。完整的命名评估、候选对比与查重记录见 [docs/naming.md](docs/naming.md)。
+
+## 教程
+
+仓库自带一套从入门到实现剖析的中文教程，所有示例都可以用本地假模型服务离线运行：
+
+- [教程导览](tutorials/README.md) — 10 章：构建与首次运行、提供方、交互、会话与 transcript、bash 工具与上下文、架构走读、三种协议、测试、扩展练习、安全与排障
+- [离线快速开始示例](tutorials/examples/01-offline-quickstart.sh) — 不需要真实 API key 即可跑通完整工具循环
+- [架构说明](docs/architecture.md) · [测试与假模型服务](docs/testing.md)
+
+```bash
+make tutorial-check   # 运行教程中的两个离线示例
+```
+
+---
+
+## 特性速览
+
+- **纯 C11 实现**：约 9,700 行 C；运行期只依赖 libc/POSIX 与 libcurl（HTTPS + SSE）。JSON 解析/序列化、SHA-256、行编辑器、SSE 解析均为自带实现。
+- **和上游一致的核心哲学**：
+  - 唯一工具 `bash`：`bash -lc` 在 `workdir` 中运行，模型按调用传 `timeout_s`，超时杀整个进程组；
+  - 系统提示词与上游 `prompt.md` 一致（含 `{transcript_path}` / `{image_part}` 展开）；
+  - 每轮后追加状态行：`[harness] turn N | context X tokens | total in A (cached B) out C | $cost | M min elapsed`；
+  - 模型可以直接编辑 `$SESSION/transcript.json`（删除、缩写、重排、追加内容）；框架用 SHA-256 检测文件变化，在下一次请求前采纳，并在 API 拒绝该编辑时自动回退到上次被接受的 transcript。
+- **三家模型协议**：`openai-responses`、`anthropic`（Messages API）、`openai-chat`（Chat Completions，兼容 DeepSeek / Kimi / GLM / MiniMax / Qwen / OpenRouter / Groq / Mistral 等）。支持 SSE 流式与非流式 JSON、工具调用、推理/思考块往返、provider 专属字段映射与重试。
+- **计量表**：内置 53 个模型的价格表（含长上下文阶梯价）与 62 个模型的上下文窗口表；统计输入/缓存/缓存写/输出/推理 token 与费用，支持 `max_turns`、`max_cost_usd`。
+- **健壮性**：
+  - 429 / 408 / 409 / 5xx / 流中断 / 网络失败 / 空回复 / 流内 `error` 事件的重试与退避；
+  - 崩溃恢复：未配对的 `function_call` 自动补 `NO_RESULT` 结果；
+  - 分类器拒绝：整轮丢弃且不重试；
+  - 图片被拒 / 推理块被拒：自动剥离后继续；
+  - 同一会话的跨进程锁（`flock`）；
+  - `SIGINT` 终止模型流与子进程组，收尾 transcript 并返回 130。
+- **会话与导出**：完整保留上游布局（`prompt.md`、`config.json`、`task.md`、`transcript.json`、`log/journal.jsonl`、`log/harness.log`、`log/outputs/`、`log/result.md`、`.state/meta.json`、`.state/transcript.last_good.json`），支持 `sessions` 列表/导出 Markdown 或 HTML/删除、`-c` 续跑、`--resume`、`--fork`。
+- **上下文块**：环境信息、用户级 `~/.shellloom/AGENTS.md`、项目级 `AGENTS.md`/`CLAUDE.md`（带信任机制）、技能列表（`~/.agents/skills`、`~/.shellloom/skills`、项目技能目录）。
+- **交互界面**：自带的终端行编辑器（历史、方向键、Ctrl-A/E/K/U/C/D、UTF-8 退格、真实 PTY 已验证）、流式输出、工具调用预览、`/help` `/model` `/provider` `/effort` `/context` `/export` `/cost` `/status` `/quit`。
+
+---
+
+## 构建
+
+依赖：C11 编译器、`make`、libcurl 开发头文件（macOS 使用系统 SDK；Debian/Ubuntu 为 `libcurl4-openssl-dev`）、`pkg-config`（可选）。
+
+```bash
+make                 # 生成 ./shellloom
+make test            # 单元测试 + 使用假模型服务的端到端测试
+make tutorial-check  # 运行教程里的离线示例
+```
+
+默认使用 `cc` 与 `pkg-config --cflags --libs libcurl`。也可以显式指定：
+
+```bash
+make CC=clang
+make CC=gcc
+```
+
+目标平台：macOS 与 Linux（POSIX）。本实现未针对原生 Windows 构建（依赖 `fork`/`flock`/`termios`/POSIX 信号）。
+
+---
+
+## 快速开始
+
+### 1. 保存 API key
+
+```bash
+shellloom login openai --default      # 或 anthropic / deepseek / kimi / openrouter / gemini ...
+# 也可以只设环境变量：OPENAI_API_KEY / ANTHROPIC_API_KEY / ...
+```
+
+密钥保存在 `~/.shellloom/auth.json`（权限 `0600`），不会写入日志或 transcript。也支持自定义服务：
+
+```bash
+shellloom --provider openai-chat --api-base https://api.deepseek.com/v1 \
+  --api-key-env DEEPSEEK_API_KEY --model deepseek-v4-pro
+```
+
+### 2. 无界面运行
+
+```bash
+shellloom -p "fix the failing test"      # 过程输出到 stderr，最终总结输出到 stdout
+shellloom -p - < task.txt                # 从标准输入读取任务
+shellloom -c -p "now add a test"         # 继续当前目录的最近会话
+```
+
+### 3. 交互运行
+
+```bash
+cd your/project
+shellloom                                # 新会话；首次遇到 AGENTS.md 会询问是否信任
+shellloom "first message"                # 带首条消息启动
+shellloom -c                             # 继续当前目录最近的交互会话
+shellloom --resume 20270101-0730         # 按会话 ID 前缀恢复
+shellloom --resume --fork                # 在会话副本里继续
+```
+
+### 4. 其他命令
+
+```bash
+shellloom status
+shellloom sessions [--all]
+shellloom sessions export <ID> [--html] [-o FILE]
+shellloom sessions delete <ID>            # 移入 ~/.shellloom/sessions/.trash
+shellloom doctor
+shellloom version
+```
+
+### 容器式会话目录（无 CLI 会话管理）
+
+设置 `SHELLLOOM_SESSION=/path/to/session` 且不带任务参数运行 `shellloom` 时，它直接使用该目录下的 `prompt.md`、`config.json`、`task.md` 运行一次无界面回合，适合复制进任务容器：
+
+```bash
+SHELLLOOM_SESSION=/freehand shellloom
+```
+
+---
+
+## 会话目录布局
+
+```
+~/.shellloom/sessions/<YYYYMMDD-HHMMSS>-<6hex>/
+  prompt.md                     系统提示词（保留 {transcript_path} / {image_part} 占位符）
+  config.json                   会话配置（含 _doc 说明；可手工编辑）
+  task.md                       无界面模式的任务（上下文块 + 用户文本）
+  transcript.json               {"items": [...]} —— 模型可以编辑
+  session.json                  id / cwd / created / interactive / title
+  log/
+    journal.jsonl               每次调用、用户消息、助手文本、工具、编辑、拒绝、中断、结束
+    harness.log                 人类可读的日志
+    outputs/tNNN_cK.txt         每次 bash 调用的完整输出
+    result.md                   无界面回合的结果
+  .state/
+    meta.json                   计数器、token、费用、transcript 哈希、状态
+    transcript.last_good.json   最近一次被 API 接受的 transcript
+    lock                        跨进程会话锁
+```
+
+### `transcript.json` 的规范格式（与上游的差异）
+
+上游按 provider 保存 **各自原生格式** 的 transcript；ShellLoom 为了在纯 C 中保持一条可靠的代码路径，把 `transcript.json` 统一保存为 **OpenAI Responses 风格的规范条目**：
+
+| 规范条目 | 作用 |
+|---|---|
+| `{"type":"message","role":"user","content":[{"type":"input_text","text":"..."}]}` | 用户消息（可含 `input_image`） |
+| `{"type":"message","role":"developer","content":[{"type":"input_text","text":"..."}]}` | harness 提示 / 状态行 / 中断说明 |
+| `{"type":"message","role":"assistant","id":...,"content":[{"type":"output_text","text":"..."}]}` | 助手文本 |
+| `{"type":"function_call","id":...,"call_id":"...","name":"bash","arguments":"{...}"}` | 工具调用 |
+| `{"type":"function_call_output","call_id":"...","output":"..."}` | 工具结果 |
+| `{"type":"reasoning","id":...,"summary":[...],"encrypted_content":"..."}` | Responses 加密推理；Anthropic 的思考块保存在同一类型条目的 `anthropic_thinking` 字段中 |
+| assistant 消息的 `reasoning_content` 字段 | Chat Completions 推理模型的思考内容（可回传给 DeepSeek/Kimi 等要求的服务） |
+
+发送给 Anthropic 或 Chat 时实时转换（工具 ID 规范化、消息合并、thinking 签名回填、`reasoning_content` 回传等），收到回复后再转换回规范条目。这意味着：**`transcript.json` 始终是唯一可编辑的上下文来源**，模型删改任何条目都会在下次请求中生效；但手工构造非 Responses 原生的条目时，需要遵循以上规范形状。上游的 `freehand` 会话目录**不能**直接当作 ShellLoom 会话读取。
+
+---
+
+## 与上游 FreeHand 的对照
+
+### 已实现
+
+| 模块 | 说明 |
+|---|---|
+| 单 bash 工具 | 工具描述（交互/非交互两种 schema）、`bash -lc`、`workdir`、`timeout_s` 校验（1–86400）、进程组终止、stdout+stderr 合并、`$ cmd` 输出文件前缀、结果尾部 `[exit N, X.Xs]` / `[killed after Ns timeout]` |
+| 上下文管理 | SHA-256 检测编辑；中途编辑时保留当前回合尾部；拒绝编辑时回退 `transcript.last_good.json` 并说明原因；token 估算；图片/推理块被拒后的剥离恢复 |
+| 循环与停止条件 | `max_turns`、`max_cost_usd`、`stopped_refusal`、`context_full`、`stopped_usage_limit`、空回复最多重试 3 次、不完整输出（`length`/`max_tokens`）继续 |
+| 计量 | 53 个模型价格 + 长上下文阶梯价、`pricing_per_token` 覆盖、缓存读/写 token、推理 token、provider 上报费用、状态行格式化 |
+| 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
+| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返；Anthropic thinking/signature 往返；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化 |
+| 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
+| 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
+| CLI 与凭据 | `login`/`logout`/`status`/`sessions`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`）；`--model/--effort/--provider/--api-base/--api-key-env` |
+| 交互式界面 | PTY 行编辑（历史、光标移动、退格、Ctrl 快捷键）、流式文本、工具调用/结果摘要、`/help` `/model` `/provider` `/effort` `/context` `/export` `/cost` `/status` `/quit`、Ctrl-C 中断回合 |
+| 存储与统计 | 输出文件 >4MB 保留头尾各 2MB；transcript 中间截断并保留完整文件；`meta.json` 计数器与上游字段命名一致 |
+
+### 未实现或有意简化
+
+| 上游能力 | 状态 | 说明 |
+|---|---|---|
+| ChatGPT OAuth / Google Vertex / GitHub Copilot 登录 | 未实现 | 仅支持 API key；`auth: "chatgpt"` / `"google"` / `copilot` 不工作；`login` 只保存 API key |
+| 自动上下文压缩（`compaction`） | 未实现 | 上游默认也关闭；溢出时直接以 `context_full` 结束，不调用摘要模型 |
+| Web UI / 桌面 Electron 应用 | 未实现 | 无 `web` 命令、无浏览器界面、无图片展示 Markdown 约定 |
+| ACP、MCP 客户端 | 未实现 | `acp` / `mcp` 子命令返回未实现提示；不向上下文注入 MCP 服务器说明 |
+| 文件快照、逐轮撤销、worktree | 未实现 | 无快照 git 仓库、无 `/undo`、无 worktree 管理 |
+| 模型目录同步、模型元数据 effort 表 | 未实现 | 只用内置价格/上下文窗口表；`models`、`check`、`stats`、`gc`、`update`、`skills` 未实现 |
+| 网关按模型路由、服务预设的 `{region}` 等占位符 | 未实现 | `gateway` 字段会写入配置但不参与路由；需要显式 `--provider/--api-base/--model` |
+| Prompt 缓存控制、缓存保活、Anthropic cache breakpoints | 未实现 | 不发送 `cache_control`；不调用 `cache_keepalive`；Responses 仍发送 `prompt_cache_key` 与 `session_id` |
+| WebSocket 传输、steer 中途插话 | 未实现 | 仅 HTTP SSE |
+| 交互输入图片（粘贴/拖入/文件名识别） | 未实现 | 可通过编辑 `transcript.json` 插入 `input_image`（data URL）使用；未做本地图片自动捕获 |
+| 斜杠命令展开（`/init`、`/review`、技能命令）、`!command` 快捷上下文 | 未实现 | 仅保留交互斜杠命令子集 |
+| `shell_environment_policy` 环境过滤 | 部分 | 字段被解析但不生效；bash 继承当前环境并额外设置 `SHELLLOOM_SESSION` |
+| `reasoning_effort: "persistent"`、Responses timing 条目 | 未实现 | 会回退为 `high`；不发送 clock 工具 |
+| `print` 的 `--json` 事件流、`--worktree` 等 | 未实现 | 无结构化事件输出 |
+| 原生 Windows | 未实现 | 仅 macOS / Linux |
+| transcript 图片“查看”编辑的专用 journal 字段 | 简化 | 会采纳图片追加，但不会额外统计 `viewed_images` |
+| 工具输出截断单位 | 差异 | 按字节截断（上游按 Unicode 字符）；完整输出仍保留在 `log/outputs/` |
+
+> 安全性没有改变：**ShellLoom 没有沙箱**。模型执行的命令拥有你的全部权限且不会在执行前询问；运行不可信任务时请使用容器或虚拟机，并只授予必要的密钥。
+
+---
+
+## 代码结构
+
+```
+src/
+  cli/          main.c              CLI 与子命令（login/status/sessions/doctor/运行模式）
+  ui/           repl.c lineedit.c   交互式终端界面、斜杠命令、流式展示、raw-mode 行编辑器
+  runtime/      agent.c session.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出
+  provider/     provider.c         Responses / Anthropic / Chat 的请求构造、SSE/JSON 解析与转换
+  config/       config.c auth.c    会话配置、全局设置、信任、价格/窗口查询；auth.json 密钥存储与隐藏输入
+  core/         util.c json.c sha256.c http.c   动态字符串与文件/路径工具、JSON DOM、SHA-256、libcurl POST/流式回调/取消
+  generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置与 _doc、价格/窗口表（生成自上游）
+tests/
+  fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
+  test_unit.c   86 项单元检查
+  run_tests.sh  254 项端到端检查
+  test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
+docs/
+  architecture.md 模块分层、调用链、数据格式与扩展点
+  testing.md      测试分层与假模型服务场景
+  naming.md       命名评估
+tutorials/
+  README.md       教程导览
+  01-build-and-first-run.md ... 10-safety-and-troubleshooting.md   10 章教程
+  examples/       离线示例脚本与示例项目（AGENTS.md、技能）
+```
+
+## 测试
+
+```bash
+make test
+```
+
+当前基线：**86 项单元检查全部通过；254 项端到端检查全部通过**。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+
+- Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
+- 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
+- 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
+- transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
+- 项目信任与 `AGENTS.md` 加载、容器式会话目录、非流式 JSON、`login/status/doctor/logout`；
+- 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
+- `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。
+
+教程中的两个离线示例也可以通过 `make tutorial-check` 运行；测试分层、假模型服务场景与扩展方法见 [docs/testing.md](docs/testing.md) 与教程第 8 章。
+
+## 许可证
+
+本项目采用 MIT 许可证（见 [LICENSE](LICENSE)）。内置系统提示词、默认配置说明、价格表与上下文窗口表派生自 `microsoft/FreeHand`（MIT，Copyright (c) Microsoft Corporation），详见 [NOTICE](NOTICE)。ShellLoom 与 Microsoft 无关联，也未获得其背书。
+
+`FreeHand` 名称与 `ShellLoom` 名称的评估见 [docs/naming.md](docs/naming.md)；正式发布前请自行完成目标法域的商标检索。

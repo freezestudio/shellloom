@@ -1,0 +1,808 @@
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include "agent.h"
+#include "auth.h"
+#include "config.h"
+#include "http.h"
+#include "lineedit.h"
+#include "repl.h"
+#include "session.h"
+#include "util.h"
+
+#include <curl/curl.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    const char *name;
+    const char *label;
+    const char *provider;
+    const char *env;
+    const char *api_base; /* NULL 表示提供方默认地址 */
+    const char *model;    /* NULL 表示沿用提供方默认模型 */
+} Service;
+
+static const Service SERVICES[] = {
+    {"openai", "OpenAI", SL_PROVIDER_RESPONSES, "OPENAI_API_KEY", NULL, NULL},
+    {"anthropic", "Anthropic", SL_PROVIDER_ANTHROPIC, "ANTHROPIC_API_KEY", NULL, NULL},
+    {"openrouter", "OpenRouter", SL_PROVIDER_CHAT, "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5"},
+    {"aimlapi", "AI/ML API", SL_PROVIDER_CHAT, "AIMLAPI_API_KEY", "https://api.aimlapi.com/v1", "anthropic/claude-opus-5.5"},
+    {"gemini", "Google Gemini", SL_PROVIDER_CHAT, "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon"},
+    {"deepseek", "DeepSeek", SL_PROVIDER_CHAT, "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", "deepseek-flash"},
+    {"kimi", "Moonshot Kimi", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.ai/v1", "kimi-k3.1-pro"},
+    {"kimi-cn", "Moonshot Kimi (CN)", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"},
+    {"qwen", "Alibaba Qwen", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max"},
+    {"qwen-cn", "Alibaba Qwen (CN)", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max"},
+    {"zai", "Z.ai GLM", SL_PROVIDER_CHAT, "ZAI_API_KEY", "https://api.z.ai/api/paas/v4", "glm-5.3"},
+    {"zhipu", "Zhipu GLM (CN)", SL_PROVIDER_CHAT, "ZHIPU_API_KEY", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3"},
+    {"minimax", "MiniMax", SL_PROVIDER_CHAT, "MINIMAX_API_KEY", "https://api.minimax.io/v1", "MiniMax-M3"},
+    {"minimax-cn", "MiniMax (CN)", SL_PROVIDER_CHAT, "MINIMAX_API_KEY", "https://api.minimax.cn/v1", "MiniMax-M3"},
+    {"xai", "xAI", SL_PROVIDER_CHAT, "XAI_API_KEY", "https://api.x.ai/v1", "grok-4.7"},
+    {"groq", "Groq", SL_PROVIDER_CHAT, "GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"},
+    {"mistral", "Mistral", SL_PROVIDER_CHAT, "MISTRAL_API_KEY", "https://api.mistral.ai/v1", "mistral-large-4"},
+    {NULL, NULL, NULL, NULL, NULL, NULL}};
+
+static const Service *find_service(const char *name) {
+    if (!name) return NULL;
+    for (int i = 0; SERVICES[i].name; i++) {
+        if (strcmp(SERVICES[i].name, name) == 0) return &SERVICES[i];
+    }
+    return NULL;
+}
+
+static void print_services(FILE *f) {
+    fprintf(f, "Available services for API-key sign-in:\n");
+    for (int i = 0; SERVICES[i].name; i++) {
+        fprintf(f, "  %-12s %-22s (%s)\n", SERVICES[i].name, SERVICES[i].label, SERVICES[i].env);
+    }
+}
+
+static void print_help(FILE *f) {
+    fprintf(f,
+        "ShellLoom %s — a pure-C agent harness: one bash tool, self-managed context, a meter.\n"
+        "\n"
+        "Usage:\n"
+        "  shellloom                         start an interactive session in this folder\n"
+        "  shellloom \"fix the failing test\"  start interactive with a first message\n"
+        "  shellloom -c                      continue the latest session here\n"
+        "  shellloom -p \"task\"               headless: activity on stderr, final reply on stdout\n"
+        "  shellloom -p - < task.txt         read the task from standard input\n"
+        "  shellloom --resume [ID]           resume a session by ID prefix (latest when omitted)\n"
+        "  shellloom --fork                  continue in a copy of the selected session\n"
+        "\n"
+        "Options:\n"
+        "  --model NAME        model sent to the API\n"
+        "  --effort LEVEL      reasoning effort: none|low|medium|high|xhigh|max\n"
+        "  --provider NAME     openai-responses | anthropic | openai-chat (new sessions)\n"
+        "  --api-base URL      API base address (new sessions)\n"
+        "  --api-key-env VAR   environment variable holding the API key\n"
+        "  -h, --help          show this help\n"
+        "  --version           show version\n"
+        "\n"
+        "Commands:\n"
+        "  login [SERVICE] [--default]   save an API key in ~/.shellloom/auth.json\n"
+        "  logout [SERVICE]              remove a saved API key\n"
+        "  status                        show sign-in and default provider settings\n"
+        "  sessions [--all]              list sessions (this folder by default)\n"
+        "  sessions export ID [--html] [-o FILE]   export a session\n"
+        "  sessions delete ID            move a session to the trash under ~/.shellloom\n"
+        "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
+        "  doctor                        offline environment self-check\n"
+        "  version                       show version\n"
+        "\n"
+        "Environment:\n"
+        "  SHELLLOOM_HOME     profile directory (default ~/.shellloom)\n"
+        "  SHELLLOOM_SESSION  run task.md headlessly inside this session directory when no task is given\n",
+        SL_VERSION);
+}
+
+static char *read_all_stdin(void) {
+    StrBuf sb;
+    sb_init(&sb);
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) sb_addn(&sb, buf, n);
+    return sb_detach(&sb);
+}
+
+static Json *overrides_new(void) { return j_obj(); }
+
+static void override_set(Json *ov, const char *key, const char *val) {
+    if (val && *val) j_obj_set_str(ov, key, val);
+}
+
+static char *join_positionals(char **pos, int n) {
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < n; i++) {
+        if (i) sb_addch(&sb, ' ');
+        sb_add(&sb, pos[i]);
+    }
+    return sb_detach(&sb);
+}
+
+/* ------------------------------------------------------------------ 子命令 */
+
+static int cmd_login(int argc, char **argv) {
+    int make_default = 0;
+    const char *service = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--default") == 0) make_default = 1;
+        else if (argv[i][0] == '-') {
+            fprintf(stderr, "login: unknown option %s\n", argv[i]);
+            return 1;
+        } else if (!service) service = argv[i];
+        else {
+            fprintf(stderr, "login: unexpected argument %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!service) {
+        printf("Sign in with an API key. (ChatGPT OAuth sign-in is not included in this pure-C build.)\n");
+        printf("Usage: shellloom login SERVICE [--default]\n\n");
+        print_services(stdout);
+        return 1;
+    }
+    const Service *svc = find_service(service);
+    if (!svc) {
+        fprintf(stderr, "Unknown service %s.\n", service);
+        print_services(stderr);
+        return 1;
+    }
+    char *prompt = xasprintf("%s API key (not shown): ", svc->label);
+    char *key = read_secret_line(prompt);
+    free(prompt);
+    if (!key || !*key) {
+        fprintf(stderr, "No key given; nothing was saved.\n");
+        free(key);
+        return 1;
+    }
+    /* 去掉首尾空白 */
+    char *trimmed = trim_dup(key);
+    free(key);
+    if (!trimmed[0]) {
+        fprintf(stderr, "No key given; nothing was saved.\n");
+        free(trimmed);
+        return 1;
+    }
+    if (auth_set_api_key(svc->env, trimmed) != 0) {
+        fprintf(stderr, "Could not write the key store.\n");
+        free(trimmed);
+        return 1;
+    }
+    char *store = auth_store_path();
+    printf("Saved in %s (only your account can read it). It is used when %s is not set in the environment.\n", store, svc->env);
+    free(store);
+    free(trimmed);
+    Json *settings = settings_read();
+    const char *cur = j_get_str(settings, "provider");
+    int make = make_default || !cur || !*cur;
+    if (make) {
+        const char *api_base = svc->api_base ? svc->api_base : provider_default_api_base(svc->provider);
+        const char *model = svc->model ? svc->model : provider_default_model(svc->provider);
+        j_obj_set_str(settings, "provider", svc->provider);
+        j_obj_set_str(settings, "api_base", api_base);
+        j_obj_set_str(settings, "api_key_env", svc->env);
+        if (model) j_obj_set_str(settings, "model", model);
+        settings_write(settings);
+        printf("New sessions use %s (%s, model %s).\n", svc->label, api_base, model ? model : "(choose with --model)");
+    } else {
+        char *flags = xasprintf("--provider %s --api-base %s --api-key-env %s%s%s", svc->provider,
+                                svc->api_base ? svc->api_base : provider_default_api_base(svc->provider), svc->env,
+                                svc->model ? " --model " : "", svc->model ? svc->model : "");
+        printf("Use it with `shellloom %s`, or make it the default: `shellloom login %s --default`.\n", flags, service);
+        free(flags);
+    }
+    j_free(settings);
+    return 0;
+}
+
+static int cmd_logout(int argc, char **argv) {
+    const char *service = argc > 0 ? argv[0] : NULL;
+    if (service) {
+        const Service *svc = find_service(service);
+        if (!svc) {
+            fprintf(stderr, "Unknown service %s.\n", service);
+            return 1;
+        }
+        int removed = 0;
+        auth_remove_api_key(svc->env, &removed);
+        if (removed) printf("Removed the saved %s key (%s).\n", svc->label, svc->env);
+        else printf("No saved key for %s.\n", svc->label);
+        return 0;
+    }
+    int any = 0;
+    for (int i = 0; SERVICES[i].name; i++) {
+        /* 同一个环境变量只删一次 */
+        int seen = 0;
+        for (int k = 0; k < i; k++) if (strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
+        if (seen) continue;
+        int removed = 0;
+        auth_remove_api_key(SERVICES[i].env, &removed);
+        if (removed) { printf("Removed %s (%s).\n", SERVICES[i].env, SERVICES[i].label); any = 1; }
+    }
+    if (!any) printf("No saved API keys.\n");
+    return 0;
+}
+
+static int cmd_status(void) {
+    char *home = sl_home();
+    char *settings_path = path_join(home, "config.json");
+    char *store = auth_store_path();
+    printf("home:     %s\nsettings: %s\nkeys:     %s\n", home, settings_path, store);
+    Json *settings = settings_read();
+    const char *provider = j_get_str(settings, "provider");
+    if (!provider) provider = SL_PROVIDER_RESPONSES;
+    const char *model = j_get_str(settings, "model");
+    if (!model) model = provider_default_model(provider);
+    const char *base = j_get_str(settings, "api_base");
+    if (!base) base = provider_default_api_base(provider);
+    printf("default:  %s · %s · %s\n", provider, model ? model : "(no model)", base);
+    printf("API keys:\n");
+    for (int i = 0; SERVICES[i].name; i++) {
+        int seen = 0;
+        for (int k = 0; k < i; k++) if (strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
+        if (seen) continue;
+        const char *envv = getenv(SERVICES[i].env);
+        char *store_key = auth_api_key(SERVICES[i].env);
+        int has_saved = 0;
+        if (envv && *envv) has_saved = 2;
+        else if (store_key) has_saved = 1;
+        if (has_saved) printf("  %-28s %s\n", SERVICES[i].env, has_saved == 2 ? "set in environment" : "saved in auth.json");
+        free(store_key);
+    }
+    int n = 0;
+    char **all = session_list_all(&n);
+    printf("sessions: %d under %s/sessions\n", n, home);
+    for (int i = 0; i < n; i++) free(all[i]);
+    free(all);
+    j_free(settings);
+    free(home); free(settings_path); free(store);
+    return 0;
+}
+
+static char *session_title_of(const char *dir, const SessionInfo *info) {
+    if (info->title && *info->title) return xstrdup(info->title);
+    char *jpath = path_join(dir, "log/journal.jsonl");
+    size_t len = 0;
+    char *journal = read_file(jpath, &len);
+    free(jpath);
+    char *title = NULL;
+    if (journal) {
+        char *save = NULL;
+        for (char *line = strtok_r(journal, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            Json *rec = j_parse(line, strlen(line), NULL);
+            if (rec && rec->type == J_OBJ) {
+                const char *kind = j_get_str(rec, "kind");
+                const char *text = j_get_str(rec, "text");
+                if (kind && strcmp(kind, "user") == 0 && text && *text) {
+                    text = session_strip_context_prefix(text);
+                    StrBuf sb;
+                    sb_init(&sb);
+                    int count = 0;
+                    for (const char *p = text; *p && count < 64; p++, count++) {
+                        char c = *p;
+                        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                        sb_addch(&sb, c);
+                    }
+                    title = sb_detach(&sb);
+                    j_free(rec);
+                    break;
+                }
+            }
+            j_free(rec);
+        }
+        free(journal);
+    }
+    if (!title) {
+        char *tpath = path_join(dir, "task.md");
+        char *task = read_file(tpath, NULL);
+        free(tpath);
+        if (task) {
+            char *trimmed = trim_dup(task);
+            title = xstrndup(trimmed, 64);
+            free(trimmed); free(task);
+        }
+    }
+    if (!title) title = xstrdup("(no messages yet)");
+    return title;
+}
+
+static char *resolve_session_arg(const char *id) {
+    if (!id || strcmp(id, "latest") == 0) return session_latest();
+    int matches = 0;
+    return session_resolve(id, &matches);
+}
+
+static int cmd_sessions(int argc, char **argv) {
+    if (argc > 0 && strcmp(argv[0], "export") == 0) {
+        argv++, argc--;
+        const char *id = NULL, *outfile = NULL;
+        int html = 0;
+        for (int i = 0; i < argc; i++) {
+            if (strcmp(argv[i], "--html") == 0) html = 1;
+            else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) outfile = argv[++i];
+            else if (!id) id = argv[i];
+            else { fprintf(stderr, "sessions export: unexpected argument %s\n", argv[i]); return 1; }
+        }
+        char *dir = resolve_session_arg(id);
+        if (!dir) {
+            fprintf(stderr, "No single session matches %s (see `shellloom sessions --all`).\n", id ? id : "latest");
+            return 1;
+        }
+        char *content = html ? session_export_html(dir) : session_export_markdown(dir, 60);
+        char *default_name = xasprintf("shellloom-%s.%s", path_basename(dir), html ? "html" : "md");
+        const char *path = outfile ? outfile : default_name;
+        if (write_file(path, content, strlen(content)) != 0) {
+            fprintf(stderr, "Could not write %s: %s\n", path, strerror(errno));
+            free(content); free(default_name); free(dir);
+            return 1;
+        }
+        printf("Exported %s\n", path);
+        free(content); free(default_name); free(dir);
+        return 0;
+    }
+    if (argc > 0 && strcmp(argv[0], "delete") == 0) {
+        if (argc < 2) { fprintf(stderr, "Usage: shellloom sessions delete ID\n"); return 1; }
+        char *dir = resolve_session_arg(argv[1]);
+        if (!dir) { fprintf(stderr, "No single session matches %s.\n", argv[1]); return 1; }
+        if (session_trash(dir) != 0) {
+            fprintf(stderr, "Could not delete %s\n", dir);
+            free(dir);
+            return 1;
+        }
+        printf("Moved to trash: %s\n", dir);
+        free(dir);
+        return 0;
+    }
+    int all = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--all") == 0) all = 1;
+        else { fprintf(stderr, "sessions: unknown option %s\n", argv[i]); return 1; }
+    }
+    char cwdbuf[PATH_MAX];
+    const char *cwd = getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
+    char resolved[PATH_MAX];
+    const char *want = realpath(cwd, resolved) ? resolved : cwd;
+    int n = 0;
+    char **all_dirs = session_list_all(&n);
+    printf("%-26s %-8s %-19s %s\n", "ID", "MODE", "CREATED", "TITLE");
+    int shown = 0;
+    for (int i = 0; i < n; i++) {
+        SessionInfo info;
+        if (session_read_info(all_dirs[i], &info) != 0) { session_info_free(&info); continue; }
+        char target[PATH_MAX];
+        const char *tcwd = realpath(info.cwd, target) ? target : info.cwd;
+        if (!all && strcmp(tcwd, want) != 0) { session_info_free(&info); continue; }
+        char *title = session_title_of(all_dirs[i], &info);
+        char created[20] = "";
+        if (info.created && strlen(info.created) >= 19) memcpy(created, info.created, 19);
+        printf("%-26s %-8s %-19s %s\n", info.id ? info.id : path_basename(all_dirs[i]), info.interactive ? "tty" : "print",
+               created, title);
+        if (all) printf("    cwd: %s\n", info.cwd);
+        free(title);
+        session_info_free(&info);
+        shown++;
+    }
+    if (shown == 0) printf("(no sessions%s)\n", all ? "" : " in this folder; use --all to list every session");
+    for (int i = 0; i < n; i++) free(all_dirs[i]);
+    free(all_dirs);
+    return 0;
+}
+
+static int cmd_doctor(void) {
+    int problems = 0;
+    char *home = sl_home();
+    char *probe = path_join(home, ".doctor-probe");
+    int ok = write_file(probe, "ok", 2) == 0;
+    if (ok) unlink(probe);
+    printf("[%s] profile directory writable: %s\n", ok ? "ok" : "FAIL", home);
+    if (!ok) problems++;
+    free(probe);
+    Json *settings = settings_read();
+    printf("[ok] settings readable: %s/config.json\n", home);
+    j_free(settings);
+    char *argv_bash[] = {"bash", "-lc", "echo ok", NULL};
+    char *out = NULL;
+    int rc = run_capture(argv_bash, NULL, &out, NULL);
+    ok = rc == 0 && out && strstr(out, "ok") != NULL;
+    printf("[%s] bash available for the bash tool\n", ok ? "ok" : "FAIL");
+    if (!ok) problems++;
+    free(out);
+    char *argv_git[] = {"git", "--version", NULL};
+    out = NULL;
+    ok = run_capture(argv_git, NULL, &out, NULL) == 0;
+    char *gitline = out ? trim_dup(out) : xstrdup("optional");
+    printf("[%s] git available: %s\n", ok ? "ok" : "warn", gitline);
+    free(gitline);
+    free(out);
+    printf("[ok] libcurl: %s\n", curl_version());
+    int n = 0;
+    Json *saved = auth_saved_key_names();
+    for (int i = 0; SERVICES[i].name; i++) {
+        int seen = 0;
+        for (int k = 0; k < i; k++) if (strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
+        if (seen) continue;
+        char *key = auth_api_key(SERVICES[i].env);
+        if (key) { printf("[ok] credential: %s\n", SERVICES[i].env); n++; }
+        free(key);
+    }
+    if (n == 0) printf("[info] no API key configured yet; run `shellloom login openai` or `shellloom login anthropic`\n");
+    j_free(saved);
+    free(home);
+    return problems ? 1 : 0;
+}
+
+static int cmd_unavailable(const char *what) {
+    fprintf(stderr, "`shellloom %s` is not implemented in this pure-C build. See README.md (parity table) for what is covered.\n", what);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ 运行辅助 */
+
+static int ask_trust(const char *cwd) {
+    int tr = settings_trust(cwd);
+    if (tr != -1) return tr;
+    int nf = 0;
+    char **files = session_project_files(cwd, &nf);
+    for (int i = 0; i < nf; i++) free(files[i]);
+    free(files);
+    if (nf == 0) return 1;
+    fprintf(stderr, "This folder has instructions for the model (AGENTS.md). Trust this folder and load them? [y/N] ");
+    fflush(stderr);
+    char buf[64];
+    if (!fgets(buf, sizeof(buf), stdin)) return 0;
+    int yes = buf[0] == 'y' || buf[0] == 'Y';
+    settings_set_trust(cwd, yes);
+    return yes;
+}
+
+static void apply_overrides_agent(Agent *a, const Json *ov) {
+    int changed = 0;
+    const char *m = j_get_str(ov, "model");
+    if (m && *m) {
+        free(a->cfg.model);
+        a->cfg.model = xstrdup(m);
+        long long w = context_window_for_model(m);
+        if (w > 0) a->cfg.context_window = (long)w;
+        changed = 1;
+    }
+    const char *e = j_get_str(ov, "effort");
+    if (e && *e) {
+        free(a->cfg.reasoning_effort);
+        a->cfg.reasoning_effort = xstrdup(strcmp(e, "persistent") == 0 ? "high" : e);
+        changed = 1;
+    }
+    if (changed) agent_save_config(a);
+}
+
+static int run_headless_new(const char *cwd, Json *cfgjson, const char *task) {
+    if (!task || !*task) {
+        fprintf(stderr, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.\n");
+        return 1;
+    }
+    char *dir = session_create(cwd, 0, cfgjson);
+    if (!dir) {
+        fprintf(stderr, "Could not create a session directory.\n");
+        return 1;
+    }
+    Config check;
+    memset(&check, 0, sizeof(check));
+    config_init_defaults(&check);
+    config_load(&check, dir, NULL);
+    char *problem = agent_credentials_problem(&check);
+    config_free(&check);
+    if (problem) {
+        fprintf(stderr, "%s\n", problem);
+        free(problem);
+        rm_rf(dir);
+        free(dir);
+        return 1;
+    }
+    int tr = settings_trust(cwd);
+    int trusted = tr == 1;
+    if (!trusted) {
+        int nf = 0;
+        char **files = session_project_files(cwd, &nf);
+        for (int i = 0; i < nf; i++) free(files[i]);
+        free(files);
+        if (nf > 0) {
+            fprintf(stderr, "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
+                            "run `shellloom` here once and trust the folder.\n");
+        }
+    }
+    char *context = session_context_block(cwd, trusted);
+    char *taskmd = xasprintf("%s%s\n", context, task);
+    char *tpath = path_join(dir, "task.md");
+    write_file_atomic(tpath, taskmd, strlen(taskmd), 0644);
+    free(tpath); free(taskmd); free(context);
+    Agent *a = agent_new(dir, 0);
+    char *status = NULL, *summary = NULL;
+    int rc = agent_run_headless(a, &status, &summary);
+    if (summary && *summary) {
+        FILE *out = rc == 0 ? stdout : stderr;
+        fprintf(out, "%s\n", summary);
+    }
+    free(status); free(summary);
+    agent_free(a);
+    free(dir);
+    return rc;
+}
+
+static int run_interactive(const char *cwd, const char *session_dir, Json *cfgjson, const Json *overrides,
+                           const char *initial_message, int new_session) {
+    char *dir = NULL;
+    Agent *a = NULL;
+    if (session_dir) {
+        dir = xstrdup(session_dir);
+        a = agent_new(dir, 1);
+        agent_start(a);
+        apply_overrides_agent(a, overrides);
+    } else {
+        int trusted = ask_trust(cwd);
+        j_obj_set_bool(cfgjson, "project_instructions", trusted);
+        char *problem = NULL;
+        {
+            Config check;
+            memset(&check, 0, sizeof(check));
+            config_init_defaults(&check);
+            /* 用临时解析模拟 config_load 的合并结果需要目录；直接在创建后由 agent 读取更简单，
+             * 这里仅根据传入的 cfgjson 检查官方地址缺 key 的情况。 */
+            const char *prov = j_get_str(cfgjson, "provider");
+            const char *base = j_get_str(cfgjson, "api_base");
+            const char *env = j_get_str(cfgjson, "api_key_env");
+            const char *own = provider_default_api_base(prov);
+            int official = 0;
+            if (own && *own && base) {
+                size_t bl = strlen(base), ol = strlen(own);
+                while (bl > 0 && base[bl - 1] == '/') bl--;
+                while (ol > 0 && own[ol - 1] == '/') ol--;
+                official = bl == ol && strncmp(base, own, ol) == 0;
+            }
+            if (official && prov && strcmp(prov, SL_PROVIDER_CHAT) != 0) {
+                char *key = auth_api_key(env);
+                if (key) free(key);
+                else {
+                    const char *use_env = env ? env : provider_default_api_key_env(prov);
+                    if (strcmp(prov, SL_PROVIDER_ANTHROPIC) == 0) {
+                        problem = xasprintf("No Anthropic API key. Save one with `shellloom login anthropic`, or set %s.",
+                                            use_env);
+                    } else {
+                        problem = xasprintf("Not signed in. Save an API key with `shellloom login openai` (or set %s).", use_env);
+                    }
+                }
+            }
+            config_free(&check);
+        }
+        if (problem) {
+            fprintf(stderr, "shellloom: warning: %s\n", problem);
+            free(problem);
+        }
+        dir = session_create(cwd, 1, cfgjson);
+        if (!dir) {
+            fprintf(stderr, "Could not create a session directory.\n");
+            return 1;
+        }
+        a = agent_new(dir, 1);
+        agent_start(a);
+    }
+    int rc = repl_run(a, initial_message);
+    agent_free(a);
+    free(dir);
+    (void)new_session;
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    agent_install_signal_handlers();
+    http_global_init();
+
+    if (argc >= 2) {
+        const char *cmd = argv[1];
+        if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
+            print_help(stdout);
+            return 0;
+        }
+        if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0 || strcmp(cmd, "-V") == 0) {
+            printf("%s %s\n", SL_NAME, SL_VERSION);
+            return 0;
+        }
+        if (strcmp(cmd, "login") == 0) return cmd_login(argc - 2, argv + 2);
+        if (strcmp(cmd, "logout") == 0) return cmd_logout(argc - 2, argv + 2);
+        if (strcmp(cmd, "status") == 0) return cmd_status();
+        if (strcmp(cmd, "sessions") == 0) return cmd_sessions(argc - 2, argv + 2);
+        if (strcmp(cmd, "export") == 0) {
+            char **nargv = xmalloc((size_t)(argc + 2) * sizeof(char *));
+            nargv[0] = (char *)"export";
+            for (int i = 2; i < argc; i++) nargv[i - 1] = argv[i];
+            int rc = cmd_sessions(argc - 1, nargv);
+            free(nargv);
+            return rc;
+        }
+        if (strcmp(cmd, "doctor") == 0) return cmd_doctor();
+        if (strcmp(cmd, "web") == 0 || strcmp(cmd, "check") == 0 || strcmp(cmd, "models") == 0 ||
+            strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 || strcmp(cmd, "skills") == 0 ||
+            strcmp(cmd, "gc") == 0 || strcmp(cmd, "stats") == 0 || strcmp(cmd, "update") == 0) {
+            return cmd_unavailable(cmd);
+        }
+    }
+
+    int start = 1;
+    if (argc >= 2 && strcmp(argv[1], "run") == 0) start = 2;
+
+    int has_print = 0, cont = 0, fork_flag = 0, has_resume = 0;
+    const char *print_task = NULL;
+    const char *resume_id = NULL;
+    Json *ov = overrides_new();
+    char **pos = xcalloc((size_t)(argc + 1), sizeof(char *));
+    int npos = 0;
+    for (int i = start; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) { print_help(stdout); return 0; }
+        if (strcmp(arg, "--version") == 0) { printf("%s %s\n", SL_NAME, SL_VERSION); return 0; }
+        if (strcmp(arg, "-p") == 0 || strcmp(arg, "--print") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "%s needs a task\n", arg); return 2; }
+            has_print = 1;
+            print_task = argv[++i];
+        } else if (strcmp(arg, "-c") == 0 || strcmp(arg, "--continue") == 0) {
+            cont = 1;
+        } else if (strcmp(arg, "--resume") == 0) {
+            has_resume = 1;
+            if (i + 1 < argc && argv[i + 1][0] != '-') resume_id = argv[++i];
+        } else if (starts_with(arg, "--resume=")) {
+            has_resume = 1;
+            resume_id = arg + 9;
+        } else if (strcmp(arg, "--session") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "--session needs an ID\n"); return 2; }
+            has_resume = 1;
+            resume_id = argv[++i];
+        } else if (strcmp(arg, "--fork") == 0) {
+            fork_flag = 1;
+        } else if (strcmp(arg, "--model") == 0 || strcmp(arg, "--effort") == 0 || strcmp(arg, "--provider") == 0 ||
+                   strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); return 2; }
+            const char *val = argv[++i];
+            if (strcmp(arg, "--model") == 0) override_set(ov, "model", val);
+            else if (strcmp(arg, "--effort") == 0) override_set(ov, "effort", val);
+            else if (strcmp(arg, "--provider") == 0) override_set(ov, "provider", val);
+            else if (strcmp(arg, "--api-base") == 0) override_set(ov, "api_base", val);
+            else override_set(ov, "api_key_env", val);
+        } else if (starts_with(arg, "--model=")) override_set(ov, "model", arg + 8);
+        else if (starts_with(arg, "--effort=")) override_set(ov, "effort", arg + 9);
+        else if (starts_with(arg, "--provider=")) override_set(ov, "provider", arg + 11);
+        else if (starts_with(arg, "--api-base=")) override_set(ov, "api_base", arg + 11);
+        else if (starts_with(arg, "--api-key-env=")) override_set(ov, "api_key_env", arg + 14);
+        else if (arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "Unknown option %s (see `shellloom --help`).\n", arg);
+            return 2;
+        } else {
+            pos[npos++] = argv[i];
+        }
+    }
+    const char *prov_override = j_get_str(ov, "provider");
+    if (prov_override && !provider_valid_name(prov_override)) {
+        fprintf(stderr, "Unknown provider %s; choose openai-responses, anthropic or openai-chat.\n", prov_override);
+        return 2;
+    }
+
+    char cwdbuf[PATH_MAX];
+    if (!getcwd(cwdbuf, sizeof(cwdbuf))) {
+        fprintf(stderr, "shellloom: cannot determine the current directory\n");
+        return 1;
+    }
+    char resolved[PATH_MAX];
+    char *cwd = xstrdup(realpath(cwdbuf, resolved) ? resolved : cwdbuf);
+
+    /* 容器式运行：SHELLLOOM_SESSION 指定目录且没有给出任务 */
+    const char *env_session = getenv("SHELLLOOM_SESSION");
+    if (!has_print && !cont && !has_resume && npos == 0 && env_session && *env_session) {
+        Agent *a = agent_new(env_session, 0);
+        char *status = NULL, *summary = NULL;
+        int rc = agent_run_headless(a, &status, &summary);
+        if (summary && *summary) fprintf(rc == 0 ? stdout : stderr, "%s\n", summary);
+        free(status); free(summary);
+        agent_free(a);
+        free(cwd);
+        return rc;
+    }
+
+    /* 无界面任务文本 */
+    char *headless_task = NULL;
+    if (has_print) {
+        if (strcmp(print_task, "-") == 0) headless_task = read_all_stdin();
+        else headless_task = xstrdup(print_task);
+    } else if (npos > 0 && has_resume == 0 && !cont) {
+        /* 位置参数在交互模式下作为首条消息；在无 -p 时也视作交互首条消息 */
+    }
+
+    /* 选择已有会话 */
+    char *selected = NULL;
+    if (has_resume) {
+        if (resume_id) {
+            int matches = 0;
+            selected = session_resolve(resume_id, &matches);
+            if (!selected) {
+                fprintf(stderr, "No single session matches '%s' (see `shellloom sessions --all`).\n", resume_id);
+                free(cwd); return 1;
+            }
+        } else {
+            selected = session_for_cwd(cwd, has_print ? 0 : 1);
+            if (!selected) {
+                fprintf(stderr, "No earlier session in this directory to resume.\n");
+                free(cwd); return 1;
+            }
+        }
+    } else if (cont) {
+        selected = session_for_cwd(cwd, has_print ? 0 : 1);
+        if (!selected) {
+            fprintf(stderr, "No earlier session in this directory; starting a new one.\n");
+        }
+    }
+    if (selected && fork_flag) {
+        char *copy = session_fork(selected);
+        if (!copy) {
+            fprintf(stderr, "Could not fork %s\n", selected);
+            free(selected); free(cwd); return 1;
+        }
+        fprintf(stderr, "Forked %s into %s.\n", path_basename(selected), path_basename(copy));
+        free(selected);
+        selected = copy;
+    }
+
+    if (has_print) {
+        if (selected) {
+            Agent *a = agent_new(selected, 0);
+            agent_start(a);
+            apply_overrides_agent(a, ov);
+            char *status = NULL, *summary = NULL;
+            int rc = agent_run_headless_message(a, headless_task, &status, &summary);
+            if (summary && *summary) fprintf(rc == 0 ? stdout : stderr, "%s\n", summary);
+            free(status); free(summary);
+            agent_free(a);
+            free(selected); free(headless_task); free(cwd); j_free(ov); free(pos);
+            return rc;
+        }
+        Json *settings = settings_read();
+        Json *cfgjson = config_new_session_json(cwd, 0, settings, ov);
+        if (!j_get_str(cfgjson, "model")) {
+            fprintf(stderr, "A chat-completions session needs a model: pass --model NAME (for example "
+                            "`shellloom --provider openai-chat --api-base URL --api-key-env VAR --model MODEL -p TASK`).\n");
+            j_free(cfgjson); j_free(settings); free(headless_task); free(cwd); j_free(ov); free(pos);
+            return 1;
+        }
+        int rc = run_headless_new(cwd, cfgjson, headless_task);
+        j_free(cfgjson); j_free(settings);
+        free(headless_task); free(cwd); j_free(ov); free(pos);
+        return rc;
+    }
+
+    /* 交互模式 */
+    Json *settings = settings_read();
+    char *initial = npos > 0 ? join_positionals(pos, npos) : NULL;
+    if (selected) {
+        if (initial) {
+            int rc = run_interactive(cwd, selected, NULL, ov, initial, 0);
+            free(initial); free(selected); free(cwd); j_free(ov); j_free(settings); free(pos);
+            return rc;
+        }
+        int rc = run_interactive(cwd, selected, NULL, ov, NULL, 0);
+        free(selected); free(cwd); j_free(ov); j_free(settings); free(pos);
+        return rc;
+    }
+    Json *cfgjson = config_new_session_json(cwd, 1, settings, ov);
+    if (!j_get_str(cfgjson, "model")) {
+        fprintf(stderr, "A chat-completions session needs a model: pass --model NAME (for example "
+                        "`shellloom --provider openai-chat --api-base URL --api-key-env VAR --model MODEL`).\n");
+        j_free(cfgjson); j_free(settings); free(initial); free(cwd); j_free(ov); free(pos);
+        return 1;
+    }
+    int rc = run_interactive(cwd, NULL, cfgjson, ov, initial, 1);
+    j_free(cfgjson); j_free(settings);
+    free(initial); free(cwd); j_free(ov); free(pos);
+    return rc;
+}

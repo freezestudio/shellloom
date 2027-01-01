@@ -1,0 +1,45 @@
+/* shellloom — 会话目录、上下文块、会话匹配与导出。 */
+#ifndef SHELLLOOM_SESSION_H
+#define SHELLLOOM_SESSION_H
+
+#include "json.h"
+
+typedef struct {
+    char *path;
+    char *id;
+    char *cwd;
+    char *created;
+    char *title;
+    int interactive;
+} SessionInfo;
+
+char *sessions_dir(void);
+char *session_new_id(void);
+/* 新建会话目录：写入 prompt.md、config.json、session.json。返回目录路径。 */
+char *session_create(const char *cwd, int interactive, const Json *config);
+int session_read_info(const char *dir, SessionInfo *out);
+void session_info_free(SessionInfo *info);
+int session_set_title(const char *dir, const char *title);
+
+/* 按目录名倒序返回全部会话目录（调用者 free 数组和每项）。 */
+char **session_list_all(int *count);
+/* 当前目录最近一次会话；interactive_only 为真时只看交互会话。 */
+char *session_for_cwd(const char *cwd, int interactive_only);
+/* 按 ID 前缀匹配；*>1 表示歧义，0 成功。 */
+char *session_resolve(const char *prefix, int *matches);
+char *session_latest(void);
+char *session_fork(const char *dir);
+int session_trash(const char *dir);
+
+/* 上下文块（环境、AGENTS.md、技能列表）。 */
+char *session_context_block(const char *cwd, int include_project);
+/* 项目说明文件（AGENTS.md / CLAUDE.md），返回路径数组，数量写入 count。 */
+char **session_project_files(const char *cwd, int *count);
+
+/* 导出：Markdown 或带样式的 HTML。 */
+char *session_export_markdown(const char *dir, int max_output_lines);
+char *session_export_html(const char *dir);
+/* 去掉交互/无界面首条消息前的 <context>...</context> 块，只留下用户文本。 */
+const char *session_strip_context_prefix(const char *text);
+
+#endif

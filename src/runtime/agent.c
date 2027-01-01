@@ -1,0 +1,1813 @@
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#include "agent.h"
+#include "auth.h"
+#include "http.h"
+#include "prompt_text.h"
+#include "provider.h"
+#include "sha256.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pwd.h>
+#include <regex.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define RETRY_DELAY_S 0.2
+#define CONNECTION_RETRY_DELAY_S 5.0
+#define NO_RESULT "[harness] this tool call has no result: the agent process stopped before it returned"
+#define USAGE_LIMIT_CODE "subscription_sharing_usage_limit_exceeded"
+
+static int regex_search_a(const char *pattern, const char *text, int icase);
+
+volatile sig_atomic_t sl_cancel = 0;
+static volatile sig_atomic_t g_child_pgid = 0;
+
+void agent_reset_cancel(void) { sl_cancel = 0; }
+int agent_cancelled(void) { return sl_cancel != 0; }
+void agent_request_cancel(void) { sl_cancel = 1; }
+
+static void on_signal(int sig) {
+    (void)sig;
+    sl_cancel = 1;
+    pid_t pg = (pid_t)g_child_pgid;
+    if (pg > 0) {
+        kill(-pg, SIGKILL);
+        kill(pg, SIGKILL);
+    }
+}
+
+void agent_install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* 不设置 SA_RESTART，使阻塞中的 read 能被打断 */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static int cancel_check(void) { return sl_cancel != 0; }
+
+/* ------------------------------------------------------------------ meta 辅助 */
+
+static void meta_set_num(Json *m, const char *k, double v) { j_obj_set_num(m, k, v); }
+static void meta_set_str(Json *m, const char *k, const char *v) { j_obj_set_str(m, k, v); }
+static void meta_set_bool(Json *m, const char *k, int v) { j_obj_set_bool(m, k, v); }
+static double meta_num(const Json *m, const char *k) { return j_get_num(m, k, 0); }
+static long meta_long(const Json *m, const char *k) { return (long)j_get_num(m, k, 0); }
+static void meta_add(Json *m, const char *k, double delta) { meta_set_num(m, k, meta_num(m, k) + delta); }
+
+static double round_n(double v, double scale) { return round(v * scale) / scale; }
+
+/* ------------------------------------------------------------------ 日志 */
+
+void agent_log(Agent *a, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *msg = xmalloc((size_t)(n > 0 ? n : 0) + 1);
+    vsnprintf(msg, (size_t)(n > 0 ? n : 0) + 1, fmt, ap2);
+    va_end(ap2);
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char ts[16];
+    strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
+    char *line = xasprintf("%s %s", ts, msg);
+    char *path = path_join(a->log_dir, "harness.log");
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fputs(line, f);
+        fputc('\n', f);
+        fclose(f);
+    }
+    free(path);
+    if (a->log_stderr) {
+        fprintf(stderr, "%s\n", line);
+        fflush(stderr);
+    }
+    if (a->cb.log) a->cb.log(line, a->cb.ud);
+    free(line);
+    free(msg);
+}
+
+void agent_journal(Agent *a, const char *kind, Json *fields) {
+    Json *rec = j_obj();
+    j_obj_set_num(rec, "ts", round_n(now_ts(), 1000.0));
+    j_obj_set_num(rec, "turn", meta_num(a->meta, "turn"));
+    j_obj_set_str(rec, "kind", kind);
+    if (fields && fields->type == J_OBJ) {
+        for (size_t i = 0; i < fields->u.obj.len; i++) {
+            j_obj_set(rec, fields->u.obj.mem[i].key, j_dup(fields->u.obj.mem[i].val));
+        }
+    }
+    j_free(fields);
+    char *line = j_stringify_compact(rec);
+    j_free(rec);
+    char *path = path_join(a->log_dir, "journal.jsonl");
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fputs(line, f);
+        fputc('\n', f);
+        fclose(f);
+    }
+    free(path);
+    free(line);
+}
+
+static void journal_note(Agent *a, const char *kind, const char *key, const char *val) {
+    Json *f = j_obj();
+    j_obj_set_str(f, key, val ? val : "");
+    agent_journal(a, kind, f);
+}
+
+/* ------------------------------------------------------------------ 生命周期 */
+
+static Json *meta_initial(void) {
+    char sid[33];
+    random_hex(sid, 16);
+    Json *m = j_obj();
+    j_obj_set_num(m, "turn", 0);
+    j_obj_set_num(m, "t0", now_ts());
+    j_obj_set_str(m, "status", "running");
+    j_obj_set_null(m, "finish_summary");
+    j_obj_set_num(m, "model_calls", 0);
+    j_obj_set_num(m, "input_tokens", 0);
+    j_obj_set_num(m, "cached_tokens", 0);
+    j_obj_set_num(m, "cache_write_tokens", 0);
+    j_obj_set_num(m, "output_tokens", 0);
+    j_obj_set_num(m, "reasoning_tokens", 0);
+    j_obj_set_num(m, "cost_usd", 0);
+    j_obj_set_num(m, "last_context_tokens", 0);
+    j_obj_set_num(m, "model_latency_s", 0);
+    j_obj_set_num(m, "throttle_waits", 0);
+    j_obj_set_num(m, "throttle_wait_s", 0);
+    j_obj_set_num(m, "tool_calls", 0);
+    j_obj_set_num(m, "bash_calls", 0);
+    j_obj_set_num(m, "patches", 0);
+    j_obj_set_num(m, "images", 0);
+    j_obj_set_num(m, "restarts", 0);
+    j_obj_set_num(m, "crashes", 0);
+    j_obj_set_num(m, "transcript_edits", 0);
+    j_obj_set_num(m, "config_reloads", 0);
+    j_obj_set_num(m, "prompt_reloads", 0);
+    j_obj_set_str(m, "src_hash", "");
+    j_obj_set_str(m, "transcript_sha", "");
+    j_obj_set_str(m, "version", SL_VERSION);
+    j_obj_set_bool(m, "cost_known", 1);
+    j_obj_set_str(m, "session_id", sid);
+    j_obj_set_null(m, "auth");
+    return m;
+}
+
+Agent *agent_new(const char *session_dir, int interactive) {
+    Agent *a = xcalloc(1, sizeof(Agent));
+    a->root = xstrdup(session_dir);
+    a->log_dir = path_join(session_dir, "log");
+    a->state_dir = path_join(session_dir, ".state");
+    a->out_dir = path_join(a->log_dir, "outputs");
+    mkdir_p(a->log_dir, 0755);
+    mkdir_p(a->state_dir, 0700);
+    mkdir_p(a->out_dir, 0755);
+    memset(&a->cfg, 0, sizeof(a->cfg));
+    config_init_defaults(&a->cfg);
+    a->items = j_arr();
+    a->edit_tail = j_arr();
+    sb_init(&a->notes);
+    a->meta = meta_initial();
+    a->step_len = -1;
+    a->lock_fd = -1;
+    a->interactive = interactive ? 1 : 0;
+    a->prompt = xstrdup("");
+    struct passwd *pw = getpwuid(getuid());
+    a->shell_user = xstrdup((pw && pw->pw_name && *pw->pw_name) ? pw->pw_name : "root");
+    http_set_cancel_check(cancel_check);
+    return a;
+}
+
+void agent_free(Agent *a) {
+    if (!a) return;
+    if (a->lock_fd >= 0) close(a->lock_fd);
+    free(a->root); free(a->log_dir); free(a->state_dir); free(a->out_dir);
+    config_free(&a->cfg);
+    free(a->prompt);
+    j_free(a->items);
+    j_free(a->edit_tail);
+    sb_free(&a->notes);
+    j_free(a->meta);
+    free(a->shell_user);
+    free(a);
+}
+
+void agent_reload_prompt(Agent *a) {
+    char *p = path_join(a->root, "prompt.md");
+    size_t len = 0;
+    char *raw = read_file(p, &len);
+    if (!raw) {
+        raw = xstrdup("You are a coding agent.\n");
+        write_file_atomic(p, raw, strlen(raw), 0644);
+    }
+    free(p);
+    char *tp = path_join(a->root, "transcript.json");
+    const char *prov = a->cfg.provider ? a->cfg.provider : SL_PROVIDER_RESPONSES;
+    char *s1 = str_replace_all(raw, "{transcript_path}", tp);
+    char *s2 = str_replace_all(s1, "{image_part}", provider_image_part(prov));
+    StrBuf out;
+    sb_init(&out);
+    sb_add(&out, s2);
+    if (a->cfg.progress_updates) {
+        sb_add(&out,
+            "\n## Progress updates\n"
+            "Before your first tool call, state in one sentence what you are about to do. While working, give short updates at\n"
+            "key moments: when you find something, change direction, or hit a blocker. Brief is good; silent is not. One sentence\n"
+            "per update is almost always enough. Use the person's language.\n"
+            "Share useful findings, decisions and next steps, not your internal deliberation. Group related operations into one\n"
+            "update rather than narrating each tool call. Do not invent progress or repeat an update when nothing has changed.\n"
+            "Before a lengthy operation, briefly say what you are doing and why. If work remains, include your update with the\n"
+            "next tool call in the same response: a reply without a tool call ends your turn. Finish with the result, not a promise\n"
+            "to keep working.\n");
+    }
+    free(a->prompt);
+    a->prompt = sb_detach(&out);
+    free(raw); free(tp); free(s1); free(s2);
+}
+
+/* 从 transcript.json 原始字节解析出 items 数组（接受 {"items": [...]} 或 [...]）。 */
+static Json *parse_transcript_items(const char *raw, size_t len) {
+    Json *data = j_parse(raw, len, NULL);
+    if (!data) return NULL;
+    Json *items = NULL;
+    if (data->type == J_OBJ) {
+        Json *v = j_get(data, "items");
+        if (v && v->type == J_ARR) items = j_dup(v);
+    } else if (data->type == J_ARR) {
+        items = j_dup(data);
+    }
+    j_free(data);
+    if (!items) return NULL;
+    for (size_t i = 0; i < j_len(items); i++) {
+        Json *it = j_arr_get(items, i);
+        if (!it || it->type != J_OBJ) {
+            j_free(items);
+            return NULL;
+        }
+    }
+    return items;
+}
+
+static long recover_turn(Agent *a) {
+    long last = 0;
+    DIR *d = opendir(a->out_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            long t = 0, c = 0;
+            if (sscanf(ent->d_name, "t%ld_c%ld.txt", &t, &c) == 2 && t > last) last = t;
+        }
+        closedir(d);
+    }
+    char *jpath = path_join(a->log_dir, "journal.jsonl");
+    size_t len = 0;
+    char *journal = read_file(jpath, &len);
+    free(jpath);
+    if (journal) {
+        char *save = NULL;
+        for (char *line = strtok_r(journal, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            Json *rec = j_parse(line, strlen(line), NULL);
+            if (rec && rec->type == J_OBJ) {
+                Json *tv = j_get(rec, "turn");
+                if (tv && tv->type == J_NUM && (long)tv->u.num > last) last = (long)tv->u.num;
+            }
+            j_free(rec);
+        }
+        free(journal);
+    }
+    return last;
+}
+
+static int load_state(Agent *a) {
+    char *mpath = path_join(a->state_dir, "meta.json");
+    Json *meta = config_read_json(mpath);
+    free(mpath);
+    int had_meta = meta && meta->type == J_OBJ;
+    int had_cost_field = 0;
+    if (had_meta) {
+        for (size_t i = 0; i < meta->u.obj.len; i++) {
+            const char *k = meta->u.obj.mem[i].key;
+            if (strcmp(k, "cost_usd") == 0) had_cost_field = 1;
+            j_obj_set(a->meta, k, j_dup(meta->u.obj.mem[i].val));
+        }
+    }
+    j_free(meta);
+    Json *tv = j_get(a->meta, "turn");
+    if (!tv || tv->type != J_NUM || tv->u.num < 0) meta_set_num(a->meta, "turn", (double)recover_turn(a));
+    a->edited_pending = j_get_bool(a->meta, "transcript_edit_pending", 0);
+    j_free(a->edit_tail);
+    a->edit_tail = j_arr();
+    Json *et = j_get(a->meta, "transcript_edit_tail");
+    if (a->edited_pending && et && et->type == J_ARR) a->edit_tail = j_dup(et);
+
+    char *tpath = path_join(a->root, "transcript.json");
+    size_t len = 0;
+    char *raw = read_file(tpath, &len);
+    free(tpath);
+    if (!raw) return had_meta;
+    char sha[65];
+    sha256_hex(raw, len, sha);
+    const char *saved_sha = j_get_str(a->meta, "transcript_sha");
+    char *good_path = path_join(a->state_dir, "transcript.last_good.json");
+    if (saved_sha && *saved_sha && strcmp(saved_sha, sha) != 0 && file_exists(good_path)) {
+        free(raw);
+        raw = read_file(good_path, &len);
+        if (raw) sha256_hex(raw, len, sha);
+    }
+    Json *items = raw ? parse_transcript_items(raw, len) : NULL;
+    if (!items) {
+        free(raw);
+        raw = read_file(good_path, &len);
+        items = raw ? parse_transcript_items(raw, len) : NULL;
+        if (items) sha256_hex(raw, len, sha);
+        else {
+            j_free(items);
+            items = j_arr();
+            sha[0] = '\0';
+        }
+    }
+    free(good_path);
+    if (items) {
+        j_free(a->items);
+        a->items = items;
+        snprintf(a->transcript_sha, sizeof(a->transcript_sha), "%s", sha);
+    }
+    a->saved_bytes = raw ? (long)len : 0;
+    a->saved_len = (long)j_len(a->items);
+    free(raw);
+    if (j_len(a->items) > 0 && !had_cost_field) meta_set_bool(a->meta, "cost_known", 0);
+    return had_meta || j_len(a->items) > 0;
+}
+
+static void load_config(Agent *a) {
+    config_load(&a->cfg, a->root, &a->notes);
+}
+
+int agent_start(Agent *a) {
+    int resumed = load_state(a);
+    a->state_loaded = 1;
+    load_config(a);
+    agent_reload_prompt(a);
+    char hex[65];
+    char *hash_input = xasprintf("%s:%s", SL_VERSION, SL_PROMPT_TEXT);
+    sha256_hex(hash_input, strlen(hash_input), hex);
+    free(hash_input);
+    meta_set_str(a->meta, "src_hash", hex);
+    if (resumed) {
+        int locked = 0; /* 不在这里加锁；调用方（submit/run_headless）持锁时也能安全执行 */
+        (void)locked;
+        agent_repair_tool_pairs(a);
+    }
+    return resumed;
+}
+
+int agent_repair_tool_pairs(Agent *a) {
+    int added = provider_pair_calls(a->items, NO_RESULT);
+    if (added > 0) {
+        sb_addf(&a->notes, "[harness] %d tool call(s) had no result because the agent process stopped before they "
+                           "returned; each got an error result. Re-run them if still needed.\n", added);
+        Json *f = j_obj();
+        j_obj_set_num(f, "added", added);
+        agent_journal(a, "tool_result_repair", f);
+        agent_save_transcript(a, 1);
+        agent_save_meta(a);
+    }
+    return added;
+}
+
+int agent_save_config(Agent *a) {
+    return config_save_session(&a->cfg, a->root);
+}
+
+/* ------------------------------------------------------------------ 保存与编辑采纳 */
+
+void agent_save_meta(Agent *a) {
+    meta_set_bool(a->meta, "transcript_edit_pending", a->edited_pending);
+    if (a->edited_pending && j_len(a->edit_tail) > 0) j_obj_set(a->meta, "transcript_edit_tail", j_dup(a->edit_tail));
+    else j_obj_del(a->meta, "transcript_edit_tail");
+    meta_set_num(a->meta, "turn", meta_num(a->meta, "turn"));
+    char *path = path_join(a->state_dir, "meta.json");
+    config_write_json(path, a->meta);
+    free(path);
+}
+
+void agent_save_transcript(Agent *a, int good) {
+    meta_set_bool(a->meta, "transcript_edit_pending", a->edited_pending);
+    if (a->edited_pending && j_len(a->edit_tail) > 0) j_obj_set(a->meta, "transcript_edit_tail", j_dup(a->edit_tail));
+    else j_obj_del(a->meta, "transcript_edit_tail");
+    Json *wrap = j_obj();
+    j_obj_set(wrap, "items", j_dup(a->items));
+    size_t len = 0;
+    char *text = j_stringify(wrap, 1, &len);
+    j_free(wrap);
+    StrBuf sb;
+    sb_init(&sb);
+    sb_addn(&sb, text, len);
+    sb_addch(&sb, '\n');
+    free(text);
+    char *path = path_join(a->root, "transcript.json");
+    write_file_atomic(path, sb.data, sb.len, 0644);
+    sha256_hex(sb.data, sb.len, a->transcript_sha);
+    a->saved_bytes = (long)sb.len;
+    a->saved_len = (long)j_len(a->items);
+    meta_set_str(a->meta, "transcript_sha", a->transcript_sha);
+    if (good && !a->edited_pending) {
+        char *good_path = path_join(a->state_dir, "transcript.last_good.json");
+        copy_file(path, good_path);
+        free(good_path);
+    }
+    free(path);
+    sb_free(&sb);
+}
+
+void agent_save_mid_turn(Agent *a) {
+    agent_load_transcript_if_edited(a, "mid-turn");
+    agent_save_transcript(a, 0);
+    agent_save_meta(a);
+}
+
+/* 计算 transcript 文本规模时剔除图片 base64 数据：返回新构造的 JSON 与图片数量。 */
+static Json *strip_images_for_size(const Json *v, int *images) {
+    if (!v) return j_null();
+    if (v->type == J_OBJ) {
+        const char *t = j_get_str(v, "type");
+        if (t && (strcmp(t, "input_image") == 0 || strcmp(t, "image") == 0 || strcmp(t, "image_url") == 0)) {
+            (*images)++;
+            Json *o = j_obj();
+            j_obj_set_str(o, "type", t);
+            return o;
+        }
+        Json *o = j_obj();
+        for (size_t i = 0; i < v->u.obj.len; i++) {
+            j_obj_set(o, v->u.obj.mem[i].key, strip_images_for_size(v->u.obj.mem[i].val, images));
+        }
+        return o;
+    }
+    if (v->type == J_ARR) {
+        Json *arr = j_arr();
+        for (size_t i = 0; i < v->u.arr.len; i++) j_arr_push(arr, strip_images_for_size(v->u.arr.items[i], images));
+        return arr;
+    }
+    return j_dup(v);
+}
+
+static void text_size_of(const Json *items, long *chars, int *images) {
+    int imgs = 0;
+    Json *stripped = strip_images_for_size(items, &imgs);
+    char *s = j_stringify_compact(stripped);
+    *chars = (long)strlen(s);
+    *images = imgs;
+    free(s);
+    j_free(stripped);
+}
+
+static long estimate_tokens_for(long t0, const Json *before, const Json *after) {
+    if (t0 <= 0) return -1;
+    long b = 0, a = 0;
+    int bi = 0, ai = 0;
+    text_size_of(before, &b, &bi);
+    text_size_of(after, &a, &ai);
+    if (b <= 0) return -1;
+    double text = (double)t0 - (double)bi * 1500.0;
+    if (text < 0) text = 0;
+    return (long)llround(text * (double)a / (double)b + (double)ai * 1500.0);
+}
+
+static int item_is_image_message(const Json *it) {
+    if (!it || it->type != J_OBJ) return 0;
+    const char *role = j_get_str(it, "role");
+    const char *t = j_get_str(it, "type");
+    if (!role || strcmp(role, "user") != 0) return 0;
+    if (t && strcmp(t, "message") != 0) return 0;
+    Json *content = j_get(it, "content");
+    if (!content || content->type != J_ARR) return 0;
+    int has_image = 0;
+    for (size_t i = 0; i < content->u.arr.len; i++) {
+        Json *p = content->u.arr.items[i];
+        if (!p || p->type != J_OBJ) return 0;
+        const char *pt = j_get_str(p, "type");
+        if (!pt) return 0;
+        if (strcmp(pt, "input_image") == 0 || strcmp(pt, "image") == 0 || strcmp(pt, "image_url") == 0) has_image = 1;
+        else if (strcmp(pt, "input_text") != 0 && strcmp(pt, "text") != 0) return 0;
+    }
+    return has_image;
+}
+
+static int array_contains_equal(const Json *arr, const Json *item) {
+    for (size_t i = 0; i < j_len(arr); i++) {
+        if (j_equal(j_arr_get(arr, i), item)) return 1;
+    }
+    return 0;
+}
+
+void agent_load_transcript_if_edited(Agent *a, const char *when) {
+    char *path = path_join(a->root, "transcript.json");
+    size_t raw_len = 0;
+    char *raw = read_file(path, &raw_len);
+    free(path);
+    if (!raw) return;
+    char sha[65];
+    sha256_hex(raw, raw_len, sha);
+    if (strcmp(sha, a->transcript_sha) == 0) {
+        free(raw);
+        return;
+    }
+    Json *parsed = parse_transcript_items(raw, raw_len);
+    if (!parsed) {
+        sb_add(&a->notes, "[harness] transcript.json was edited but could not be loaded (expected {\"items\": [ {...}, ...] }); "
+                          "the previous transcript is used.\n");
+        snprintf(a->transcript_sha, sizeof(a->transcript_sha), "%s", sha);
+        free(raw);
+        return;
+    }
+    long before = a->saved_len;
+    if (before > (long)j_len(a->items)) before = (long)j_len(a->items);
+    long bytes_before = a->saved_bytes;
+    int is_mid = when && strcmp(when, "mid-turn") == 0;
+    long start = (is_mid && a->step_len >= 0) ? a->step_len : a->saved_len;
+    if (start < 0) start = 0;
+    if (start > (long)j_len(a->items)) start = (long)j_len(a->items);
+    Json *old_items = j_dup(a->items);
+    Json *tail = j_arr();
+    for (long i = start; i < (long)j_len(a->items); i++) j_arr_push(tail, j_dup(j_arr_get(a->items, (size_t)i)));
+
+    long parsed_len = (long)j_len(parsed);
+    /* 中途在末尾追加图片以“查看图片”：保留当前回合已经产生的条目 */
+    int append_view = 0;
+    if (is_mid && parsed_len > before && before == (long)j_len(old_items)) {
+        append_view = 1;
+        for (long i = 0; i < before; i++) {
+            if (!j_equal(j_arr_get(old_items, (size_t)i), j_arr_get(parsed, (size_t)i))) { append_view = 0; break; }
+        }
+        if (append_view) {
+            for (long i = before; i < parsed_len; i++) {
+                if (!item_is_image_message(j_arr_get(parsed, (size_t)i))) { append_view = 0; break; }
+            }
+        }
+    }
+    Json *new_items = j_arr();
+    long kept_tail = 0;
+    if (append_view) {
+        for (long i = 0; i < before; i++) j_arr_push(new_items, j_dup(j_arr_get(old_items, (size_t)i)));
+        for (long i = before; i < parsed_len; i++) j_arr_push(new_items, j_dup(j_arr_get(parsed, (size_t)i)));
+        for (size_t i = 0; i < j_len(tail); i++) j_arr_push(new_items, j_dup(j_arr_get(tail, i)));
+        kept_tail = (long)j_len(tail);
+    } else {
+        for (long i = 0; i < parsed_len; i++) j_arr_push(new_items, j_dup(j_arr_get(parsed, (size_t)i)));
+        for (size_t i = 0; i < j_len(tail); i++) {
+            Json *ti = j_arr_get(tail, i);
+            if (!array_contains_equal(parsed, ti)) {
+                j_arr_push(new_items, j_dup(ti));
+                kept_tail++;
+            }
+        }
+    }
+    long t0 = a->has_context_est ? a->context_est : meta_long(a->meta, "last_context_tokens");
+    long t1 = estimate_tokens_for(t0, old_items, parsed);
+    j_free(a->items);
+    a->items = new_items;
+    snprintf(a->transcript_sha, sizeof(a->transcript_sha), "%s", sha);
+    if (!append_view) {
+        a->saved_len = parsed_len;
+        a->saved_bytes = (long)raw_len;
+    }
+    a->edited_pending = 1;
+    meta_add(a->meta, "transcript_edits", 1);
+    if (kept_tail > 0 && !append_view) {
+        sb_addf(&a->notes, "[harness] loaded your edited transcript.json (%ld -> %ld items; the %ld items of the current "
+                           "turn were appended after them).\n", before, parsed_len, kept_tail);
+    } else {
+        sb_addf(&a->notes, "[harness] loaded your edited transcript.json (%ld -> %ld items).\n", before, parsed_len);
+    }
+    if (t1 >= 0) {
+        a->context_est = t1;
+        a->has_context_est = 1;
+    }
+    Json *f = j_obj();
+    j_obj_set_str(f, "when", when ? when : "before the call");
+    j_obj_set_num(f, "items_before", (double)before);
+    j_obj_set_num(f, "items_after", (double)parsed_len);
+    j_obj_set_num(f, "tail", (double)kept_tail);
+    j_obj_set_num(f, "bytes_before", (double)bytes_before);
+    j_obj_set_num(f, "bytes_after", (double)raw_len);
+    if (t0 > 0) j_obj_set_num(f, "tokens_before", (double)t0);
+    if (t1 >= 0) j_obj_set_num(f, "tokens_after_est", (double)t1);
+    agent_journal(a, "transcript_edit", f);
+    j_free(old_items);
+    j_free(tail);
+    j_free(parsed);
+    free(raw);
+}
+
+/* ------------------------------------------------------------------ notes 与消息 */
+
+static void append_item(Agent *a, Json *item) {
+    j_arr_push(a->items, item);
+    if (a->edited_pending) {
+        /* 记录到 edit_tail，供 transcript 编辑被 API 拒绝时恢复 */
+        j_arr_push(a->edit_tail, j_dup(item));
+    }
+}
+
+static void append_note(Agent *a, const char *text) {
+    append_item(a, item_developer_text(text));
+}
+
+static void append_user(Agent *a, const char *text) {
+    append_item(a, item_user_text(text));
+}
+
+static void flush_notes(Agent *a) {
+    if (a->notes.len == 0) return;
+    char *text = sb_detach(&a->notes);
+    append_note(a, text);
+    free(text);
+}
+
+void agent_add_note(Agent *a, const char *text) {
+    append_note(a, text ? text : "");
+}
+
+/* ------------------------------------------------------------------ 计量与状态行 */
+
+static void account_reply(Agent *a, const ModelReply *r) {
+    long inp = r->input_tokens, cached = r->cached_tokens, written = r->cache_write_tokens, out = r->output_tokens;
+    double cost = 0;
+    int has_cost = 0;
+    int rate_known = 0;
+    double rin = 0, rcached = 0, rwrite = 0, rout = 0;
+    Json *pr = a->cfg.pricing_per_token;
+    if (pr && pr->type == J_OBJ) {
+        rin = j_get_num(pr, "input", 0);
+        rcached = j_get_num(pr, "cached_input", 0);
+        rwrite = j_get_num(pr, "cache_write", rin);
+        rout = j_get_num(pr, "output", 0);
+        rate_known = 1;
+    } else if (!(r->byok && r->has_reported_cost)) {
+        const PriceEntry *e = pricing_lookup(a->cfg.model);
+        if (e) {
+            long long above = e->long_above ? e->long_above : 272000;
+            if (e->has_long && inp > above) {
+                rin = e->long_input; rcached = e->long_cached_input; rwrite = e->long_cache_write; rout = e->long_output;
+            } else {
+                rin = e->input; rcached = e->cached_input; rwrite = e->cache_write; rout = e->output;
+            }
+            rate_known = 1;
+        }
+    }
+    if (rate_known) {
+        long plain = inp - cached - written;
+        if (plain < 0) plain = 0;
+        cost = (double)plain * rin + (double)cached * rcached + (double)written * rwrite + (double)out * rout;
+        has_cost = 1;
+    } else if (r->has_reported_cost) {
+        cost = r->reported_cost;
+        has_cost = 1;
+    } else {
+        cost = 0;
+        has_cost = 0;
+        meta_set_bool(a->meta, "cost_known", 0);
+    }
+    meta_add(a->meta, "input_tokens", (double)inp);
+    meta_add(a->meta, "cached_tokens", (double)cached);
+    meta_add(a->meta, "cache_write_tokens", (double)written);
+    meta_add(a->meta, "output_tokens", (double)out);
+    meta_add(a->meta, "reasoning_tokens", (double)r->reasoning_tokens);
+    meta_set_num(a->meta, "cost_usd", round_n(meta_num(a->meta, "cost_usd") + cost, 1e6));
+    meta_add(a->meta, "model_calls", 1);
+    meta_set_num(a->meta, "last_context_tokens", (double)inp);
+    a->has_context_est = 0;
+    meta_set_num(a->meta, "model_latency_s", round_n(meta_num(a->meta, "model_latency_s") + r->latency_s, 10.0));
+
+    Json *f = j_obj();
+    if (r->model) j_obj_set_str(f, "model", r->model);
+    if (a->cfg.model) j_obj_set_str(f, "request_model", a->cfg.model);
+    if (r->status) j_obj_set_str(f, "status", r->status);
+    j_obj_set_num(f, "input_tokens", (double)inp);
+    j_obj_set_num(f, "cached_tokens", (double)cached);
+    j_obj_set_num(f, "cache_write_tokens", (double)written);
+    j_obj_set_num(f, "output_tokens", (double)out);
+    j_obj_set_num(f, "reasoning_tokens", (double)r->reasoning_tokens);
+    if (has_cost) j_obj_set_num(f, "cost_usd", round_n(cost, 1e6));
+    else j_obj_set_null(f, "cost_usd");
+    j_obj_set_num(f, "latency_s", round_n(r->latency_s, 10.0));
+    if (r->incomplete_reason) j_obj_set_str(f, "incomplete", r->incomplete_reason);
+    agent_journal(a, "model_call", f);
+}
+
+char *agent_status_line(Agent *a) {
+    Json *m = a->meta;
+    long used = meta_long(m, "last_context_tokens");
+    char used_s[64], win_s[64] = "", in_s[64], cached_s[64], out_s[64], cost_s[64] = "";
+    format_commas(used, used_s, sizeof(used_s));
+    if (a->cfg.context_window > 0) {
+        char w[64];
+        format_commas(a->cfg.context_window, w, sizeof(w));
+        snprintf(win_s, sizeof(win_s), " / %s", w);
+    }
+    format_commas(meta_long(m, "input_tokens"), in_s, sizeof(in_s));
+    format_commas(meta_long(m, "cached_tokens"), cached_s, sizeof(cached_s));
+    format_commas(meta_long(m, "output_tokens"), out_s, sizeof(out_s));
+    if (j_get_bool(m, "cost_known", 1)) {
+        snprintf(cost_s, sizeof(cost_s), " | $%.2f", meta_num(m, "cost_usd"));
+    }
+    double elapsed_min = (now_ts() - meta_num(m, "t0")) / 60.0;
+    return xasprintf("[harness] turn %ld | context %s%s tokens | total in %s (cached %s) out %s%s | %.1f min elapsed",
+                     meta_long(m, "turn"), used_s, win_s, in_s, cached_s, out_s, cost_s, elapsed_min);
+}
+
+char *agent_failure_text(Agent *a, const ProviderError *err) {
+    const char *base = a->cfg.api_base && *a->cfg.api_base ? a->cfg.api_base : "";
+    const char *p = strstr(base, "://");
+    p = p ? p + 3 : base;
+    char host[256];
+    size_t i = 0;
+    while (*p && *p != '/' && *p != ':' && *p != '?' && i + 1 < sizeof(host)) host[i++] = (char)tolower((unsigned char)*p++);
+    host[i] = '\0';
+    if (!host[0]) snprintf(host, sizeof(host), "the service");
+    char *detail = err->status ? provider_error_detail(err->body) : xstrdup(err->message ? err->message : "no answer");
+    size_t dl = strlen(detail);
+    if (dl > 0 && detail[dl - 1] != '.' && detail[dl - 1] != '!' && detail[dl - 1] != '?' &&
+        !regex_search_a("https?://[^[:space:]]+$", detail, 1)) {
+        char *with_dot = xasprintf("%s.", detail);
+        free(detail);
+        detail = with_dot;
+    }
+    int status = err->status;
+    const char *env = config_key_env(&a->cfg);
+    char *retried = NULL;
+    if (a->last_retry_waited >= 1.0) retried = xasprintf(", still after retrying for %.0fs", a->last_retry_waited);
+    char *out;
+    if (status == 0) {
+        out = xasprintf("No answer from %s%s: %s", host, retried ? retried : "", detail);
+    } else if (status == 401) {
+        if (!env) {
+            out = xasprintf("%s asked for an API key and none was sent (HTTP 401): %s Name the variable that holds the key "
+                            "for this address with --api-key-env (or \"api_key_env\" in config.json).", host, detail);
+        } else {
+            out = xasprintf("%s did not accept the API key (HTTP 401): %s Check the key in $%s, or save a new one with "
+                            "`shellloom login`.", host, detail, env);
+        }
+    } else if (status == 402 || (err->code && (strcasecmp(err->code, "insufficient_quota") == 0 || strcasecmp(err->code, "credit_balance_exhausted") == 0))) {
+        out = xasprintf("%s says the account has no credit or quota left (HTTP %d): %s", host, status, detail);
+    } else if (status == 403) {
+        out = xasprintf("%s refused the request (HTTP 403): %s", host, detail);
+    } else if (status == 404) {
+        out = xasprintf("%s does not know the model %s or the address (HTTP 404): %s Pick another model with /model, or check api_base.",
+                        host, a->cfg.model ? a->cfg.model : "", detail);
+    } else if (status == 413) {
+        out = xasprintf("The request is too large for %s (HTTP 413): %s Earlier images count toward the size limit. "
+                        "Try fewer or smaller attachments, or start a new conversation.", host, detail);
+    } else if (status == 429) {
+        out = xasprintf("%s is limiting requests from this account (HTTP 429)%s: %s", host, retried ? retried : "", detail);
+    } else if (status >= 500) {
+        out = xasprintf("%s is failing (HTTP %d)%s: %s", host, status, retried ? retried : "", detail);
+    } else if (status == 200) {
+        out = xasprintf("%s sent a reply that could not be read%s: %s", host, retried ? retried : "", detail);
+    } else {
+        out = xasprintf("%s answered HTTP %d: %s", host, status, detail);
+    }
+    free(retried);
+    free(detail);
+    return out;
+}
+
+/* ------------------------------------------------------------------ 凭据 */
+
+char *agent_credentials_problem(const Config *cfg) {
+    const char *prov = cfg->provider ? cfg->provider : SL_PROVIDER_RESPONSES;
+    const char *mode = cfg->auth ? cfg->auth : "auto";
+    if (strcmp(mode, "none") == 0) return NULL;
+    if (strcmp(prov, SL_PROVIDER_CHAT) == 0) return NULL;
+    const char *own = provider_default_api_base(prov);
+    const char *base = cfg->api_base && *cfg->api_base ? cfg->api_base : own;
+    size_t bl = strlen(base), ol = strlen(own);
+    while (bl > 0 && base[bl - 1] == '/') bl--;
+    while (ol > 0 && own[ol - 1] == '/') ol--;
+    if (bl != ol || strncmp(base, own, ol) != 0) return NULL;
+    if (strcmp(mode, "chatgpt") == 0) {
+        return xstrdup("Not signed in with ChatGPT. The pure-C build supports API keys only: use `shellloom login openai` "
+                       "or set OPENAI_API_KEY.");
+    }
+    const char *env = config_key_env(cfg);
+    char *key = auth_api_key(env);
+    if (key) { free(key); return NULL; }
+    if (strcmp(prov, SL_PROVIDER_ANTHROPIC) == 0) {
+        return xasprintf("No Anthropic API key. Save one with `shellloom login anthropic`, or set %s.\n"
+                         "(Claude subscriptions cannot be used; Claude models need an API key.)",
+                         env && strcmp(env, "ANTHROPIC_API_KEY") == 0 ? "ANTHROPIC_API_KEY" : "the configured key variable");
+    }
+    return xasprintf("Not signed in. One of these sets ShellLoom up:\n"
+                     "  shellloom login openai     save an OpenAI API key (or set %s)\n"
+                     "  shellloom login anthropic  save an Anthropic API key and use Claude models",
+                     env && strcmp(env, "OPENAI_API_KEY") == 0 ? "OPENAI_API_KEY" : "the configured key variable");
+}
+
+/* ------------------------------------------------------------------ bash 工具 */
+
+static char *invalid_arguments(const char *name, const Json *args) {
+    if (!args || args->type != J_OBJ) {
+        return xasprintf("%s: arguments must be a JSON object; nothing was run", name ? name : "");
+    }
+    if (name && strcmp(name, "bash") == 0) {
+        Json *cmd = j_get(args, "command");
+        if (!cmd || cmd->type != J_STR) {
+            char *recv = j_stringify_compact(args);
+            char *out = xasprintf("bash: missing or invalid argument(s) command; nothing was run. Received: %.500s", recv);
+            free(recv);
+            return out;
+        }
+        Json *t = j_get(args, "timeout_s");
+        if (t && t->type != J_NULL) {
+            int ok = t->type == J_NUM;
+            if (t->type == J_STR) {
+                char *tr = trim_dup(t->u.str);
+                ok = tr[0] != '\0';
+                for (const char *p = tr; *p; p++) if (!isdigit((unsigned char)*p)) ok = 0;
+                free(tr);
+            }
+            if (!ok) return xstrdup("bash: timeout_s must be a number of seconds; nothing was run");
+        }
+    }
+    return NULL;
+}
+
+static int has_non_space(const char *s) {
+    for (; *s; s++) if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') return 1;
+    return 0;
+}
+
+static char *truncate_middle(const char *text, long limit, const char *full_path) {
+    long len = (long)strlen(text);
+    if (limit <= 0 || len <= limit) return xstrdup(text);
+    long head = limit / 2;
+    long tail = limit - head;
+    long removed = len - head - tail;
+    StrBuf sb;
+    sb_init(&sb);
+    sb_addn(&sb, text, (size_t)head);
+    sb_addf(&sb, "\n…[%ld chars truncated; full output: %s]…\n", removed, full_path ? full_path : "");
+    sb_addn(&sb, text + len - tail, (size_t)tail);
+    return sb_detach(&sb);
+}
+
+static char *strip_prefix_dup(const char *text, size_t len, const char *prefix) {
+    size_t pl = strlen(prefix);
+    if (len >= pl && memcmp(text, prefix, pl) == 0) {
+        text += pl;
+        len -= pl;
+    }
+    char *out = xmalloc(len + 1);
+    for (size_t i = 0; i < len; i++) out[i] = text[i] == '\0' ? '?' : text[i];
+    out[len] = '\0';
+    return out;
+}
+
+/* 读取命令输出文件；大于 4MB 时保留头尾各 2MB，并标注省略的字节数。 */
+static char *read_command_output(const char *path, const char *cmd) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return xstrdup("");
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return xstrdup(""); }
+    long size = ftell(f);
+    if (size < 0) { fclose(f); return xstrdup(""); }
+    rewind(f);
+    StrBuf sb;
+    sb_init(&sb);
+    if (size <= 4000000) {
+        char *buf = xmalloc((size_t)size + 1);
+        size_t got = fread(buf, 1, (size_t)size, f);
+        fclose(f);
+        char *prefix = xasprintf("$ %s\n", cmd);
+        char *text = strip_prefix_dup(buf, got, prefix);
+        free(prefix);
+        free(buf);
+        return text;
+    }
+    char *head = xmalloc(2000001);
+    size_t hgot = fread(head, 1, 2000000, f);
+    head[hgot] = '\0';
+    long omitted = size - 4000000;
+    fseek(f, size - 2000000, SEEK_SET);
+    char *tail = xmalloc(2000001);
+    size_t tgot = fread(tail, 1, 2000000, f);
+    tail[tgot] = '\0';
+    fclose(f);
+    char *prefix = xasprintf("$ %s\n", cmd);
+    size_t pl = strlen(prefix);
+    size_t skip = (hgot >= pl && memcmp(head, prefix, pl) == 0) ? pl : 0;
+    sb_addn(&sb, head + skip, hgot - skip);
+    sb_addf(&sb, "\n…[%ld bytes omitted here; full output: %s]…\n", omitted, path);
+    sb_addn(&sb, tail, tgot);
+    free(head); free(tail); free(prefix);
+    char *raw = sb_detach(&sb);
+    for (char *p = raw; *p; p++) if (*p == '\0') *p = '?';
+    return raw;
+}
+
+static int parse_timeout(Json *args, long def) {
+    Json *t = j_get(args, "timeout_s");
+    if (!t || t->type == J_NULL) return (int)def;
+    if (t->type == J_NUM) return (int)t->u.num;
+    if (t->type == J_STR) return atoi(t->u.str);
+    return (int)def;
+}
+
+/* 返回 malloc 的结果文本；*cancelled 置 1 表示被用户取消（此时返回 NULL）。 */
+static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
+    *cancelled = 0;
+    const char *cmd = j_get_str(args, "command");
+    if (!cmd) cmd = "";
+    long timeout = parse_timeout((Json *)args, a->cfg.bash_timeout_s > 0 ? a->cfg.bash_timeout_s : 120);
+    if (timeout < 120 && timeout == 0) timeout = a->cfg.bash_timeout_s > 0 ? a->cfg.bash_timeout_s : 120;
+    /* 自定义 timeout_s 为 0 或负数时按非法处理（默认值来自配置时不校验）。 */
+    Json *tj = j_get(args, "timeout_s");
+    if (tj && tj->type != J_NULL && (timeout < 1 || timeout > 86400)) {
+        return xasprintf("bash: timeout_s must be between 1 and 86400 seconds, got %ld; the command was not run", timeout);
+    }
+    if (timeout < 1 || timeout > 86400) timeout = 120;
+    const char *cwd = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : "/app";
+    mkdir_p(cwd, 0755);
+    char *outfile = xasprintf("%s/t%03ld_c%d.txt", a->out_dir, meta_long(a->meta, "turn"), k);
+    char *prefix = xasprintf("$ %s\n", cmd);
+    double t1 = mono_now();
+    int fd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        char *r = xasprintf("bash: could not create output file %s: %s", outfile, strerror(errno));
+        free(outfile); free(prefix);
+        return r;
+    }
+    if (write(fd, prefix, strlen(prefix)) < 0) { /* 忽略写入失败，后续命令输出仍会尝试 */ }
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fd);
+        char *r = xasprintf("bash: could not start command: %s", strerror(errno));
+        free(outfile); free(prefix);
+        return r;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); if (devnull > 2) close(devnull); }
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > 2) close(fd);
+        if (chdir(cwd) != 0) {
+            dprintf(STDERR_FILENO, "bash: could not change to workdir %s: %s\n", cwd, strerror(errno));
+            _exit(127);
+        }
+        setenv("SHELLLOOM_SESSION", a->root, 1);
+        execlp("bash", "bash", "-lc", cmd, (char *)NULL);
+        dprintf(STDERR_FILENO, "bash: could not run bash: %s\n", strerror(errno));
+        _exit(127);
+    }
+    close(fd);
+    setpgid(pid, pid);
+    g_child_pgid = pid;
+    int status = 0, rc = -1, killed = 0;
+    double deadline = mono_now() + (double)timeout;
+    while (1) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+            break;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        if (sl_cancel) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            *cancelled = 1;
+            rc = -1;
+            break;
+        }
+        if (mono_now() >= deadline) {
+            killed = 1;
+            kill(-pid, SIGTERM);
+            usleep(100000);
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+            break;
+        }
+        usleep(10000);
+    }
+    g_child_pgid = 0;
+    if (*cancelled) {
+        free(outfile); free(prefix);
+        return NULL;
+    }
+    double dur = mono_now() - t1;
+    char *raw_out = read_command_output(outfile, cmd);
+    meta_add(a->meta, "bash_calls", 1);
+    Json *jf = j_obj();
+    j_obj_set_str(jf, "tool", "bash");
+    j_obj_set_num(jf, "exit_code", rc);
+    j_obj_set_bool(jf, "killed", killed);
+    j_obj_set_num(jf, "duration_s", round_n(dur, 10.0));
+    j_obj_set_num(jf, "chars", (double)strlen(raw_out));
+    j_obj_set_str(jf, "output", outfile);
+    agent_journal(a, "tool_result", jf);
+    char *shown = truncate_middle(raw_out, a->cfg.tool_output_max_chars > 0 ? a->cfg.tool_output_max_chars : 40000, outfile);
+    free(raw_out);
+    StrBuf sb;
+    sb_init(&sb);
+    if (has_non_space(shown)) {
+        size_t sl = strlen(shown);
+        while (sl > 0 && shown[sl - 1] == '\n') sl--;
+        sb_addn(&sb, shown, sl);
+        sb_addch(&sb, '\n');
+    }
+    if (killed) sb_addf(&sb, "[killed after %lds timeout]", timeout);
+    else sb_addf(&sb, "[exit %d, %.1fs]", rc, dur);
+    free(shown);
+    free(outfile);
+    free(prefix);
+    return sb_detach(&sb);
+}
+
+/* ------------------------------------------------------------------ 模型调用（含重试） */
+
+static int regex_search_a(const char *pattern, const char *text, int icase) {
+    if (!text) return 0;
+    regex_t re;
+    int flags = REG_EXTENDED | (icase ? REG_ICASE : 0);
+    if (regcomp(&re, pattern, flags) != 0) return 0;
+    int ok = regexec(&re, text, 0, NULL, 0) == 0;
+    regfree(&re);
+    return ok;
+}
+
+static double retry_base_s(void) {
+    const char *e = getenv("SHELLLOOM_RETRY_BASE_MS");
+    if (e && *e) {
+        double ms = atof(e);
+        if (ms >= 0) return ms / 1000.0;
+    }
+    return RETRY_DELAY_S;
+}
+
+static double retry_delay_s(int attempt) {
+    double base = retry_base_s() * pow(2.0, attempt < 6 ? attempt : 6);
+    unsigned char b[4];
+    random_bytes(b, 4);
+    unsigned v = (unsigned)b[0] | ((unsigned)b[1] << 8) | ((unsigned)b[2] << 16) | ((unsigned)b[3] << 24);
+    double r = (double)v / 4294967296.0;
+    return base * (0.9 + 0.2 * r);
+}
+
+static int sleep_cancel(double seconds) {
+    if (seconds < 0) seconds = 0;
+    double deadline = mono_now() + seconds;
+    while (1) {
+        if (sl_cancel) return -1;
+        double left = deadline - mono_now();
+        if (left <= 0) return 0;
+        usleep((useconds_t)((left > 0.05 ? 0.05 : left) * 1e6));
+    }
+}
+
+static void on_delta_cb(const char *kind, const char *delta, void *ud) {
+    Agent *a = ud;
+    if (kind && strcmp(kind, "text") == 0 && delta && *delta) a->got_text_delta = 1;
+    if (a->cb.delta) a->cb.delta(kind, delta, a->cb.ud);
+}
+
+static void model_error_aborted(ProviderError *e) {
+    provider_error_free(e);
+    e->status = 0;
+    e->aborted = 1;
+    e->retry_after = -1;
+    e->message = xstrdup("cancelled");
+    e->body = xstrdup("");
+}
+
+static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
+    memset(last_err, 0, sizeof(*last_err));
+    last_err->retry_after = -1;
+    long req_retries = a->cfg.request_max_retries;
+    long stream_retries = a->cfg.stream_max_retries;
+    if (req_retries < 0) req_retries = 0;
+    if (stream_retries < 0) stream_retries = 0;
+    int limit = (int)(stream_retries > req_retries ? stream_retries : req_retries);
+    if (limit < 1) limit = 1;
+    int retries = 0;
+    double waited = 0;
+    a->last_retry_waited = 0;
+    const char *env = config_key_env(&a->cfg);
+    char *token = auth_api_key(env);
+    Json *tools = provider_tools_spec(a->shell_user, a->interactive);
+    const char *session_id = j_get_str(a->meta, "session_id");
+    while (1) {
+        if (sl_cancel) {
+            model_error_aborted(last_err);
+            free(token);
+            j_free(tools);
+            return -1;
+        }
+        ProviderError err;
+        memset(&err, 0, sizeof(err));
+        err.retry_after = -1;
+        http_set_cancel_check(cancel_check);
+        a->got_text_delta = 0;
+        int rc = provider_send(&a->cfg, a->prompt, a->items, tools, session_id, token, on_delta_cb, a, reply, &err);
+        if (rc == 0) {
+            if (!a->got_text_delta && reply->reply && *reply->reply && a->cb.delta) {
+                a->cb.delta("text", reply->reply, a->cb.ud);
+            }
+            meta_set_str(a->meta, "auth", token ? "api_key" : "none");
+            meta_add(a->meta, "model_calls", 0);
+            free(token);
+            j_free(tools);
+            return 0;
+        }
+        if (sl_cancel || err.aborted) {
+            model_error_aborted(&err);
+            provider_error_free(last_err);
+            *last_err = err;
+            free(token);
+            j_free(tools);
+            return -1;
+        }
+        int retryable = 0;
+        if (err.network) {
+            retryable = retries < limit;
+        } else if (err.stream_failure) {
+            int fatal = 0;
+            if (err.code && provider_non_retryable(err.code)) fatal = 1;
+            if (provider_image_input_error(err.body)) fatal = 1;
+            if (provider_overflow(200, err.body, err.code)) fatal = 1;
+            if (a->edited_pending && provider_rejects_transcript_edit(200, err.body, err.code)) fatal = 1;
+            if (err.code && (strcasecmp(err.code, "server_overloaded") == 0 ||
+                             strcasecmp(err.code, "policy_capacity_unavailable") == 0) && err.retry_after < 0) fatal = 1;
+            retryable = !fatal && retries < limit;
+        } else if (err.interrupted) {
+            retryable = retries < limit;
+        } else {
+            int fatal = 0;
+            if (err.code && provider_non_retryable(err.code)) fatal = 1;
+            if (provider_overflow(err.status, err.body, err.code)) fatal = 1;
+            if (err.status == 413) fatal = 1;
+            if (fatal) retryable = 0;
+            else if (err.status == 408 || err.status == 409) retryable = retries < limit;
+            else if (err.status == 429) {
+                int rl = err.code && (strcasecmp(err.code, "rate_limit_exceeded") == 0 ||
+                                      strcasecmp(err.code, "rate_limit_error") == 0);
+                if (rl || err.retry_after >= 0) retryable = retries < limit;
+            } else if (err.status >= 500) {
+                retryable = retries < (int)req_retries;
+            } else {
+                retryable = 0;
+            }
+        }
+        if (!retryable) {
+            provider_error_free(last_err);
+            *last_err = err;
+            free(token);
+            j_free(tools);
+            return -1;
+        }
+        double delay = err.retry_after >= 0 ? err.retry_after : retry_delay_s(retries);
+        if (delay < 0) delay = 0;
+        if (a->cfg.has_retry_budget && waited + delay > a->cfg.retry_budget_s) {
+            provider_error_free(last_err);
+            *last_err = err;
+            free(token);
+            j_free(tools);
+            return -1;
+        }
+        retries++;
+        waited += delay;
+        a->last_retry_waited = waited;
+        const char *reason;
+        if (err.network) reason = err.message ? err.message : "connection error";
+        else if (err.interrupted) reason = "the connection was cut before the reply was finished";
+        else if (err.stream_failure) reason = "the stream failed";
+        else reason = "HTTP request failed";
+        char *reason_dup = xstrdup(reason);
+        meta_add(a->meta, "throttle_waits", 1);
+        meta_add(a->meta, "throttle_wait_s", round_n(delay, 10.0));
+        if (a->cb.retry) a->cb.retry(reason_dup, delay, retries, limit, a->cb.ud);
+        provider_error_free(&err);
+        int slept = sleep_cancel(delay);
+        free(reason_dup);
+        if (slept != 0) {
+            model_error_aborted(last_err);
+            free(token);
+            j_free(tools);
+            return -1;
+        }
+    }
+}
+
+static int budget_stop(Agent *a, char **status, char **summary) {
+    if (!a->cfg.has_max_cost) return 0;
+    if (!j_get_bool(a->meta, "cost_known", 1)) {
+        *status = xstrdup("stopped_max_cost");
+        *summary = xasprintf("Cannot enforce max_cost_usd=%.6g: past spending is unknown. Start a new session with known "
+                             "pricing (pricing_per_token) and a remaining budget.", a->cfg.max_cost_usd);
+        return 1;
+    }
+    if (meta_num(a->meta, "cost_usd") >= a->cfg.max_cost_usd) {
+        *status = xstrdup("stopped_max_cost");
+        *summary = xasprintf("max_cost_usd=%.6g reached", a->cfg.max_cost_usd);
+        return 1;
+    }
+    return 0;
+}
+
+static char *context_full_text(Agent *a) {
+    char win[64] = "";
+    if (a->cfg.context_window > 0) {
+        char w[64];
+        format_commas(a->cfg.context_window, w, sizeof(w));
+        snprintf(win, sizeof(win), " of %s", w);
+    }
+    char toks[64];
+    long used = a->has_context_est ? a->context_est : meta_long(a->meta, "last_context_tokens");
+    format_commas(used, toks, sizeof(toks));
+    return xasprintf("the context no longer fits the model's window%s tokens (last request: %s tokens before this turn)",
+                     win, toks);
+}
+
+static int restore_last_good(Agent *a) {
+    char *p = path_join(a->state_dir, "transcript.last_good.json");
+    size_t len = 0;
+    char *raw = read_file(p, &len);
+    free(p);
+    if (!raw) return 0;
+    Json *items = parse_transcript_items(raw, len);
+    free(raw);
+    if (!items) return 0;
+    for (size_t i = 0; i < j_len(a->edit_tail); i++) j_arr_push(items, j_dup(j_arr_get(a->edit_tail, i)));
+    j_free(a->items);
+    a->items = items;
+    j_free(a->edit_tail);
+    a->edit_tail = j_arr();
+    a->edited_pending = 0;
+    meta_set_bool(a->meta, "transcript_edit_pending", 0);
+    j_obj_del(a->meta, "transcript_edit_tail");
+    return 1;
+}
+
+static int item_role_is(const Json *it, const char *role) {
+    if (!it || it->type != J_OBJ) return 0;
+    const char *t = j_get_str(it, "type");
+    const char *r = j_get_str(it, "role");
+    if (t && strcmp(t, "message") != 0) return 0;
+    return r && strcmp(r, role) == 0;
+}
+
+/* ------------------------------------------------------------------ 回合循环 */
+
+static int run_turn(Agent *a, int interactive, char **status_out, char **summary_out) {
+    *status_out = NULL;
+    *summary_out = NULL;
+    long max_turns = a->cfg.max_turns;
+    long start_turn = meta_long(a->meta, "turn");
+    int empty_replies = 0;
+    while (1) {
+        if (max_turns > 0 && meta_long(a->meta, "turn") - start_turn >= max_turns) {
+            *status_out = xstrdup("stopped_max_turns");
+            *summary_out = xasprintf("max_turns=%ld reached", max_turns);
+            return 0;
+        }
+        if (budget_stop(a, status_out, summary_out)) return 0;
+        if (sl_cancel) {
+            *status_out = xstrdup("cancelled");
+            *summary_out = xstrdup("");
+            return 0;
+        }
+        agent_load_transcript_if_edited(a, "before the call");
+        flush_notes(a);
+        meta_add(a->meta, "turn", 1);
+        if (a->cb.model_call) a->cb.model_call(meta_long(a->meta, "turn"), a->cb.ud);
+        a->step_len = a->saved_len;
+        ModelReply reply;
+        ProviderError err;
+        memset(&err, 0, sizeof(err));
+        err.retry_after = -1;
+        int rc = call_model(a, &reply, &err);
+        if (rc != 0) {
+            if (sl_cancel || err.aborted) {
+                provider_error_free(&err);
+                model_reply_free(&reply);
+                *status_out = xstrdup("cancelled");
+                *summary_out = xstrdup("");
+                return 0;
+            }
+            if (err.status == 400 && regex_search_a("(^|[^A-Za-z0-9_])effort([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])reasoning_effort([^A-Za-z0-9_]|$)", err.body, 1)) {
+                *status_out = xstrdup("error");
+                *summary_out = agent_failure_text(a, &err);
+                provider_error_free(&err);
+                model_reply_free(&reply);
+                return 0;
+            }
+            if (provider_overflow(err.status, err.body, err.code)) {
+                *status_out = xstrdup("context_full");
+                *summary_out = context_full_text(a);
+                provider_error_free(&err);
+                model_reply_free(&reply);
+                return 0;
+            }
+            if (err.status == 413) {
+                *status_out = xstrdup("error");
+                *summary_out = agent_failure_text(a, &err);
+                provider_error_free(&err);
+                model_reply_free(&reply);
+                return 0;
+            }
+            if (a->edited_pending && provider_rejects_transcript_edit(err.status, err.body, err.code)) {
+                if (restore_last_good(a)) {
+                    char *reason = (err.status == 400 || err.status == 422) ? xasprintf("HTTP %d", err.status)
+                                                                            : xstrdup("stream validation");
+                    char *note = xasprintf("[harness] the API rejected your edited transcript (%s); the last accepted "
+                                           "transcript was restored. Error: %.1500s\n", reason, err.body ? err.body : "");
+                    append_note(a, note);
+                    free(note);
+                    Json *f = j_obj();
+                    j_obj_set_str(f, "error", err.body ? err.body : "");
+                    agent_journal(a, "transcript_revert", f);
+                    free(reason);
+                    agent_save_transcript(a, 1);
+                    agent_save_meta(a);
+                    provider_error_free(&err);
+                    model_reply_free(&reply);
+                    continue;
+                }
+            }
+            if (err.status == 400 && regex_search_a("`tool_use` ids were found without `tool_result` blocks|"
+                                                    "No tool output found for function call|must be followed by tool messages "
+                                                    "responding to each|number of function response parts|"
+                                                    "not the same number of function calls and responses", err.body, 1)) {
+                if (agent_repair_tool_pairs(a) > 0) {
+                    provider_error_free(&err);
+                    model_reply_free(&reply);
+                    continue;
+                }
+            }
+            int image_rejected = ((err.status == 400 || err.status == 422) &&
+                                  (regex_search_a("(^|[^A-Za-z0-9_])(image|vision|multimodal)([^A-Za-z0-9_]|$)", err.body, 1) || provider_image_input_error(err.body)))
+                                 || (err.status == 200 && provider_image_input_error(err.body));
+            if (image_rejected) {
+                int removed = provider_strip_images(a->items);
+                if (removed > 0) {
+                    if (err.status == 400 || err.status == 422) {
+                        char *note = xasprintf("[harness] the API rejected an attached image (HTTP %d), so every image "
+                                               "attached so far was removed from your transcript. Inspect such files with "
+                                               "bash before viewing them. Error: %.1000s\n", err.status, err.body ? err.body : "");
+                        append_note(a, note);
+                        free(note);
+                    }
+                    Json *f = j_obj();
+                    j_obj_set_str(f, "error", err.body ? err.body : "");
+                    agent_journal(a, "image_strip", f);
+                    agent_save_transcript(a, 1);
+                    agent_save_meta(a);
+                    provider_error_free(&err);
+                    model_reply_free(&reply);
+                    continue;
+                }
+            }
+            if (err.status == 400 && regex_search_a("reasoning|encrypted|thinking|signature|thought", err.body, 1)) {
+                if (provider_strip_reasoning(a->items) > 0) {
+                    char *note = xasprintf("[harness] the API rejected earlier reasoning items (HTTP 400), so they were "
+                                           "removed from your transcript. Error: %.1000s\n", err.body ? err.body : "");
+                    append_note(a, note);
+                    free(note);
+                    Json *f = j_obj();
+                    j_obj_set_str(f, "error", err.body ? err.body : "");
+                    agent_journal(a, "reasoning_strip", f);
+                    agent_save_transcript(a, 1);
+                    agent_save_meta(a);
+                    provider_error_free(&err);
+                    model_reply_free(&reply);
+                    continue;
+                }
+            }
+            if (err.code && strcmp(err.code, USAGE_LIMIT_CODE) == 0) {
+                *status_out = xstrdup("stopped_usage_limit");
+                *summary_out = xstrdup("Usage limit reached on your plan.");
+                provider_error_free(&err);
+                model_reply_free(&reply);
+                return 0;
+            }
+            if ((err.code && strcasecmp(err.code, "context_length_exceeded") == 0) ||
+                regex_search_a("context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
+                               "exceeded the model's context size", err.body, 1)) {
+                *status_out = xstrdup("context_full");
+                *summary_out = context_full_text(a);
+                provider_error_free(&err);
+                model_reply_free(&reply);
+                return 0;
+            }
+            *status_out = xstrdup("error");
+            *summary_out = agent_failure_text(a, &err);
+            provider_error_free(&err);
+            model_reply_free(&reply);
+            return 0;
+        }
+        /* 成功：API 已接受当前 transcript（包括可能的编辑） */
+        a->edited_pending = 0;
+        j_free(a->edit_tail);
+        a->edit_tail = j_arr();
+        meta_set_bool(a->meta, "transcript_edit_pending", 0);
+        j_obj_del(a->meta, "transcript_edit_tail");
+        account_reply(a, &reply);
+        if (reply.refused) {
+            char *msg;
+            if (reply.refusal_category) {
+                msg = xasprintf("the model's safety classifier declined this turn (%s); nothing from that response was "
+                                "kept or run", reply.refusal_category);
+            } else {
+                msg = xstrdup("the model's safety classifier declined this turn; nothing from that response was kept or run");
+            }
+            Json *f = j_obj();
+            if (reply.refusal_category) j_obj_set_str(f, "category", reply.refusal_category);
+            j_obj_set_num(f, "discarded_blocks", (double)j_len(reply.append_items));
+            agent_journal(a, "refusal", f);
+            agent_log(a, "classifier refusal [%s] on %s: stopped", reply.refusal_category ? reply.refusal_category : "unknown",
+                      a->cfg.model ? a->cfg.model : "");
+            agent_save_transcript(a, 1);
+            agent_save_meta(a);
+            *status_out = xstrdup("stopped_refusal");
+            *summary_out = msg;
+            model_reply_free(&reply);
+            return 0;
+        }
+        int exhausted = provider_context_exhausted(&reply);
+        if (exhausted) {
+            for (size_t i = 0; i < j_len(reply.append_items); i++) {
+                Json *it = j_arr_get(reply.append_items, i);
+                if (item_role_is(it, "user")) append_item(a, j_dup(it));
+            }
+            agent_save_transcript(a, 1);
+            agent_save_meta(a);
+            *status_out = xstrdup("context_full");
+            *summary_out = context_full_text(a);
+            model_reply_free(&reply);
+            return 0;
+        }
+        int ncalls = reply.ncalls;
+        int reply_empty = !reply.reply || !has_non_space(reply.reply);
+        int incomplete = reply.status && strcmp(reply.status, "incomplete") == 0;
+        if (ncalls == 0 && reply_empty && !incomplete) {
+            empty_replies++;
+            for (size_t i = 0; i < j_len(reply.append_items); i++) {
+                Json *it = j_arr_get(reply.append_items, i);
+                if (item_role_is(it, "user")) append_item(a, j_dup(it));
+            }
+            agent_save_transcript(a, 1);
+            agent_save_meta(a);
+            model_reply_free(&reply);
+            if (empty_replies >= 3) {
+                *status_out = xstrdup("error");
+                *summary_out = xstrdup("the model returned no assistant text or tool calls in 3 consecutive responses; "
+                                       "no final answer was received");
+                return 0;
+            }
+            double wait = retry_base_s();
+            agent_log(a, "model returned no assistant text or tool calls; retrying in %gs (%d/2)", wait, empty_replies);
+            if (a->cb.retry) a->cb.retry("the model sent an empty reply", wait, empty_replies, 2, a->cb.ud);
+            if (sleep_cancel(wait) != 0) {
+                *status_out = xstrdup("cancelled");
+                *summary_out = xstrdup("");
+                return 0;
+            }
+            continue;
+        }
+        empty_replies = 0;
+        for (size_t i = 0; i < j_len(reply.append_items); i++) {
+            append_item(a, j_dup(j_arr_get(reply.append_items, i)));
+        }
+        if (incomplete) {
+            char *inc = reply.incomplete_reason
+                ? xasprintf("[harness] the model response was cut off: {\"reason\": \"%s\"}\n", reply.incomplete_reason)
+                : xstrdup("[harness] the model response was cut off\n");
+            sb_add(&a->notes, inc);
+            free(inc);
+        }
+        if (reply.reply && *reply.reply) journal_note(a, "assistant", "text", reply.reply);
+        if (ncalls > 0) agent_save_mid_turn(a);
+        int cancelled_during_tools = 0;
+        for (int k = 0; k < ncalls; k++) {
+            if (sl_cancel) { cancelled_during_tools = 1; break; }
+            ToolCall *call = &reply.calls[k];
+            const char *name = call->name ? call->name : "";
+            const char *args_text = (call->arguments && *call->arguments) ? call->arguments : "{}";
+            char *parse_err = NULL;
+            Json *args = j_parse(args_text, strlen(args_text), &parse_err);
+            char *result = NULL;
+            if (!args) {
+                result = xasprintf("%s: arguments are not valid JSON (%s)", name, parse_err ? parse_err : "invalid JSON");
+                free(parse_err);
+                args = j_obj();
+            } else if (call->invalid && *call->invalid) {
+                result = xstrdup(call->invalid);
+            } else {
+                result = invalid_arguments(name, args);
+            }
+            meta_add(a->meta, "tool_calls", 1);
+            Json *jf = j_obj();
+            j_obj_set_str(jf, "tool", name);
+            char *compact_args = j_stringify_compact(args);
+            j_obj_set_str(jf, "args", compact_args);
+            agent_journal(a, "tool_call", jf);
+            if (a->cb.tool_start) {
+                char *opath = NULL;
+                if (strcmp(name, "bash") == 0 && result == NULL) {
+                    opath = xasprintf("%s/t%03ld_c%d.txt", a->out_dir, meta_long(a->meta, "turn"), k + 1);
+                }
+                a->cb.tool_start(name, args, opath, a->cb.ud);
+                free(opath);
+            }
+            if (result == NULL) {
+                if (strcmp(name, "bash") == 0) {
+                    int cancelled = 0;
+                    result = tool_bash(a, args, k + 1, &cancelled);
+                    if (cancelled || !result) {
+                        cancelled_during_tools = 1;
+                        free(result);
+                        result = NULL;
+                    }
+                } else {
+                    result = xasprintf("unknown tool %s", name);
+                }
+            }
+            if (cancelled_during_tools) {
+                free(compact_args);
+                j_free(args);
+                free(result);
+                break;
+            }
+            append_item(a, item_tool_result(call->call_id, result));
+            agent_save_mid_turn(a);
+            if (a->cb.tool_end) a->cb.tool_end(name, args, result, a->cb.ud);
+            free(compact_args);
+            free(result);
+            j_free(args);
+        }
+        if (cancelled_during_tools || sl_cancel) {
+            model_reply_free(&reply);
+            *status_out = xstrdup("cancelled");
+            *summary_out = xstrdup("");
+            return 0;
+        }
+        agent_load_transcript_if_edited(a, "mid-turn");
+        flush_notes(a);
+        if (a->cfg.status_line) {
+            char *sl = agent_status_line(a);
+            append_note(a, sl);
+            free(sl);
+        }
+        agent_save_transcript(a, 1);
+        agent_save_meta(a);
+        char *sl = agent_status_line(a);
+        agent_log(a, "%s | %d tool calls | %zu items", strlen(sl) > 10 ? sl + 10 : sl, ncalls, j_len(a->items));
+        free(sl);
+        if (ncalls == 0 && !incomplete) {
+            *status_out = xstrdup(interactive ? "replied" : "done");
+            *summary_out = xstrdup(reply.reply ? reply.reply : "");
+            model_reply_free(&reply);
+            return 0;
+        }
+        model_reply_free(&reply);
+    }
+}
+
+void agent_interrupted(Agent *a) {
+    Json *ids = j_arr();
+    provider_open_calls(a->items, ids);
+    for (size_t i = 0; i < ids->u.arr.len; i++) {
+        Json *idv = j_arr_get(ids, i);
+        if (idv && idv->type == J_STR) append_item(a, item_tool_result(idv->u.str, "[interrupted by the user before this finished]"));
+    }
+    j_free(ids);
+    append_note(a, "[harness] the user interrupted your previous turn.");
+    agent_journal(a, "interrupt", j_obj());
+    meta_set_str(a->meta, "status", "idle");
+    sl_cancel = 0;
+    agent_save_transcript(a, 1);
+    agent_save_meta(a);
+}
+
+/* ------------------------------------------------------------------ 会话锁与提交 */
+
+static int agent_lock_session(Agent *a) {
+    if (a->lock_fd >= 0) return 0;
+    char *path = path_join(a->state_dir, "lock");
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    free(path);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -2;
+    }
+    a->lock_fd = fd;
+    return 0;
+}
+
+static void agent_unlock_session(Agent *a) {
+    if (a->lock_fd >= 0) {
+        flock(a->lock_fd, LOCK_UN);
+        close(a->lock_fd);
+        a->lock_fd = -1;
+    }
+}
+
+int agent_submit(Agent *a, const char *text, int interactive, char **status_out, char **summary_out) {
+    *status_out = NULL;
+    *summary_out = NULL;
+    int locked_here = a->lock_fd < 0;
+    if (locked_here) {
+        if (agent_lock_session(a) != 0) {
+            *status_out = xstrdup("error");
+            *summary_out = xstrdup("This session is being used by another shellloom process.");
+            return 1;
+        }
+    }
+    agent_reset_cancel();
+    agent_load_transcript_if_edited(a, "between turns");
+    flush_notes(a);
+    if (text) {
+        append_user(a, text);
+        journal_note(a, "user", "text", text);
+    }
+    meta_set_str(a->meta, "status", "running");
+    agent_save_transcript(a, 1);
+    if (a->edited_pending) agent_save_meta(a);
+    char *status = NULL, *summary = NULL;
+    run_turn(a, interactive, &status, &summary);
+    if (!status) status = xstrdup("error");
+    if (!summary) summary = xstrdup("");
+    if (strcmp(status, "cancelled") == 0) {
+        agent_interrupted(a);
+        free(summary);
+        summary = xstrdup("The turn was interrupted.");
+    }
+    if (strcmp(status, "done") == 0) {
+        free(status);
+        status = xstrdup("replied");
+    }
+    if (strcmp(status, "replied") == 0) {
+        meta_set_str(a->meta, "status", "idle");
+        j_obj_set_null(a->meta, "finish_summary");
+    } else {
+        meta_set_str(a->meta, "status", status);
+        meta_set_str(a->meta, "finish_summary", summary);
+    }
+    if (strcmp(status, "error") == 0 || strcmp(status, "cancelled") == 0) {
+        Json *f = j_obj();
+        j_obj_set_str(f, "status", status);
+        j_obj_set_str(f, "summary", summary);
+        agent_journal(a, "turn_end", f);
+    }
+    agent_save_meta(a);
+    if (locked_here) agent_unlock_session(a);
+    *status_out = status;
+    *summary_out = summary;
+    return 0;
+}
+
+int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
+    if (agent_lock_session(a) != 0) {
+        if (status_out) *status_out = xstrdup("error");
+        if (summary_out) *summary_out = xstrdup("This session is being used by another shellloom process.");
+        return 1;
+    }
+    a->log_stderr = 1;
+    int resumed = agent_start(a);
+    if (!resumed) {
+        char *task_path = path_join(a->root, "task.md");
+        size_t tlen = 0;
+        char *task = read_file(task_path, &tlen);
+        if (!task) task = xstrdup("No task given.");
+        free(task_path);
+        j_free(a->items);
+        a->items = j_arr();
+        append_user(a, task);
+        journal_note(a, "user", "text", task);
+        agent_save_transcript(a, 1);
+        agent_log(a, "start: model=%s effort=%s api=%s", a->cfg.model ? a->cfg.model : "",
+                  a->cfg.reasoning_effort ? a->cfg.reasoning_effort : "", a->cfg.api_base ? a->cfg.api_base : "");
+        free(task);
+    } else {
+        agent_log(a, "resumed at turn %ld (%zu items)", meta_long(a->meta, "turn"), j_len(a->items));
+    }
+    char *status = NULL, *summary = NULL;
+    run_turn(a, 0, &status, &summary);
+    if (!status) status = xstrdup("error");
+    if (!summary) summary = xstrdup("");
+    if (strcmp(status, "cancelled") == 0) {
+        agent_interrupted(a);
+        free(summary);
+        summary = xstrdup("The turn was interrupted.");
+    }
+    meta_set_str(a->meta, "status", status);
+    meta_set_str(a->meta, "finish_summary", summary);
+    char *result_path = path_join(a->log_dir, "result.md");
+    char *result = xasprintf("# %s\n\n%s\n", status, summary);
+    write_file_atomic(result_path, result, strlen(result), 0644);
+    free(result);
+    free(result_path);
+    Json *f = j_obj();
+    j_obj_set_str(f, "status", status);
+    char *sum_short = xstrndup(summary, 2000);
+    j_obj_set_str(f, "summary", sum_short);
+    free(sum_short);
+    agent_journal(a, "finish", f);
+    agent_save_transcript(a, 1);
+    agent_save_meta(a);
+    if (j_get_bool(a->meta, "cost_known", 1)) {
+        char *cost = xasprintf("$%.2f", meta_num(a->meta, "cost_usd"));
+        agent_log(a, "finished: %s after %ld turns, %s", status, meta_long(a->meta, "turn"), cost);
+        free(cost);
+    } else {
+        agent_log(a, "finished: %s after %ld turns, cost unknown", status, meta_long(a->meta, "turn"));
+    }
+    int rc = 0;
+    if (strcmp(status, "error") == 0 || strcmp(status, "stopped_usage_limit") == 0) rc = 1;
+    else if (strcmp(status, "cancelled") == 0) rc = 130;
+    if (status_out) *status_out = status; else free(status);
+    if (summary_out) *summary_out = summary; else free(summary);
+    agent_unlock_session(a);
+    return rc;
+}
+
+static void write_headless_finish(Agent *a, const char *status, const char *summary) {
+    meta_set_str(a->meta, "status", status);
+    meta_set_str(a->meta, "finish_summary", summary);
+    char *result_path = path_join(a->log_dir, "result.md");
+    char *result = xasprintf("# %s\n\n%s\n", status, summary);
+    write_file_atomic(result_path, result, strlen(result), 0644);
+    free(result);
+    free(result_path);
+    Json *f = j_obj();
+    j_obj_set_str(f, "status", status);
+    char *sum_short = xstrndup(summary, 2000);
+    j_obj_set_str(f, "summary", sum_short);
+    free(sum_short);
+    agent_journal(a, "finish", f);
+    agent_save_transcript(a, 1);
+    agent_save_meta(a);
+    if (j_get_bool(a->meta, "cost_known", 1)) {
+        char *cost = xasprintf("$%.2f", meta_num(a->meta, "cost_usd"));
+        agent_log(a, "finished: %s after %ld turns, %s", status, meta_long(a->meta, "turn"), cost);
+        free(cost);
+    } else {
+        agent_log(a, "finished: %s after %ld turns, cost unknown", status, meta_long(a->meta, "turn"));
+    }
+}
+
+int agent_run_headless_message(Agent *a, const char *task, char **status_out, char **summary_out) {
+    if (agent_lock_session(a) != 0) {
+        if (status_out) *status_out = xstrdup("error");
+        if (summary_out) *summary_out = xstrdup("This session is being used by another shellloom process.");
+        return 1;
+    }
+    a->log_stderr = 1;
+    if (!a->state_loaded) agent_start(a);
+    agent_log(a, "start: model=%s effort=%s api=%s", a->cfg.model ? a->cfg.model : "",
+              a->cfg.reasoning_effort ? a->cfg.reasoning_effort : "", a->cfg.api_base ? a->cfg.api_base : "");
+    char *status = NULL, *summary = NULL;
+    agent_submit(a, task, 0, &status, &summary);
+    if (!status) status = xstrdup("error");
+    if (!summary) summary = xstrdup("");
+    /* agent_submit 把 done 转为 replied；无界面续跑保持 replied 语义，但 result.md 记录 replied。 */
+    write_headless_finish(a, status, summary);
+    int rc = 0;
+    if (strcmp(status, "error") == 0 || strcmp(status, "stopped_usage_limit") == 0) rc = 1;
+    else if (strcmp(status, "cancelled") == 0) rc = 130;
+    if (status_out) *status_out = status; else free(status);
+    if (summary_out) *summary_out = summary; else free(summary);
+    agent_unlock_session(a);
+    return rc;
+}

@@ -1,0 +1,127 @@
+# ShellLoom 架构说明
+
+> 面向想读懂或修改 ShellLoom 的读者。教程见 [tutorials/README.md](../tutorials/README.md)；本文是速查式参考。
+
+## 1. 设计约束
+
+- **纯 C11**：运行时只依赖 libc/POSIX 与 libcurl；JSON、SHA-256、行编辑、SSE 解析都在仓库内实现。
+- **单进程、单线程事件循环**：模型流式输出、工具执行、重试都在同一个线程里完成；取消靠 `SIGINT` 设置全局标志 `sl_cancel`。
+- **唯一工具 `bash`**：没有文件编辑、搜索等内置工具，所有操作都由模型通过 `bash -lc` 完成。
+- **可编辑的上下文**：`transcript.json` 是唯一的上下文来源，模型或人可以随时改写它，框架在下一次请求前采纳。
+- **会话落盘**：每个会话一个目录，包含配置、提示词、transcript、日志与计量状态，进程崩溃后可恢复。
+
+## 2. 目录与依赖方向
+
+```
+src/
+├── cli/          main.c             命令行入口、子命令、会话选择
+├── ui/           repl.c lineedit.c  交互界面与终端行编辑
+├── runtime/      agent.c session.c  智能体循环、工具执行、会话目录与上下文块
+├── provider/     provider.c         三种模型协议的请求构造、响应解析与格式转换
+├── config/       config.c auth.c    会话/全局配置、价格表查询、API key 存储
+├── core/         util.c json.c sha256.c http.c   通用工具、JSON、哈希、HTTP POST
+└── generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置、价格/窗口表
+```
+
+依赖方向（自上而下，不存在反向依赖）：
+
+```
+cli ──► ui ──► runtime ──► provider ──► config ──► core
+                         └──────────────► core
+```
+
+`session.c` 依赖 `core` 与 `generated`；`provider.c` 依赖 `config`、`core`（JSON/HTTP）；`agent.c` 依赖 `provider`、`config`、`core`。Makefile 通过多个 `-I` 目录把各模块头文件加入包含路径。
+
+## 3. 模块职责速查
+
+| 模块 | 关键文件 | 职责 |
+|---|---|---|
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION` |
+| TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
+| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、bash 工具、预算/停止条件、重试与退避、会话锁、计量 |
+| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
+| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类 |
+| 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
+| 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
+| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
+| 生成物 | `src/generated/*` | 内置系统提示词、默认配置及 `_doc`、模型价格与上下文窗口表 |
+
+## 4. 一次无界面运行的调用链
+
+```
+main()
+ ├─ 解析 CLI 参数与覆盖项（--model/--effort/--provider/--api-base/--api-key-env）
+ ├─ 读取 ~/.shellloom/config.json（settings_read）
+ ├─ config_new_session_json()：合并设置与覆盖项，生成会话 config
+ ├─ run_headless_new()
+ │   ├─ session_create()：写 prompt.md / config.json / session.json
+ │   ├─ agent_credentials_problem()：检查凭据（除非 auth=none 或自定义地址）
+ │   ├─ session_context_block()：<environment>、用户/项目 AGENTS.md、技能列表
+ │   ├─ 写 task.md（<context> 块 + 任务文本）
+ │   └─ agent_run_headless()
+ │       └─ 回合循环：
+ │           1. agent_load_transcript_if_edited()  采纳外部编辑
+ │           2. 预算/停止条件检查（max_turns、max_cost_usd）
+ │           3. provider_send()  → 流式/非流式请求 → ModelReply
+ │           4. 追加助手文本、推理块、工具调用到 transcript
+ │           5. 逐个执行 bash 工具调用（超时、进程组、输出截断）
+ │           6. 追加 function_call_output 与状态行，保存 transcript/meta
+ │           7. 无工具调用的回复 → done；否则继续下一回合
+ └─ 写 log/result.md，打印最终回复（stdout）与过程（stderr）
+```
+
+交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。
+
+## 5. Transcript 的规范格式
+
+`transcript.json` 统一保存为 OpenAI Responses 风格的规范条目（`{"items": [...]}`），与上游各自保存原生格式的做法不同：
+
+| 条目类型 | 作用 |
+|---|---|
+| `message`（`user`/`developer`/`assistant`） | 用户消息、harness 状态行/提示、助手文本；内容为 `input_text`/`output_text` 等 part 数组 |
+| `function_call` | 工具调用：`call_id`、`name`、`arguments` |
+| `function_call_output` | 工具结果：`call_id`、`output` |
+| `reasoning` | Responses 加密推理；Anthropic 思考块保存在同一类型条目的 `anthropic_thinking` 字段 |
+| assistant 的 `reasoning_content` | Chat Completions 推理模型的思考文本（供 DeepSeek/Kimi 等回传） |
+
+发送给 Anthropic 或 Chat Completions 时，`provider.c` 实时转换（工具 ID 规范化、消息合并、thinking 签名回填、`reasoning_content` 回传等），收到回复后再转回规范条目。
+
+## 6. 上下文编辑协议
+
+- 每次模型调用前 `agent_load_transcript_if_edited()` 读取文件并与内存中的 SHA-256 比较；变化即解析 `{"items": [...]}`。
+- 解析失败：保留旧 transcript，并在下一条消息里告诉模型“编辑无法加载”；请求仍可继续。
+- 回合中途编辑：当前回合已经产生的尾部条目会被保留（避免丢掉工具调用/结果），若编辑只是在末尾追加图片消息则按“查看图片”处理。
+- 每次被 API 接受的 transcript 会保存到 `.state/transcript.last_good.json`。若 API 拒绝带编辑的请求（例如引用了不存在的工具调用），框架回退到这份快照并在上下文中说明原因。
+- 编辑采纳、条目数量变化、回退都记录在 `log/journal.jsonl`（`transcript_edit` 等）与 `.state/meta.json` 的计数里。
+
+## 7. 工具执行与计量
+
+- 工具 schema 由 `provider_tools_spec()` 生成，只有一个 `bash`：`command`（必填）、`timeout_s`（1–86400，默认取会话 `bash_timeout_s`，默认 120）。
+- 子进程在 `workdir`（新会话默认创建时的当前目录）中执行 `bash -lc <command>`；stdin 为 `/dev/null`，stdout/stderr 合并写入 `log/outputs/tNNN_cK.txt`。
+- 超时先 `SIGTERM` 再 `SIGKILL` 整个进程组；`SIGINT` 取消时同样终止模型流与子进程组。
+- 返回给模型的输出按字节从中间截断到 `tool_output_max_chars`（默认 40000），并附上完整输出文件路径；完整文件大于 4MB 时保留头尾各 2MB。
+- 每次模型回复后追加一条 developer 状态行：`[harness] turn N | context X tokens | total in A (cached B) out C | $cost | M min elapsed`（未知价格省略成本）。
+
+## 8. 配置与状态来源
+
+1. 代码内默认值（`config_init_defaults`）；
+2. 用户全局设置 `~/.shellloom/config.json`（新建会话时合并）；
+3. 会话自己的 `config.json`（交互里 `/model`、`/provider`、`/effort` 会写回）；
+4. 命令行覆盖项（新建会话时写入；续跑时 `--model`/`--effort` 立即生效并保存）。
+
+会话状态在 `.state/meta.json`（回合数、token、费用、transcript 哈希、状态），运行过程在 `log/journal.jsonl` 与 `log/harness.log`。
+
+## 9. 扩展点
+
+| 想改什么 | 从哪里入手 |
+|---|---|
+| 新增子命令/参数 | `src/cli/main.c`（`print_help`、`main` 参数解析），必要时在 `src/config/config.c` 增加配置字段 |
+| 新增交互斜杠命令 | `src/ui/repl.c` 的命令分派 `run_command` |
+| 调整工具描述或循环 | `src/provider/provider.c` 的 `provider_tools_spec`，`src/runtime/agent.c` |
+| 新协议适配 | `src/provider/provider.c` 新增 `*_send` 及请求/响应转换，在 `provider_send` 分派，并更新 `provider_valid_name` 与配置默认值 |
+| 价格/上下文窗口 | 重新生成 `src/generated/tables.h`，或会话 config 的 `pricing_per_token` 覆盖 |
+| 测试场景 | `tests/fake_server.c` 增加 scenario，`tests/run_tests.sh` 增加断言 |
+
+## 10. 已知边界
+
+ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力（ChatGPT OAuth、Web UI/ACP/MCP、自动压缩、快照/undo、worktree 等）在本实现中未实现或简化，完整对照见根 [README.md](../README.md)。

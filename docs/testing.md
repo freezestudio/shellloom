@@ -1,0 +1,76 @@
+# 测试与假模型服务
+
+> ShellLoom 的全部测试都可以离线运行，不调用真实模型 API。教程第 8 章按步骤讲解如何扩展测试，本文是速查参考。
+
+## 1. 测试分层
+
+| 层 | 位置 | 运行方式 | 说明 |
+|---|---|---|---|
+| 单元测试 | `tests/test_unit.c` | `./tests/test_unit` | 只链接 `core`、`config`、`provider` 的对象（不含 CLI/UI/session/agent）；覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数 |
+| 端到端测试 | `tests/run_tests.sh` | `./tests/run_tests.sh` | 为每个用例创建临时 `HOME` 与工作目录，启动 `tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
+| PTY 测试 | `tests/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里验证行编辑（退格、历史、Ctrl-C/Ctrl-U、斜杠命令） |
+
+`make test` 依次构建并运行以上全部测试。当前基线：**86 项单元检查、254 项端到端检查**，全部通过。
+
+## 2. 假模型服务 `tests/fake_server`
+
+它是一个单文件 C 程序（`tests/fake_server.c`），监听本机端口，按场景回放 Responses / Chat / Anthropic 的 SSE 或 JSON 响应：
+
+```bash
+make tests/fake_server
+./tests/fake_server PORT SCENARIO [LOGFILE] [--json]
+# 例：非流式 JSON 响应
+./tests/fake_server 18765 basic /tmp/requests.log --json &
+# 手动请求一次（Responses 路径）看看响应：
+curl -sN -X POST http://127.0.0.1:18765/v1/responses \
+  -H 'Content-Type: application/json' -d '{"input":"hi"}' | head -c 300
+```
+
+- 协议由请求路径决定：包含 `/responses` → Responses；包含 `/chat/completions` → Chat Completions；包含 `/v1/messages` → Anthropic Messages。
+- 每次请求追加到 `LOGFILE`，格式为 `=====REQUEST N=====` 后跟完整原始 HTTP 请求，测试脚本据此断言发送内容。
+- 场景内部用请求计数决定回放第几步（如第一次返回工具调用，第二次返回最终回复）。进程会一直监听，直到被 `kill`。
+- 服务不校验 API key；测试仍设置 `OPENAI_API_KEY=dummy` 等变量以通过客户端的凭据检查。
+
+### 场景一览
+
+| 场景 | 行为 |
+|---|---|
+| `basic` | 第一次返回 bash 工具调用（Responses/Chat 创建 `proof.txt` 或 `chat.txt`，Anthropic 创建 `anth.txt`），第二次返回最终回复 |
+| `multi` | 第一次返回两个并行工具调用，第二次返回最终回复 |
+| `final_only` | 直接返回最终回复（三种协议各不同文案） |
+| `empty_once` | 第一次空回复，第二次正常回复 |
+| `retry_429` / `retry_500` | 第一次返回可重试错误，第二次成功 |
+| `stream_fail_once` | 第一次流内失败，第二次成功 |
+| `refusal` | 分类器拒绝 |
+| `context_full` | 上下文溢出 |
+| `auth_fail` | 401 认证失败 |
+| `reject_400_once` | 第一次 400（提示缺少工具输出），第二次成功，用于验证编辑回退 |
+| `timeout` | 让模型调用 `sleep 5` 且 `timeout_s=1` |
+| `bad_args_json` / `missing_command` / `unknown_tool` | 非法工具参数场景 |
+| `big_output` | 执行 `seq 1 20000`，验证大输出截断 |
+| `non_zero` | 命令向 stderr 写入并返回退出码 7 |
+| `long_command` | 执行 `sleep 30`，用于验证取消与信号处理 |
+| `reasoning_once` | 第一次返回推理块，第二次最终回复 |
+
+## 3. 端到端测试的隔离方式
+
+- 每个用例使用独立的临时目录：`HOME_DIR`（`SHELLLOOM_HOME`）与 `WORK`（作为 cwd）。
+- 用例使用的端口从 `18600` 起递增；PTY 测试固定使用 `18999`。
+- 通过环境变量控制重试等待：`SHELLLOOM_RETRY_BASE_MS=2`，测试不必真的等待指数退避。
+- 测试脚本内的辅助函数：`run_resp`（Responses 无界面）、`run_chat`（Chat）、`run_anth`（Anthropic）、`run_pipe`（管道输入交互模式）、`client`（子命令）、`req_chunk N`（取第 N 个请求）等。
+- `tests/run_tests.sh` 以 `set -u` 运行，结束时清理临时目录与假服务进程。
+
+## 4. 增加一项测试
+
+**单元测试**：在 `tests/test_unit.c` 中添加或扩展 `test_*` 函数，使用 `CHECK(condition, message)`，并在 `main()` 中调用。
+
+**端到端测试**：
+
+1. 若需要新的模型行为，在 `tests/fake_server.c` 的 `handle()` 中增加一个 `strcmp(g_scenario, "...")` 分支及对应的回放函数；
+2. 在 `tests/run_tests.sh` 中用 `new_case <name> <scenario>` 新建用例，用 `run_resp/run_chat/run_anth` 运行任务；
+3. 用 `check_eq`、`check_file_eq`、`check_file_has`、`check_has`、`req_chunk` 等断言结果；
+4. 运行 `make test`，确认全部通过。
+
+## 5. 教程示例的验证
+
+`make tutorial-check` 会运行 `tutorials/examples/` 下的两个离线脚本（同样基于 `fake_server`）：一次完整工具循环、一次会话导览与续跑。它们只依赖 `make`、bash 与系统工具，不需要 `python3` 或真实 API key。

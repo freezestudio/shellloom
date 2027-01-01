@@ -1,0 +1,9 @@
+build/
+shellloom
+tests/fake_server
+tests/test_unit
+*.o
+.DS_Store
+shellloom-session.md
+shellloom-session.html
+*.dSYM/
