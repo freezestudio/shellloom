@@ -20,6 +20,7 @@ typedef struct {
     int cap_calls;
     char *reply;            /* 助手文本回复 */
     char *reasoning_text;   /* 思考文本（仅用于展示/记录） */
+    Json *input_transformations; /* Responses: 服务端从输入中移除/转换的条目（用于裁剪旧 reasoning） */
     long input_tokens;
     long cached_tokens;
     long cache_write_tokens;

@@ -1207,6 +1207,19 @@ check_file_has "$(sd)/.state/meta.json" '"status": "error"' "malformed function_
 check_file_not_has "$(sd)/transcript.json" '"type": "function_call"' "malformed function_call not appended"
 stop_server
 
+new_case prune_reasoning prune_reasoning
+run_resp "prune reasoning"
+check_eq "$RC" "0" "input_transformations exit code"
+check_file_eq "$CASE/stdout" "Pruned reasoning done." "input_transformations final reply"
+check_has "$(req_chunk 2 "$REQLOG")" 'enc_1' "reasoning sent before the API removes it"
+check_not_has "$(req_chunk 3 "$REQLOG")" 'enc_1' "removed reasoning pruned from the next request"
+SD="$(sd)"
+check_file_not_has "$SD/transcript.json" 'enc_1' "removed reasoning pruned from transcript"
+check_file_not_has "$SD/transcript.json" '"id": "rs_1"' "removed reasoning id pruned from transcript"
+check_file_has "$SD/log/journal.jsonl" '"kind":"input_transformations"' "input_transformations journal event"
+check_file_has "$SD/log/journal.jsonl" '"id":"rs_1"' "journal records removed reasoning id"
+stop_server
+
 new_bare_case stats_weird
 mkdir -p "$HOME_DIR/sessions/weirdmeta/.state"
 printf '{"provider":"openai-responses","model":"fake-model"}' > "$HOME_DIR/sessions/weirdmeta/config.json"
@@ -1317,6 +1330,44 @@ check_has "$REQ" 'Interactive body for interactive-body' "interactive user comma
 check_not_has "$REQ" '/custom interactive-body' "interactive user command text is not sent literally"
 check_file_has "$(sd)/log/journal.jsonl" '"context_only":true' "journal marks !command context message"
 stop_server
+
+# ------------------------------------------------------------------ 25d. 文件快照与 /undo
+if command -v git >/dev/null 2>&1; then
+    new_case undo_edit edit_once
+    printf 'original\n' > "$WORK/existing.txt"
+    printf 'keep\n' > "$WORK/doomed.txt"
+    run_pipe "edit files\n/undo\n/undo\n/quit\n" \
+        --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+    check_eq "$RC" "0" "undo exit code"
+    check_file_eq "$WORK/existing.txt" "original" "undo restores modified file"
+    check_file_eq "$WORK/doomed.txt" "keep" "undo restores deleted file"
+    if [ ! -e "$WORK/added.txt" ]; then t_ok; else t_fail "undo removes file added during turn"; fi
+    check_has "$(cat "$CASE/stdout")" "Undone: 3 file(s) restored" "undo prints summary"
+    check_has "$(cat "$CASE/stdout")" "Nothing to undo" "second undo reports nothing to undo"
+    SD="$(sd)"
+    check_file_has "$SD/transcript.json" 'the user undid the file changes' "undo adds a harness note for the model"
+    check_file_has "$SD/log/journal.jsonl" '"kind":"snapshot_undo"' "undo journal event"
+    check_exists "$SD/.state/snapshots.git/HEAD" "snapshot git repository exists"
+    check_file_eq "$SD/.state/snapshots.json" "[]" "snapshot checkpoint index emptied after undo"
+    stop_server
+
+    new_case rewind_edit edit_once
+    printf 'original\n' > "$WORK/existing.txt"
+    printf 'keep\n' > "$WORK/doomed.txt"
+    run_pipe "edit files\n/rewind\n/quit\n" \
+        --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+    check_eq "$RC" "0" "rewind exit code"
+    check_file_eq "$WORK/existing.txt" "original" "rewind restores modified file"
+    check_file_eq "$WORK/doomed.txt" "keep" "rewind restores deleted file"
+    if [ ! -e "$WORK/added.txt" ]; then t_ok; else t_fail "rewind removes file added during turn"; fi
+    check_has "$(cat "$CASE/stdout")" "Rewound files and conversation" "rewind prints summary"
+    SD="$(sd)"
+    check_file_has "$SD/transcript.json" '"items": []' "rewind empties transcript back to before message"
+    check_file_not_has "$SD/transcript.json" 'edit files' "rewind removes the user message from transcript"
+    check_file_has "$SD/log/journal.jsonl" '"kind":"rewind"' "rewind journal event"
+    check_file_eq "$SD/.state/snapshots.json" "[]" "rewind drops snapshot checkpoint"
+    stop_server
+fi
 
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then

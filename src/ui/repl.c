@@ -112,6 +112,8 @@ static void repl_help(void) {
          "  /provider [NAME] [API_BASE]  switch between openai-responses, anthropic and openai-chat\n"
          "  /effort [LEVEL]       show or set reasoning effort (none|low|medium|high|xhigh|max)\n"
          "  /context              open transcript.json in $EDITOR; your edit is adopted before the next call\n"
+         "  /undo                 restore files to before your last message (git snapshot)\n"
+         "  /rewind               restore files and conversation to before your last message\n"
          "  /export [FILE]        export this session as Markdown (or HTML when FILE ends in .html)\n"
          "  /cost                 show context, token and cost totals\n"
          "  /status               show session, model and provider settings\n"
@@ -330,8 +332,8 @@ static char **repl_completer(const char *line, size_t cursor, void *ud) {
     size_t pl = strlen(prefix);
     char **out = NULL;
     int n = 0, cap = 0;
-    static const char *builtins[] = {"/help", "/model", "/provider", "/effort", "/context", "/export",
-                                     "/cost", "/status", "/quit", "/exit", NULL};
+    static const char *builtins[] = {"/help", "/model", "/provider", "/effort", "/context", "/undo",
+                                     "/rewind", "/export", "/cost", "/status", "/quit", "/exit", NULL};
     for (int i = 0; builtins[i]; i++) {
         if (strncasecmp(builtins[i], prefix, pl) == 0) repl_candidate_add(&out, &n, &cap, builtins[i]);
     }
@@ -359,7 +361,7 @@ static int repl_is_builtin_command(const char *line) {
     size_t n = 0;
     while (line[n] && line[n] != ' ' && line[n] != '\t') n++;
     static const char *names[] = {"/quit", "/exit", "/help", "/model", "/provider", "/effort",
-                                  "/context", "/export", "/cost", "/status", NULL};
+                                  "/context", "/undo", "/rewind", "/export", "/cost", "/status", NULL};
     for (int i = 0; names[i]; i++) {
         if (strlen(names[i]) == n && strncmp(line, names[i], n) == 0) return 1;
     }
@@ -527,6 +529,28 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
         if (rc != 0) fprintf(stderr, "editor exited with status %d\n", rc);
         else printf("Edits to transcript.json will be adopted before the next model call.\n");
         free(sh); free(tp);
+    } else if (strcmp(cmd, "/undo") == 0) {
+        char *summary = NULL;
+        int urc = agent_undo_files(a, &summary);
+        if (urc == 0) {
+            printf("%s\n", summary ? summary : "Undone.");
+        } else if (urc == 1) {
+            printf("%s\n", summary ? summary : "Nothing to undo in this session.");
+        } else {
+            fprintf(stderr, "%s\n", summary ? summary : "Could not undo.");
+        }
+        free(summary);
+    } else if (strcmp(cmd, "/rewind") == 0) {
+        char *summary = NULL;
+        int rrc = agent_rewind_files(a, &summary);
+        if (rrc == 0) {
+            printf("%s\n", summary ? summary : "Rewound.");
+        } else if (rrc == 1) {
+            printf("%s\n", summary ? summary : "Nothing to rewind in this session.");
+        } else {
+            fprintf(stderr, "%s\n", summary ? summary : "Could not rewind.");
+        }
+        free(summary);
     } else if (strcmp(cmd, "/export") == 0) {
         char *file = NULL;
         int html = 0;

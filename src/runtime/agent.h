@@ -96,6 +96,12 @@ void agent_journal(Agent *a, const char *kind, Json *fields);
 void agent_add_note(Agent *a, const char *text);
 /* 交互时回合之间由用户直接分享的上下文（如 `!command` 的输出）；成功返回 0，会话被占用返回 -1。 */
 int agent_add_user_context(Agent *a, const char *text);
+/* 记录当前工作目录的文件快照（`snapshots: false` 可关闭）；label 用于 /undo 提示。 */
+void agent_snapshot_turn(Agent *a, const char *label);
+/* 撤销最近一回合的文件改动；返回 0 已恢复、1 无可撤销、-1 错误；summary 为 malloc 文案。 */
+int agent_undo_files(Agent *a, char **summary);
+/* 同时把文件与 transcript 回退到上一条用户消息之前；返回 0 已回退、1 无可回退、-1 错误。 */
+int agent_rewind_files(Agent *a, char **summary);
 void agent_log(Agent *a, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* 切换后重新加载 prompt.md */
 void agent_reload_prompt(Agent *a);

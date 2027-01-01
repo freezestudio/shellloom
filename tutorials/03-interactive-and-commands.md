@@ -44,6 +44,8 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 | `/provider [NAME] [API_BASE]` | 不带参数显示当前协议与地址；带参数切换 `openai-responses`/`anthropic`/`openai-chat` |
 | `/effort [LEVEL]` | 显示或设置 `none`/`low`/`medium`/`high`/`xhigh`/`max` |
 | `/context` | 用 `$EDITOR` 打开 `transcript.json`，你的修改在下一次模型调用前生效 |
+| `/undo` | 用会话私有 git 快照把工作目录恢复到上一条消息之前（新增文件删除、修改/删除文件还原）；可连续 `/undo` 继续往前回退，需要系统 `git` |
+| `/rewind` | 在 `/undo` 恢复文件的同时，把 transcript 也回退到上一条用户消息之前（移除该消息及其回合产生的条目） |
 | `/export [FILE]` | 导出会话为 Markdown；`FILE` 以 `.html`/`.htm` 结尾（或写 `/export html`）时导出 HTML；默认 `shellloom-session.md` |
 | `/cost` | 显示当前状态行与模型/工具调用计数 |
 | `/status` | 显示会话路径、模型、协议、地址、工作目录、回合/条目数与密钥变量名 |
@@ -58,6 +60,7 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 - 输入 `/` 开头的命令时按 `Tab` 可补全内置命令、用户命令与技能名；多个候选时先补全公共前缀，再次按 `Tab` 列出候选。
 - 消息中直接写（或粘贴/拖入）存在的本地图片路径（`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`，含空格时用引号）会自动冻结到会话 `image-blobs/` 并作为图片附件发送。
 - 多行粘贴通过 bracketed paste 合并为单行；`Ctrl-V` 会尝试读取系统剪贴板图片（macOS `pngpaste`/`osascript`，Linux `wl-paste`/`xclip`），并把保存后的路径插入输入框。
+- `/undo` 只恢复文件，不改写对话；它会在 transcript 中追加说明让模型知道文件被回退。`/rewind` 则同时回退文件与对话到上一条用户消息之前。快照保存在会话 `.state/snapshots.git`，在会话配置中设置 `"snapshots": false` 可关闭。
 - `/status` 里的 `api key:` 显示的是**变量名**（如 `OPENAI_API_KEY`），不会显示密钥本身。
 - 切换模型会写入一条 `[harness] the person switched the model ...` 提示到 transcript，让模型知道配置变了；同时 `log/journal.jsonl` 会记录 `api_switch` 事件，其中 `before`/`after` 分别是旧模型名和新模型名（`/provider` 的 `before`/`after` 则是旧/新协议名）。
 - `/provider` 切换协议后 API key 环境变量会被重置；使用自定义地址时请退出后用 `--api-key-env` 重新开始，或在会话配置里设置。

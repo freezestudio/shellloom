@@ -630,6 +630,7 @@ void model_reply_free(ModelReply *r) {
     free(r->calls);
     free(r->reply);
     free(r->reasoning_text);
+    j_free(r->input_transformations);
     free(r->status);
     free(r->incomplete_reason);
     free(r->refusal_category);
@@ -1113,6 +1114,11 @@ static void responses_consume(const Json *response, const Config *cfg, ModelRepl
     if (model) {
         free(out->model);
         out->model = xstrdup(model);
+    }
+    Json *xt = j_get(response, "input_transformations");
+    if (xt && xt->type == J_ARR && j_len(xt) > 0) {
+        j_free(out->input_transformations);
+        out->input_transformations = j_dup(xt);
     }
     Json *refusal = j_get(response, "refusal");
     if (refusal && refusal->type == J_OBJ) {

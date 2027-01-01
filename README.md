@@ -210,14 +210,15 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 上下文压缩 | 可选滚动摘要 `compaction`（阈值、reserve、keep_recent、model_overrides）；关闭时在窗口边缘或 overflow 错误时做一次兜底摘要，原始 transcript 归档到 `log/outputs/compaction-*.json` |
 | 计量 | 53 个模型价格 + 长上下文阶梯价、`pricing_per_token` 覆盖、缓存读/写 token、推理 token、provider 上报费用、状态行格式化 |
 | 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
-| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Anthropic adaptive thinking/`output_config.effort`/signature 往返/`cache_control`、最近消息断点与长命令 `cache_keepalive`；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
+| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Responses 按 `input_transformations` 裁剪被服务端移除的推理条目；Anthropic adaptive thinking/`output_config.effort`/signature 往返/`cache_control`、最近消息断点与长命令 `cache_keepalive`；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
 | 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
 | 调用追踪 | `~/.shellloom/trace/<id>/` 保存每个请求/响应体与哈希、上下文编辑记录；`trace [ID] [--request N] [-o FILE] [--verify]` |
 | 其他子命令 | `sessions show` 查看单个会话详情与计数；`skills` 列出当前目录可见技能；`stats` 汇总最近会话 token/费用；`gc` 清理旧 trash 与无主 trace（支持 `--dry-run`）；`models` 列出内置目录并支持 `--sync` 同步 models.dev 的价格、上下文窗口、输出上限与 reasoning effort 元数据；`check` 运行真实小回合自检 |
 | 模型选项与拟合 | 新增会话、`--model` 与 `/model` 切换时应用 `model_defaults` 与 `model_options[model]`（上下文窗口、输出上限、图片上限、effort、request_extra、service_tier），并按 `models.json` 中按服务记录的 effort 级别拟合到最近可用档位 |
 | 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
 | CLI 与凭据 | `login`/`logout`/`status`/`sessions`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`）；`--model/--effort/--provider/--api-base/--api-key-env` |
-| 交互式界面 | PTY 行编辑（历史、光标移动、退格、Ctrl 快捷键、Tab 补全斜杠/用户命令与技能、bracketed paste 多行粘贴）、流式文本、工具调用/结果摘要、输入框中图片路径自动识别并冻结为附件、`Ctrl-V` 从系统剪贴板读取图片（`pngpaste`/`osascript` 或 `wl-paste`/`xclip`）、`/help` `/model` `/provider` `/effort` `/context` `/export` `/cost` `/status` `/quit`、Ctrl-C 中断回合 |
+| 交互式界面 | PTY 行编辑（历史、光标移动、退格、Ctrl 快捷键、Tab 补全斜杠/用户命令与技能、bracketed paste 多行粘贴）、流式文本、工具调用/结果摘要、输入框中图片路径自动识别并冻结为附件、`Ctrl-V` 从系统剪贴板读取图片（`pngpaste`/`osascript` 或 `wl-paste`/`xclip`）、`/help` `/model` `/provider` `/effort` `/context` `/undo` `/rewind` `/export` `/cost` `/status` `/quit`、Ctrl-C 中断回合 |
+| 文件快照与回退 | 每回合前用会话私有影子 git 仓库（`.state/snapshots.git`）记录工作目录检查点，`snapshots.json` 保存最多 100 个检查点（含当时 transcript 条目数）；`/undo` 恢复最近一回合的增/改/删文件并向模型追加说明；`/rewind` 同时把文件与 transcript 回退到上一条用户消息之前（`snapshots: false` 可关闭；依赖系统 `git`） |
 | 用户命令与快捷上下文 | 交互 `!command` / `!!command`；`~/.shellloom/commands` 与项目 `.shellloom/commands` 的 Markdown 命令、按技能名调用、内置 `/init` `/review`、消息内联 `/skill` 展开（交互与 `-p` 均生效） |
 | 结构化提问 | 交互式会话按 `request_user_input`（默认开启）向模型提供 `request_user_input` 工具：最多 3 个问题、选项或自由文本、空行跳过；`--json`/无界面模式不暴露该工具 |
 | 扩展与策略 | `shell_environment_policy`、用户级 hooks（`on_session_start`/`on_session_end`/`pre_bash`/`post_bash`/`post_turn`）、`progress_updates` 提示词与静默提醒、`--json` `schema: 1` 事件流 |
@@ -231,14 +232,13 @@ SHELLLOOM_SESSION=/freehand shellloom
 | ChatGPT OAuth / Google Vertex / GitHub Copilot 登录 | 未实现 | 仅支持 API key；`auth: "chatgpt"` / `"google"` / `copilot` 不工作；`login` 只保存 API key |
 | Web UI / 桌面 Electron 应用 | 未实现 | 无 `web` 命令、无浏览器界面、无图片展示 Markdown 约定 |
 | ACP、MCP 客户端 | 未实现 | `acp` / `mcp` 子命令返回未实现提示；不向上下文注入 MCP 服务器说明 |
-| 文件快照、逐轮撤销、worktree | 未实现 | 无快照 git 仓库、无 `/undo`、无 worktree 管理 |
+| worktree、冲突检查 | 未实现 | 逐轮文件快照、`/undo` 与 `/rewind` 已实现（会话私有 git 仓库）；`--worktree`、多人同时修改的冲突检测仍未实现 |
 | 模型目录自动同步 | 部分 | `models --sync` 可手动拉取 models.dev 目录到 `models.json`（含价格、上下文/输出上限与 effort 元数据）；后台每日自动同步与 `update` 未实现 |
 | 多连接 profiles、服务预设的 `{region}` 等占位符 | 未实现 | 单一当前配置；`gateway.model_providers` 按模型路由已实现，但连接 profile UI/切换与区域占位符预设未实现 |
 | Prompt 缓存细节 | 部分 | Responses 在非 DeepSeek 兼容模式发送 `prompt_cache_key` 与 `session_id`；Anthropic 支持 `cache_control`/最近消息断点与长命令 `cache_keepalive`（`max_tokens: 0` 刷新）；尚未实现 WebSocket 传输与 Responses 高级缓存前缀处理 |
 | WebSocket 传输、steer 中途插话 | 未实现 | 仅 HTTP SSE |
 | 交互输入图片（剪贴板二进制粘贴） | 部分 | 输入框中写/粘贴本地图片路径（支持引号、反斜杠转义与拖入路径）会自动冻结到 `image-blobs/` 并按 `image_max_bytes` 校验；`Ctrl-V` 通过系统工具（macOS `pngpaste`/`osascript`、Linux `wl-paste`/`xclip`）读取剪贴板图片，缺少工具时会提示 |
 | 异步提问与后续问题建议 `next_question` | 部分未实现 | 交互终端同步回答 `request_user_input`；后台异步 pending/多窗口与 Web/桌面的 `next_question` 建议未实现 |
-| 请求/响应 `input_transformations` 剪枝 | 未实现 | 服务端返回的 `input_transformations` 字段尚未解析与剪枝；Anthropic adaptive thinking、`output_config.effort`、cache breakpoints 与 `cache_keepalive` 已实现 |
 | `reasoning_effort: "persistent"`、Responses timing 条目 | 未实现 | 会回退为 `high`；不发送 clock 工具 |
 | `print` 的 `--worktree` 等 | 未实现 | 无 worktree 管理；结构化事件流已通过 `--json` 提供 |
 | 原生 Windows | 未实现 | 仅 macOS / Linux |
@@ -254,7 +254,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 src/
   cli/          main.c              CLI 与子命令（login/status/sessions/doctor/运行模式）
   ui/           repl.c lineedit.c   交互式终端界面、斜杠命令、流式展示、raw-mode 行编辑器
-  runtime/      agent.c session.c events.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出；JSON 事件流
+  runtime/      agent.c session.c events.c snapshot.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出；JSON 事件流；逐轮文件快照与 /undo
   provider/     provider.c         Responses / Anthropic / Chat 的请求构造、SSE/JSON 解析与转换
   config/       config.c auth.c    会话配置、全局设置、信任、价格/窗口查询；auth.json 密钥存储与隐藏输入
   core/         util.c json.c sha256.c http.c   动态字符串与文件/路径工具、JSON DOM、SHA-256、libcurl POST/流式回调/取消
@@ -262,7 +262,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   120 项单元检查
-  run_tests.sh  564 项端到端检查
+  run_tests.sh  591 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -280,7 +280,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；564 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 563 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；591 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 590 项；无 `git` 时跳过 `/undo` 与 `/rewind` 用例）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；

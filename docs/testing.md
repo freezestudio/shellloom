@@ -10,7 +10,7 @@
 | 端到端测试 | `tests/run_tests.sh` | `./tests/run_tests.sh` | 为每个用例创建临时 `HOME` 与工作目录，启动 `tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
 | PTY 测试 | `tests/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里验证行编辑（退格、历史、Ctrl-C/Ctrl-U、斜杠命令） |
 
-`make test` 依次构建并运行以上全部测试；`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**120 项单元检查、564 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 563 项）。
+`make test` 依次构建并运行以上全部测试；`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**120 项单元检查、591 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 590 项；没有 `git` 时跳过 `/undo` 与 `/rewind` 用例）。
 
 ## 2. 假模型服务 `tests/fake_server`
 
@@ -40,6 +40,8 @@ curl -sN -X POST http://127.0.0.1:18765/v1/responses \
 | `final_only` | 直接返回最终回复（三种协议各不同文案） |
 | `empty_once` | 第一次空回复，第二次正常回复 |
 | `malformed_tool` | 持续返回缺少 `name`/`call_id` 的 `function_call`，验证不会陷入无效工具调用循环 |
+| `prune_reasoning` | 第二次响应通过 `input_transformations` 声明移除先前的 reasoning，验证后续请求与 transcript 已裁剪 |
+| `edit_once` | 执行修改已有文件、删除文件并新建文件，用于验证 `/undo` 恢复工作目录与 `/rewind` 同时回退文件与对话 |
 | `retry_429` / `retry_500` | 第一次返回可重试错误，第二次成功 |
 | `stream_fail_once` | 第一次流内失败，第二次成功 |
 | `refusal` | 分类器拒绝 |

@@ -129,6 +129,58 @@ static void responses_tool_once(int fd) {
     (void)ev;
 }
 
+static void responses_prune_first(int fd) {
+    const char *reason = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\","
+                         "\"text\":\"thinking\"}],\"encrypted_content\":\"enc_1\"}";
+    const char *call = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\","
+                       "\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}";
+    if (!g_stream) {
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "{\"id\":\"resp_p1\",\"model\":\"fake-model\",\"status\":\"completed\",\"output\":[%s,%s],"
+                 "\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", reason, call);
+        send_json(fd, 200, NULL, body);
+        return;
+    }
+    sse_start(fd);
+    char ev[2048];
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":%s}", reason);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":%s}", call);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_p1\",\"model\":\"fake-model\","
+             "\"status\":\"completed\",\"output\":[%s,%s],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}",
+             reason, call);
+    sse_data(fd, NULL, ev);
+}
+
+static void responses_prune_second(int fd) {
+    const char *call = "{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"bash\","
+                       "\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}";
+    const char *xf = "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"action\":\"removed\",\"reason\":\"prefix_mismatch\"}]";
+    if (!g_stream) {
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "{\"id\":\"resp_p2\",\"model\":\"fake-model\",\"status\":\"completed\",\"output\":[%s],"
+                 "\"input_transformations\":%s,\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}", call, xf);
+        send_json(fd, 200, NULL, body);
+        return;
+    }
+    sse_start(fd);
+    char ev[2048];
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":%s}", call);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_p2\",\"model\":\"fake-model\","
+             "\"status\":\"completed\",\"output\":[%s],\"input_transformations\":%s,"
+             "\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}", call, xf);
+    sse_data(fd, NULL, ev);
+}
+
 static void responses_multi_tool(int fd) {
     sse_start(fd);
     sse_data(fd, "response.output_item.done",
@@ -413,6 +465,13 @@ static void handle(int fd, const char *req, size_t reqlen) {
         else responses_final(fd, "Recovered from empty reply.");
     } else if (strcmp(g_scenario, "malformed_tool") == 0) {
         responses_malformed_tool(fd);
+    } else if (strcmp(g_scenario, "edit_once") == 0) {
+        if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"echo changed > existing.txt; rm -f doomed.txt; echo new > added.txt\\\"}");
+        else responses_final(fd, "Edited files.");
+    } else if (strcmp(g_scenario, "prune_reasoning") == 0) {
+        if (g_count == 1) responses_prune_first(fd);
+        else if (g_count == 2) responses_prune_second(fd);
+        else responses_final(fd, "Pruned reasoning done.");
     } else if (strcmp(g_scenario, "retry_429") == 0) {
         if (g_count == 1) send_json(fd, 429, "Retry-After: 0\r\n", "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}");
         else responses_final(fd, "Retried and done.");

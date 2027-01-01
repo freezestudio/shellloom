@@ -6,6 +6,7 @@
 #include "prompt_text.h"
 #include "provider.h"
 #include "sha256.h"
+#include "snapshot.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -668,6 +669,113 @@ static void flush_notes(Agent *a) {
 
 void agent_add_note(Agent *a, const char *text) {
     append_note(a, text ? text : "");
+}
+
+static char *snapshot_label_from(const char *text) {
+    const char *p = text ? text : "";
+    if (starts_with(p, "<context>")) {
+        const char *end = strstr(p, "</context>");
+        if (end) {
+            p = end + strlen("</context>");
+            while (*p == '\n' || *p == '\r') p++;
+        }
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    size_t n = 0;
+    while (p[n] && p[n] != '\n' && p[n] != '\r' && n < 160) n++;
+    char *out = xstrndup(p, n);
+    for (char *q = out; *q; q++) if (*q == '\t') *q = ' ';
+    if (!*out) {
+        free(out);
+        out = xstrdup("message");
+    }
+    return out;
+}
+
+void agent_snapshot_turn(Agent *a, const char *label) {
+    if (!a) return;
+    if (!j_get_bool(a->cfg.raw, "snapshots", 1)) return;
+    const char *workdir = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+    char *commit = snapshot_checkpoint(a->root, workdir, (label && *label) ? label : "turn",
+                                       (long)j_len(a->items));
+    free(commit);
+}
+
+int agent_undo_files(Agent *a, char **summary_out) {
+    if (summary_out) *summary_out = NULL;
+    if (!a) return -1;
+    const char *workdir = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+    char *summary = NULL, *label = NULL;
+    long items = -1;
+    int had_entry = 0;
+    int rc = snapshot_undo(a->root, workdir, &items, &label, &summary, &had_entry);
+    free(label);
+    if (rc == 0) {
+        char *note = xasprintf("[harness] the user undid the file changes made since their previous message; %s",
+                               summary ? summary : "files restored.");
+        append_note(a, note);
+        free(note);
+        Json *f = j_obj();
+        j_obj_set_str(f, "summary", summary ? summary : "");
+        agent_journal(a, "snapshot_undo", f);
+        agent_save_transcript(a, 1);
+        agent_save_meta(a);
+    } else if (rc == 1 && summary && strncmp(summary, "No file changes", 15) == 0) {
+        Json *f = j_obj();
+        j_obj_set_str(f, "summary", summary);
+        agent_journal(a, "snapshot_undo_noop", f);
+    }
+    if (summary_out) *summary_out = summary;
+    else free(summary);
+    return rc;
+}
+
+int agent_rewind_files(Agent *a, char **summary_out) {
+    if (summary_out) *summary_out = NULL;
+    if (!a) return -1;
+    const char *workdir = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+    char *summary = NULL, *label = NULL;
+    long items = -1;
+    int had_entry = 0;
+    int rc = snapshot_undo(a->root, workdir, &items, &label, &summary, &had_entry);
+    if (rc < 0) {
+        free(summary);
+        free(label);
+        if (summary_out) *summary_out = xstrdup("Could not rewind: snapshot restore failed.");
+        return -1;
+    }
+    if (!had_entry) {
+        free(summary);
+        free(label);
+        if (summary_out) *summary_out = xstrdup("Nothing to rewind in this session.");
+        return 1;
+    }
+    long removed = 0;
+    long before = (long)j_len(a->items);
+    if (items >= 0 && items <= before) {
+        for (long i = items; i < before; i++) j_free(j_arr_get(a->items, (size_t)i));
+        a->items->u.arr.len = (size_t)items;
+        removed = before - items;
+    }
+    a->edited_pending = 0;
+    j_free(a->edit_tail);
+    a->edit_tail = j_arr();
+    meta_set_bool(a->meta, "transcript_edit_pending", 0);
+    j_obj_del(a->meta, "transcript_edit_tail");
+    char *out = xasprintf("Rewound files and conversation to before \"%.200s\" (%ld item(s) removed).",
+                          (label && *label) ? label : "your message", removed);
+    Json *f = j_obj();
+    j_obj_set_str(f, "label", label ? label : "");
+    j_obj_set_num(f, "items_removed", (double)removed);
+    j_obj_set_str(f, "summary", summary ? summary : "");
+    agent_journal(a, "rewind", f);
+    agent_save_transcript(a, 1);
+    agent_save_meta(a);
+    free(summary);
+    free(label);
+    if (summary_out) *summary_out = out;
+    else free(out);
+    return 0;
 }
 
 int agent_add_user_context(Agent *a, const char *text) {
@@ -2442,6 +2550,70 @@ static int item_role_is(const Json *it, const char *role) {
 
 /* ------------------------------------------------------------------ 回合循环 */
 
+static int json_has_string(const Json *arr, const char *s) {
+    if (!arr || arr->type != J_ARR || !s || !*s) return 0;
+    for (size_t i = 0; i < j_len(arr); i++) {
+        Json *v = j_arr_get(arr, i);
+        if (v && v->type == J_STR && v->u.str && strcmp(v->u.str, s) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 按服务端的 input_transformations 裁剪被移除的 reasoning 条目（保留 keep_ids 中的新条目）。 */
+static int prune_input_transformations(Json *items, const Json *entries, const Json *keep_ids) {
+    if (!items || !entries || entries->type != J_ARR || j_len(entries) == 0) return 0;
+    int dropped = 0;
+    size_t w = 0;
+    size_t n = j_len(items);
+    for (size_t i = 0; i < n; i++) {
+        Json *it = j_arr_get(items, i);
+        int drop = 0;
+        if (it && it->type == J_OBJ) {
+            const char *typ = j_get_str(it, "type");
+            const char *id = j_get_str(it, "id");
+            if (typ && strcmp(typ, "reasoning") == 0 && id && *id && !json_has_string(keep_ids, id)) {
+                for (size_t k = 0; k < j_len(entries); k++) {
+                    Json *e = j_arr_get(entries, k);
+                    if (!e || e->type != J_OBJ) continue;
+                    const char *et = j_get_str(e, "type");
+                    const char *ea = j_get_str(e, "action");
+                    const char *eid = j_get_str(e, "id");
+                    if (et && ea && eid && strcmp(et, "reasoning") == 0 && strcmp(ea, "removed") == 0 &&
+                        strcmp(eid, id) == 0) {
+                        drop = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (drop) {
+            j_free(it);
+            dropped++;
+        } else {
+            items->u.arr.items[w++] = it;
+        }
+    }
+    items->u.arr.len = w;
+    return dropped;
+}
+
+static void prune_reply_transformations(Agent *a, const ModelReply *reply, int keep_new) {
+    if (!reply || !reply->input_transformations) return;
+    Json *keep_ids = NULL;
+    if (keep_new) {
+        keep_ids = j_arr();
+        for (size_t i = 0; i < j_len(reply->append_items); i++) {
+            Json *it = j_arr_get(reply->append_items, i);
+            if (!it || it->type != J_OBJ) continue;
+            const char *t = j_get_str(it, "type");
+            const char *id = j_get_str(it, "id");
+            if (t && strcmp(t, "reasoning") == 0 && id && *id) j_arr_push(keep_ids, j_str(id));
+        }
+    }
+    prune_input_transformations(a->items, reply->input_transformations, keep_ids);
+    j_free(keep_ids);
+}
+
 static int run_turn(Agent *a, int interactive, char **status_out, char **summary_out) {
     *status_out = NULL;
     *summary_out = NULL;
@@ -2673,12 +2845,19 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
             model_reply_free(&reply);
             return 0;
         }
+        if (reply.input_transformations && reply.input_transformations->type == J_ARR &&
+            j_len(reply.input_transformations) > 0) {
+            Json *tf = j_obj();
+            j_obj_set(tf, "entries", j_dup(reply.input_transformations));
+            agent_journal(a, "input_transformations", tf);
+        }
         int exhausted = provider_context_exhausted(&reply);
         if (exhausted) {
             for (size_t i = 0; i < j_len(reply.append_items); i++) {
                 Json *it = j_arr_get(reply.append_items, i);
                 if (item_role_is(it, "user")) append_item(a, j_dup(it));
             }
+            prune_reply_transformations(a, &reply, 0);
             agent_save_transcript(a, 1);
             agent_save_meta(a);
             *status_out = xstrdup("context_full");
@@ -2695,6 +2874,7 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
                 Json *it = j_arr_get(reply.append_items, i);
                 if (item_role_is(it, "user")) append_item(a, j_dup(it));
             }
+            prune_reply_transformations(a, &reply, 0);
             agent_save_transcript(a, 1);
             agent_save_meta(a);
             model_reply_free(&reply);
@@ -2807,6 +2987,7 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
             return 0;
         }
         agent_load_transcript_if_edited(a, "mid-turn");
+        prune_reply_transformations(a, &reply, 1);
         flush_notes(a);
         if (a->cfg.status_line) {
             char *sl = agent_status_line(a);
@@ -2883,6 +3064,11 @@ int agent_submit_with_images(Agent *a, const char *text, char **images, int nima
     agent_reset_cancel();
     agent_load_transcript_if_edited(a, "between turns");
     flush_notes(a);
+    {
+        char *label = snapshot_label_from(text);
+        agent_snapshot_turn(a, label);
+        free(label);
+    }
     if (text || (images && nimages > 0)) {
         if (!images || nimages <= 0) {
             append_user(a, text ? text : "");
@@ -2973,6 +3159,11 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
         char *task = read_file(task_path, &tlen);
         if (!task) task = xstrdup("No task given.");
         free(task_path);
+        {
+            char *label = snapshot_label_from(task);
+            agent_snapshot_turn(a, label);
+            free(label);
+        }
         j_free(a->items);
         a->items = j_arr();
         append_user(a, task);
@@ -2983,6 +3174,7 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
         free(task);
     } else {
         agent_log(a, "resumed at turn %ld (%zu items)", meta_long(a->meta, "turn"), j_len(a->items));
+        agent_snapshot_turn(a, "resumed headless turn");
     }
     if (a->cb.session_start) a->cb.session_start(resumed, a->cb.ud);
     char *status = NULL, *summary = NULL;

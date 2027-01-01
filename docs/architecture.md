@@ -16,7 +16,7 @@
 src/
 ├── cli/          main.c             命令行入口、子命令、会话选择
 ├── ui/           repl.c lineedit.c  交互界面与终端行编辑
-├── runtime/      agent.c session.c events.c  智能体循环、工具执行、会话目录与上下文块、JSON 事件流
+├── runtime/      agent.c session.c events.c snapshot.c  智能体循环、工具执行、会话目录与上下文块、JSON 事件流、文件快照与 /undo
 ├── provider/     provider.c         三种模型协议的请求构造、响应解析与格式转换
 ├── config/       config.c auth.c    会话/全局配置、价格表查询、API key 存储
 ├── core/         util.c json.c sha256.c http.c   通用工具、JSON、哈希、HTTP POST
@@ -40,8 +40,9 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、`!command`/`!!command`、用户命令与内联技能展开、Tab 补全、bracketed paste、输入图片路径识别与 `Ctrl-V` 剪贴板图片、流式输出、Ctrl-C；raw-mode 行编辑、补全/粘贴回调与历史 |
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、带图片的用户消息提交、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、用户/项目命令与内联技能展开、补全命令名枚举、Markdown/HTML 导出 |
+| 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合检查点索引 `snapshots.json`（记录 transcript 条目数）；`/undo` 恢复最近一回合增/改/删的文件，`/rewind` 同时裁剪 transcript 回退对话（依赖系统 git，`snapshots: false` 可关闭） |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
-| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage；错误分类；请求/响应 call trace |
+| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage、`input_transformations`；错误分类；请求/响应 call trace |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询、gateway 模型到协议/地址/key 的路由；`models.json` 目录缓存（价格/窗口/effort 元数据）、`model_defaults`/`model_options` 应用与 effort 拟合 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
 | 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |

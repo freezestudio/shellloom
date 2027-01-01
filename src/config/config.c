@@ -863,6 +863,7 @@ static const char *USER_SETTING_KEYS[] = {
     "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
     "request_user_input", "next_question", "send_reasoning", "image_max_bytes", "context_window",
     "max_output_tokens", "model_options", "service_tier", "cache_keepalive_s", "cache_keepalive_max",
+    "snapshots",
     "parallel_tool_calls", NULL};
 
 static const char *PROVIDER_SETTING_KEYS[] = {
