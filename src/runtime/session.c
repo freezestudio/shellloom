@@ -519,7 +519,7 @@ static void skill_scan_dir(const char *base, SkillRow **rows, int *n, int *cap) 
     closedir(d);
 }
 
-static char *skills_block(const char *cwd, int include_project) {
+static SkillRow *collect_skills(const char *cwd, int include_project, int *count) {
     SkillRow *rows = NULL;
     int n = 0, cap = 0;
     char *home = home_dir();
@@ -536,6 +536,9 @@ static char *skills_block(const char *cwd, int include_project) {
             char *p1 = path_join(root, ".shellloom/skills");
             skill_scan_dir(p1, &rows, &n, &cap);
             free(p1);
+            char *p1b = path_join(root, ".agents/skills");
+            skill_scan_dir(p1b, &rows, &n, &cap);
+            free(p1b);
             free(root);
         }
         char *p2 = path_join(cwd, ".shellloom/skills");
@@ -545,6 +548,35 @@ static char *skills_block(const char *cwd, int include_project) {
         skill_scan_dir(p3, &rows, &n, &cap);
         free(p3);
     }
+    if (count) *count = n;
+    return rows;
+}
+
+static void free_skills(SkillRow *rows, int n) {
+    for (int i = 0; i < n; i++) {
+        free(rows[i].name); free(rows[i].description); free(rows[i].path);
+    }
+    free(rows);
+}
+
+char *session_skills_text(const char *cwd, int include_project) {
+    int n = 0;
+    SkillRow *rows = collect_skills(cwd, include_project, &n);
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; i < n; i++) {
+        char *desc = utf8_truncate_dup(rows[i].description ? rows[i].description : "", 100);
+        sb_addf(&sb, "%s  %s%s\n    %s\n", rows[i].name ? rows[i].name : "(unnamed)", desc,
+                rows[i].model_invocation ? "" : "  (manual only)", rows[i].path ? rows[i].path : "");
+        free(desc);
+    }
+    free_skills(rows, n);
+    return sb_detach(&sb);
+}
+
+static char *skills_block(const char *cwd, int include_project) {
+    int n = 0;
+    SkillRow *rows = collect_skills(cwd, include_project, &n);
     StrBuf sb;
     sb_init(&sb);
     int listed = 0;
@@ -558,10 +590,7 @@ static char *skills_block(const char *cwd, int include_project) {
         }
         sb_add(&sb, "</skills>");
     }
-    for (int i = 0; i < n; i++) {
-        free(rows[i].name); free(rows[i].description); free(rows[i].path);
-    }
-    free(rows);
+    free_skills(rows, n);
     return sb_detach(&sb);
 }
 

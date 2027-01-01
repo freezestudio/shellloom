@@ -1039,6 +1039,63 @@ check_file_has "$(sd)/log/journal.jsonl" '"model":"switched-model","before":"fak
 check_file_has "$(sd)/config.json" '"model": "switched-model"' "repl /model saved to session config"
 stop_server
 
+# ------------------------------------------------------------------ 25b. skills / stats / gc 子命令
+new_bare_case skills_cmd
+mkdir -p "$HOME_DIR/skills/release" "$WORK/.shellloom/skills/project"
+cat > "$HOME_DIR/skills/release/SKILL.md" <<'EOF'
+---
+name: release
+description: Cut a release
+---
+body
+EOF
+cat > "$WORK/.shellloom/skills/project/SKILL.md" <<'EOF'
+---
+name: project-skill
+description: Project only
+---
+body
+EOF
+client skills
+check_eq "$RC" "0" "skills exit code"
+check_has "$(cat "$CASE/stdout")" "release  Cut a release" "skills lists user skill"
+check_has "$(cat "$CASE/stdout")" "$HOME_DIR/skills/release/SKILL.md" "skills prints path"
+check_not_has "$(cat "$CASE/stdout")" "project-skill" "untrusted project skill left out"
+check_has "$(cat "$CASE/stdout")" "not trusted" "skills explains trust"
+
+new_case stats_cmd basic
+run_resp "Create proof.txt"
+check_eq "$RC" "0" "stats setup exit code"
+stop_server
+client stats
+check_eq "$RC" "0" "stats exit code"
+check_has "$(cat "$CASE/stdout")" "Sessions: 1" "stats counts sessions"
+check_has "$(cat "$CASE/stdout")" "Model calls: 2" "stats counts model calls"
+check_has "$(cat "$CASE/stdout")" "input 250 (cached 50), output 35" "stats token totals"
+client stats --by-model
+check_eq "$RC" "0" "stats by-model exit code"
+check_has "$(cat "$CASE/stdout")" "fake-model" "stats by-model row"
+
+new_bare_case gc_cmd
+mkdir -p "$HOME_DIR/sessions/.trash/old-session" "$HOME_DIR/sessions/.trash/new-session" \
+         "$HOME_DIR/trace/ghost" "$HOME_DIR/sessions/live-session"
+printf 'old' > "$HOME_DIR/sessions/.trash/old-session/data"
+printf 'new' > "$HOME_DIR/sessions/.trash/new-session/data"
+printf 'trace' > "$HOME_DIR/trace/ghost/data"
+touch -t 202001010000 "$HOME_DIR/sessions/.trash/old-session"
+client gc --days 30 --dry-run
+check_eq "$RC" "0" "gc dry-run exit code"
+check_has "$(cat "$CASE/stdout")" "would remove trash" "gc dry-run reports trash"
+check_has "$(cat "$CASE/stdout")" "would remove orphan trace" "gc dry-run reports orphan trace"
+check_exists "$HOME_DIR/sessions/.trash/old-session" "gc dry-run keeps old trash"
+check_exists "$HOME_DIR/trace/ghost" "gc dry-run keeps orphan trace"
+client gc --days 30
+check_eq "$RC" "0" "gc exit code"
+if [ ! -e "$HOME_DIR/sessions/.trash/old-session" ]; then t_ok; else t_fail "gc removed old trash"; fi
+check_exists "$HOME_DIR/sessions/.trash/new-session" "gc keeps recent trash"
+if [ ! -e "$HOME_DIR/trace/ghost" ]; then t_ok; else t_fail "gc removed orphan trace"; fi
+check_exists "$HOME_DIR/sessions/live-session" "gc keeps live session"
+
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then
     CASE_NAME="pty"

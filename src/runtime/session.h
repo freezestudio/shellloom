@@ -33,6 +33,8 @@ int session_trash(const char *dir);
 
 /* 上下文块（环境、AGENTS.md、技能列表）。 */
 char *session_context_block(const char *cwd, int include_project);
+/* 列出当前目录可见技能（name / description / path），用于 `shellloom skills`。 */
+char *session_skills_text(const char *cwd, int include_project);
 /* 项目说明文件（AGENTS.md / CLAUDE.md），返回路径数组，数量写入 count。 */
 char **session_project_files(const char *cwd, int *count);
 

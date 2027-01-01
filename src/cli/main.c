@@ -13,6 +13,7 @@
 #include "util.h"
 
 #include <curl/curl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -98,6 +99,9 @@ static void print_help(FILE *f) {
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
         "  trace [ID] [--request N] [-o FILE]      show or dump recorded model requests\n"
         "  trace [ID] --verify                    verify stored request bodies against hashes\n"
+        "  skills                        list the skills visible in this directory\n"
+        "  stats [--days N] [--by-model]  token/cost usage across recent sessions\n"
+        "  gc [--days N] [--dry-run]     clean old trash and orphan call traces\n"
         "  doctor                        offline environment self-check\n"
         "  version                       show version\n"
         "\n"
@@ -604,6 +608,188 @@ static int cmd_trace(int argc, char **argv) {
     return rc;
 }
 
+
+static int cmd_skills(void) {
+    char cwdbuf[PATH_MAX];
+    const char *cwd = getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
+    int tr = settings_trust(cwd);
+    int trusted = tr == 1;
+    char *text = session_skills_text(cwd, trusted);
+    if (text && *text) fputs(text, stdout);
+    else printf("No skills.\n");
+    free(text);
+    if (!trusted) printf("This folder is not trusted, so its own skills are left out.\n");
+    return 0;
+}
+
+typedef struct {
+    char *model;
+    long calls;
+    long long input, cached, output, reasoning;
+    double cost;
+    int cost_known;
+} StatRow;
+
+static StatRow *stats_row(StatRow **rows, size_t *n, size_t *cap, const char *model) {
+    for (size_t i = 0; i < *n; i++) if (strcmp((*rows)[i].model, model) == 0) return &(*rows)[i];
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 8; *rows = xrealloc(*rows, *cap * sizeof(StatRow)); }
+    StatRow *r = &(*rows)[(*n)++];
+    memset(r, 0, sizeof(*r));
+    r->model = xstrdup(model);
+    r->cost_known = 1;
+    return r;
+}
+
+static int cmd_stats(int argc, char **argv) {
+    double days = 7;
+    int by_model = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--by-model") == 0) by_model = 1;
+        else if (strcmp(argv[i], "--days") == 0 && i + 1 < argc) days = atof(argv[++i]);
+        else if (starts_with(argv[i], "--days=")) days = atof(argv[i] + 7);
+        else { fprintf(stderr, "stats: unknown option %s\n", argv[i]); return 1; }
+    }
+    int ns = 0;
+    char **dirs = session_list_all(&ns);
+    StatRow *all = NULL;
+    size_t nall = 0, call = 0;
+    StatRow *by = NULL;
+    size_t nbym = 0, cbym = 0;
+    long shown = 0;
+    double now = now_ts();
+    for (int i = 0; i < ns; i++) {
+        char *mp = path_join(dirs[i], ".state/meta.json");
+        Json *meta = config_read_json(mp);
+        free(mp);
+        if (!meta || meta->type != J_OBJ) { j_free(meta); continue; }
+        double t0 = j_get_num(meta, "t0", 0);
+        if (days > 0 && t0 > 0 && now - t0 > days * 86400.0) { j_free(meta); continue; }
+        char *cp = path_join(dirs[i], "config.json");
+        Json *cfg = config_read_json(cp);
+        free(cp);
+        const char *model = cfg && cfg->type == J_OBJ ? j_get_str(cfg, "model") : NULL;
+        if (!model || !*model) model = "(unknown)";
+        long calls = (long)j_get_num(meta, "model_calls", 0);
+        long long in = (long long)j_get_num(meta, "input_tokens", 0);
+        long long cached = (long long)j_get_num(meta, "cached_tokens", 0);
+        long long out = (long long)j_get_num(meta, "output_tokens", 0);
+        long long reasoning = (long long)j_get_num(meta, "reasoning_tokens", 0);
+        int known = j_get_bool(meta, "cost_known", 1);
+        double cost = known ? j_get_num(meta, "cost_usd", 0) : 0;
+        StatRow *a = stats_row(&all, &nall, &call, "total");
+        a->calls += calls; a->input += in; a->cached += cached; a->output += out; a->reasoning += reasoning;
+        a->cost += cost; if (!known) a->cost_known = 0;
+        StatRow *b = stats_row(&by, &nbym, &cbym, model);
+        b->calls += calls; b->input += in; b->cached += cached; b->output += out; b->reasoning += reasoning;
+        b->cost += cost; if (!known) b->cost_known = 0;
+        shown++;
+        j_free(meta);
+        j_free(cfg);
+    }
+    printf("Sessions: %ld", shown);
+    if (days > 0) printf(" (last %.6g days)", days);
+    printf("\n");
+    if (nall == 0) {
+        printf("Model calls: 0\nTokens: input 0 (cached 0), output 0\nCost: $0.00\n");
+    } else {
+        StatRow *t = &all[0];
+        printf("Model calls: %ld\n", t->calls);
+        printf("Tokens: input %lld (cached %lld), output %lld%s\n", t->input, t->cached, t->output,
+               t->reasoning > 0 ? "" : "");
+        if (t->reasoning > 0) printf("Reasoning tokens: %lld\n", t->reasoning);
+        if (t->cost_known) printf("Cost: $%.4f\n", t->cost);
+        else printf("Cost: $%.4f (some sessions have unknown cost)\n", t->cost);
+    }
+    if (by_model) {
+        for (size_t i = 0; i < nbym; i++) {
+            StatRow *r = &by[i];
+            printf("  %-28s %4ld calls  %10lld in  %10lld out", r->model, r->calls, r->input, r->output);
+            if (r->cost_known) printf("  $%.4f", r->cost);
+            printf("\n");
+        }
+    }
+    for (size_t i = 0; i < nall; i++) free(all[i].model);
+    free(all);
+    for (size_t i = 0; i < nbym; i++) free(by[i].model);
+    free(by);
+    for (int i = 0; i < ns; i++) free(dirs[i]);
+    free(dirs);
+    return 0;
+}
+
+static long long tree_bytes(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return (long long)st.st_size;
+    long long total = 0;
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char *c = path_join(path, ent->d_name);
+        total += tree_bytes(c);
+        free(c);
+    }
+    closedir(d);
+    return total;
+}
+
+static int cmd_gc(int argc, char **argv) {
+    double days = 30;
+    int dry = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--dry-run") == 0) dry = 1;
+        else if (strcmp(argv[i], "--days") == 0 && i + 1 < argc) days = atof(argv[++i]);
+        else if (starts_with(argv[i], "--days=")) days = atof(argv[i] + 7);
+        else { fprintf(stderr, "gc: unknown option %s\n", argv[i]); return 1; }
+    }
+    char *home = sl_home();
+    char *sessions = path_join(home, "sessions");
+    char *trash = path_join(sessions, ".trash");
+    double now = now_ts();
+    long long reclaimed = 0;
+    int removed = 0;
+    if (is_dir(trash)) {
+        DIR *d = opendir(trash);
+        struct dirent *ent;
+        while (d && (ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char *p = path_join(trash, ent->d_name);
+            struct stat st;
+            if (lstat(p, &st) == 0 && (days <= 0 || now - (double)st.st_mtime > days * 86400.0)) {
+                long long bytes = tree_bytes(p);
+                if (dry) printf("would remove trash %s (%.1f KB)\n", p, (double)bytes / 1024.0);
+                else if (rm_rf(p) == 0) { printf("removed trash %s (%.1f KB)\n", p, (double)bytes / 1024.0); reclaimed += bytes; removed++; }
+            }
+            free(p);
+        }
+        if (d) closedir(d);
+    }
+    char *trace_root = path_join(home, "trace");
+    if (is_dir(trace_root)) {
+        DIR *d = opendir(trace_root);
+        struct dirent *ent;
+        while (d && (ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char *sess = path_join(sessions, ent->d_name);
+            int alive = is_dir(sess);
+            free(sess);
+            if (alive) continue;
+            char *p = path_join(trace_root, ent->d_name);
+            long long bytes = tree_bytes(p);
+            if (dry) printf("would remove orphan trace %s (%.1f KB)\n", p, (double)bytes / 1024.0);
+            else if (rm_rf(p) == 0) { printf("removed orphan trace %s (%.1f KB)\n", p, (double)bytes / 1024.0); reclaimed += bytes; removed++; }
+            free(p);
+        }
+        if (d) closedir(d);
+    }
+    if (dry) printf("dry run: nothing removed.\n");
+    else printf("removed %d item(s), reclaimed %.1f KB.\n", removed, (double)reclaimed / 1024.0);
+    free(trace_root); free(trash); free(sessions); free(home);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ 运行辅助 */
 
 static int ask_trust(const char *cwd) {
@@ -795,9 +981,11 @@ int main(int argc, char **argv) {
         }
         if (strcmp(cmd, "doctor") == 0) return cmd_doctor();
         if (strcmp(cmd, "trace") == 0) return cmd_trace(argc - 2, argv + 2);
+        if (strcmp(cmd, "skills") == 0) return cmd_skills();
+        if (strcmp(cmd, "stats") == 0) return cmd_stats(argc - 2, argv + 2);
+        if (strcmp(cmd, "gc") == 0) return cmd_gc(argc - 2, argv + 2);
         if (strcmp(cmd, "web") == 0 || strcmp(cmd, "check") == 0 || strcmp(cmd, "models") == 0 ||
-            strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 || strcmp(cmd, "skills") == 0 ||
-            strcmp(cmd, "gc") == 0 || strcmp(cmd, "stats") == 0 || strcmp(cmd, "update") == 0) {
+            strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 || strcmp(cmd, "update") == 0) {
             return cmd_unavailable(cmd);
         }
     }
