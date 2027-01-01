@@ -794,14 +794,30 @@ static int cmd_gc(int argc, char **argv) {
 
 
 static int cmd_models(int argc, char **argv) {
-    const char *provider_arg = NULL;
+    const char *provider_arg = NULL, *catalog_url = NULL;
+    int sync = 0;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) provider_arg = argv[++i];
         else if (starts_with(argv[i], "--provider=")) provider_arg = argv[i] + 11;
-        else if (strcmp(argv[i], "--sync") == 0 || starts_with(argv[i], "--catalog-url")) {
-            fprintf(stderr, "models: --sync is not implemented; showing the built-in catalog only.\n");
+        else if (strcmp(argv[i], "--sync") == 0) sync = 1;
+        else if (strcmp(argv[i], "--catalog-url") == 0 && i + 1 < argc) catalog_url = argv[++i];
+        else if (starts_with(argv[i], "--catalog-url=")) catalog_url = argv[i] + 14;
+        else { fprintf(stderr, "models: unknown option %s\n", argv[i]); return 1; }
+    }
+    if (sync) {
+        int count = 0;
+        char *err = NULL;
+        int rc = config_models_sync(catalog_url, &count, &err);
+        if (rc != 0) {
+            fprintf(stderr, "Could not sync model catalog: %s\n", err ? err : "error");
+            free(err);
             return 1;
-        } else { fprintf(stderr, "models: unknown option %s\n", argv[i]); return 1; }
+        }
+        char *home = sl_home();
+        char *path = path_join(home, "models.json");
+        printf("Synced %d model entries into %s.\n", count, path);
+        free(path); free(home);
+        return 0;
     }
     Json *settings = settings_read();
     const char *provider = provider_arg ? provider_arg : j_get_str(settings, "provider");
@@ -821,6 +837,18 @@ static int cmd_models(int argc, char **argv) {
     size_t np = sizeof(SL_PRICES) / sizeof(SL_PRICES[0]);
     size_t nw = sizeof(SL_CONTEXT_WINDOWS) / sizeof(SL_CONTEXT_WINDOWS[0]);
     printf("Built-in catalog: %zu priced models, %zu context-window models\n", np, nw);
+    {
+        char *home = sl_home();
+        char *mp = path_join(home, "models.json");
+        Json *mc = config_read_json(mp);
+        free(mp); free(home);
+        if (mc && mc->type == J_OBJ) {
+            Json *mods = j_get(mc, "models");
+            printf("Catalog cache: %zu model(s) from %s\n", mods ? j_len(mods) : 0,
+                   j_get_str(mc, "source") ? j_get_str(mc, "source") : "models.json");
+        }
+        j_free(mc);
+    }
     for (size_t i = 0; i < nw; i++) {
         const char *name = SL_CONTEXT_WINDOWS[i].name;
         const PriceEntry *pe = pricing_lookup(name);

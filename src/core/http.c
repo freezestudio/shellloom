@@ -154,3 +154,55 @@ int http_post(const char *url, const char *const *headers, const char *body, siz
     curl_easy_cleanup(curl);
     return rc == CURLE_OK ? 0 : -1;
 }
+
+int http_get(const char *url, const char *const *headers, const char *user_agent, long idle_timeout_s,
+             HttpResult *res) {
+    memset(res, 0, sizeof(*res));
+    res->retry_after = -1;
+    http_global_init();
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        snprintf(res->error, sizeof(res->error), "could not initialize HTTP client");
+        return -1;
+    }
+    WriteCtx wctx = {.res = res, .chunk_fn = NULL, .chunk_ud = NULL, .write_aborted = 0};
+    struct curl_slist *hdrs = NULL;
+    if (headers) for (int i = 0; headers[i]; i++) hdrs = curl_slist_append(hdrs, headers[i]);
+    char errbuf[CURL_ERROR_SIZE];
+    errbuf[0] = '\0';
+    g_cancel_hit = 0;
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent ? user_agent : "shellloom");
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    if (idle_timeout_s > 0) curl_easy_setopt(curl, CURLOPT_TIMEOUT, idle_timeout_s);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, res);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_cb);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+#ifdef CURLOPT_HTTP_VERSION
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+#endif
+    CURLcode rc = curl_easy_perform(curl);
+    res->curl_code = (int)rc;
+    if (rc != CURLE_OK) {
+        if (g_cancel_hit || wctx.write_aborted) {
+            res->aborted = 1;
+            snprintf(res->error, sizeof(res->error), "cancelled");
+        } else {
+            if (rc == CURLE_OPERATION_TIMEDOUT) res->timed_out = 1;
+            snprintf(res->error, sizeof(res->error), "%s", errbuf[0] ? errbuf : curl_easy_strerror(rc));
+        }
+    }
+    if (rc == CURLE_OK && res->status == 0) res->status = 200;
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(curl);
+    return rc == CURLE_OK ? 0 : -1;
+}

@@ -77,6 +77,8 @@ const char *config_key_env(const Config *cfg);
 /* 网关：按模型名选择 provider/api_base/api_key_env/accounts，并应用到 Config。 */
 Json *config_gateway_route(const char *model, const Json *gateway);
 int config_apply_gateway_route(Config *cfg, const char *model);
+/* 同步模型目录（models.dev 兼容 JSON）到 ~/.shellloom/models.json；返回 0 成功。 */
+int config_models_sync(const char *url, int *count_out, char **err_out);
 
 /* 价格与上下文窗口 */
 const PriceEntry *pricing_lookup(const char *model);

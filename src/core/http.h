@@ -31,6 +31,10 @@ int http_post(const char *url, const char *const *headers, const char *body, siz
               const char *user_agent, long idle_timeout_s, HttpChunkFn stream_fn, void *stream_ud,
               HttpResult *res);
 
+/* GET（用于模型目录等只读接口）。成功完成传输返回 0；HTTP 错误仍返回 0 且 status 有值。 */
+int http_get(const char *url, const char *const *headers, const char *user_agent, long idle_timeout_s,
+             HttpResult *res);
+
 void http_result_free(HttpResult *res);
 
 #endif

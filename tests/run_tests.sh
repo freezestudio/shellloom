@@ -1049,9 +1049,24 @@ check_has "$MODELS_OUT" "deepseek-v4-pro" "models lists built-in catalog"
 client models --provider anthropic
 check_eq "$RC" "0" "models anthropic exit code"
 check_has "$(cat "$CASE/stdout")" "Default: anthropic · claude-opus-5-5" "models provider default"
-client models --sync
-check_eq "$RC" "1" "models sync unsupported exit code"
-check_has "$(cat "$CASE/stderr")" "--sync is not implemented" "models sync notice"
+new_case models_sync final_only
+client models --sync --catalog-url "http://127.0.0.1:$PORT/catalog"
+check_eq "$RC" "0" "models sync exit code"
+check_has "$(cat "$CASE/stdout")" "Synced 1 model entries" "models sync count"
+check_file_has "$HOME_DIR/models.json" '"new-catalog-model"' "models sync writes catalog cache"
+check_file_has "$HOME_DIR/models.json" '"context_window": 777000' "models sync stores context window"
+printf '{"model":"new-catalog-model"}\n' > "$HOME_DIR/config.json"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY -p "catalog model" \
+    > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "catalog model run exit code"
+check_file_eq "$CASE/stdout" "Responses reply." "catalog model run stdout"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"context_window": 777000' "catalog model fills session context window"
+check_file_has "$SD/.state/meta.json" '"cost_known": true' "catalog model pricing known"
+client models
+check_has "$(cat "$CASE/stdout")" "Catalog cache: 1 model(s)" "models listing shows catalog cache"
+stop_server
 
 new_case check_cmd basic
 client check --provider openai-responses --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY --model fake-model

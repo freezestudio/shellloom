@@ -344,10 +344,15 @@ static void handle(int fd, const char *req, size_t reqlen) {
     if (line_end) sscanf(req, "%15s %511s", method, path);
     const char *body = strstr(req, "\r\n\r\n");
     body = body ? body + 4 : req + reqlen;
-    (void)method;
-    (void)body;
     g_count++;
     log_request(req, reqlen);
+    if (strcmp(method, "GET") == 0) {
+        send_json(fd, 200, NULL,
+                  "{\"testprov\":{\"models\":{\"new-catalog-model\":{\"cost\":{\"input\":1.5,"
+                  "\"output\":6,\"cache_read\":0.3},\"limit\":{\"context\":777000}}}}}");
+        return;
+    }
+    (void)body;
 
     /* 按请求路径选择协议：/responses、/chat/completions、/v1/messages */
     int chat = is_chat(path);

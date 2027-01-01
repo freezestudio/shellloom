@@ -3,6 +3,7 @@
 #include "config.h"
 #include "tables.h"
 #include "default_config_json.h"
+#include "http.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -321,10 +322,60 @@ static const char *base_model_name(const char *model, char *buf, size_t buflen) 
     return buf;
 }
 
+static Json *g_catalog_doc = NULL;
+static int g_catalog_loaded = 0;
+
+static Json *catalog_models(void) {
+    if (g_catalog_loaded) return g_catalog_doc ? j_get(g_catalog_doc, "models") : NULL;
+    g_catalog_loaded = 1;
+    char *home = sl_home();
+    char *path = path_join(home, "models.json");
+    free(home);
+    g_catalog_doc = config_read_json(path);
+    free(path);
+    if (g_catalog_doc && g_catalog_doc->type != J_OBJ) {
+        j_free(g_catalog_doc);
+        g_catalog_doc = NULL;
+    }
+    return g_catalog_doc ? j_get(g_catalog_doc, "models") : NULL;
+}
+
+static Json *catalog_entry(const char *model) {
+    Json *models = catalog_models();
+    if (!models || models->type != J_OBJ || !model || !*model) return NULL;
+    Json *e = j_get(models, model);
+    if (e && e->type == J_OBJ) return e;
+    char base[256];
+    base_model_name(model, base, sizeof(base));
+    e = j_get(models, base);
+    if (e && e->type == J_OBJ) return e;
+    char *low = str_lower_dup(base);
+    e = j_get(models, low);
+    free(low);
+    return (e && e->type == J_OBJ) ? e : NULL;
+}
+
 const PriceEntry *pricing_lookup(const char *model) {
     char base[256];
     base_model_name(model ? model : "", base, sizeof(base));
-    return price_by_exact(base);
+    const PriceEntry *p = price_by_exact(base);
+    if (p) return p;
+    Json *e = catalog_entry(model ? model : "");
+    if (!e) return NULL;
+    static PriceEntry dyn;
+    static char *dyn_name = NULL;
+    double input = j_get_num(e, "input", 0);
+    double output = j_get_num(e, "output", 0);
+    if (input <= 0 && output <= 0) return NULL;
+    free(dyn_name);
+    dyn_name = xstrdup(base);
+    memset(&dyn, 0, sizeof(dyn));
+    dyn.name = dyn_name;
+    dyn.input = input;
+    dyn.cached_input = j_get_num(e, "cached_input", input);
+    dyn.cache_write = j_get_num(e, "cache_write", input);
+    dyn.output = output;
+    return &dyn;
 }
 
 static long long context_exact(const char *name) {
@@ -346,7 +397,100 @@ long long context_window_for_model(const char *model) {
     char *low = str_lower_dup(base);
     w = context_exact(low);
     free(low);
-    return w;
+    if (w) return w;
+    Json *e = catalog_entry(model);
+    if (e) return (long long)j_get_num(e, "context_window", 0);
+    return 0;
+}
+
+int config_models_sync(const char *url, int *count_out, char **err_out) {
+    if (count_out) *count_out = 0;
+    if (err_out) *err_out = NULL;
+    const char *u = (url && *url) ? url : "https://models.dev/api.json";
+    const char *headers[] = {"Accept: application/json", NULL};
+    HttpResult hr;
+    int rc = http_get(u, headers, "curl/8.0", 90, &hr);
+    if (rc != 0) {
+        if (err_out) *err_out = xasprintf("could not fetch %s: %s", u, hr.error[0] ? hr.error : "network error");
+        http_result_free(&hr);
+        return -1;
+    }
+    if (hr.status < 200 || hr.status >= 300) {
+        if (err_out) *err_out = xasprintf("%s answered HTTP %d", u, hr.status);
+        http_result_free(&hr);
+        return -1;
+    }
+    Json *root = j_parse(hr.body ? hr.body : "", hr.body_len, NULL);
+    http_result_free(&hr);
+    if (!root || root->type != J_OBJ) {
+        j_free(root);
+        if (err_out) *err_out = xstrdup("model catalog is not a JSON object");
+        return -1;
+    }
+    Json *models = j_obj();
+    int count = 0;
+    for (size_t i = 0; i < root->u.obj.len; i++) {
+        const char *prov = root->u.obj.mem[i].key;
+        Json *pv = root->u.obj.mem[i].val;
+        if (!pv || pv->type != J_OBJ) continue;
+        Json *pm = j_get(pv, "models");
+        if (!pm || pm->type != J_OBJ) continue;
+        for (size_t k = 0; k < pm->u.obj.len; k++) {
+            const char *id = pm->u.obj.mem[k].key;
+            Json *mv = pm->u.obj.mem[k].val;
+            if (!id || !*id || !mv || mv->type != J_OBJ) continue;
+            Json *entry = j_obj();
+            Json *cost = j_get(mv, "cost");
+            if (cost && cost->type == J_OBJ) {
+                double in = j_get_num(cost, "input", 0);
+                double out = j_get_num(cost, "output", 0);
+                double cr = j_get_num(cost, "cache_read", 0);
+                double cw = j_get_num(cost, "cache_write", 0);
+                if (in > 0) j_obj_set_num(entry, "input", in / 1e6);
+                if (out > 0) j_obj_set_num(entry, "output", out / 1e6);
+                if (cr > 0) j_obj_set_num(entry, "cached_input", cr / 1e6);
+                if (cw > 0) j_obj_set_num(entry, "cache_write", cw / 1e6);
+            }
+            Json *limit = j_get(mv, "limit");
+            if (limit && limit->type == J_OBJ) {
+                double ctx = j_get_num(limit, "context", 0);
+                if (ctx > 0) j_obj_set_num(entry, "context_window", ctx);
+            }
+            if (j_len(entry) == 0) { j_free(entry); continue; }
+            Json *old = j_get(models, id);
+            if (old && old->type == J_OBJ) {
+                /* 合并重复条目：已存在的字段优先，缺失字段从后续 provider 补齐。 */
+                for (size_t x = 0; x < entry->u.obj.len; x++) {
+                    if (!j_get(old, entry->u.obj.mem[x].key))
+                        j_obj_set(old, entry->u.obj.mem[x].key, j_dup(entry->u.obj.mem[x].val));
+                }
+                j_free(entry);
+            } else {
+                j_obj_set(models, id, entry);
+                count++;
+            }
+            (void)prov;
+        }
+    }
+    j_free(root);
+    Json *cache = j_obj();
+    j_obj_set_num(cache, "fetched", now_ts());
+    j_obj_set_str(cache, "source", u);
+    j_obj_set(cache, "models", models);
+    char *home = sl_home();
+    char *path = path_join(home, "models.json");
+    int wrc = config_write_json(path, cache);
+    free(path);
+    free(home);
+    j_free(cache);
+    if (g_catalog_doc) { j_free(g_catalog_doc); g_catalog_doc = NULL; }
+    g_catalog_loaded = 0;
+    if (wrc != 0) {
+        if (err_out) *err_out = xstrdup("could not write models.json");
+        return -1;
+    }
+    if (count_out) *count_out = count;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ 全局设置 */
