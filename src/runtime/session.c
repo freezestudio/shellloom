@@ -94,6 +94,12 @@ int session_read_info(const char *dir, SessionInfo *out) {
         const char *s;
         out->id = xstrdup((s = j_get_str(j, "id")) ? s : path_basename(dir));
         out->cwd = xstrdup((s = j_get_str(j, "cwd")) ? s : "");
+        out->project = xstrdup((s = j_get_str(j, "project")) ? s : out->cwd);
+        Json *wt = j_get(j, "worktree");
+        if (wt && wt->type == J_OBJ) {
+            out->worktree_branch = xstrdup((s = j_get_str(wt, "branch")) ? s : "");
+            out->worktree_base = xstrdup((s = j_get_str(wt, "base")) ? s : "");
+        }
         out->created = xstrdup((s = j_get_str(j, "created")) ? s : "");
         out->title = xstrdup((s = j_get_str(j, "title")) ? s : "");
         out->interactive = j_get_bool(j, "interactive", 0);
@@ -103,6 +109,7 @@ int session_read_info(const char *dir, SessionInfo *out) {
     j_free(j);
     out->id = xstrdup(path_basename(dir));
     out->cwd = xstrdup("");
+    out->project = xstrdup("");
     out->created = xstrdup("");
     out->title = xstrdup("");
     return -1;
@@ -110,8 +117,31 @@ int session_read_info(const char *dir, SessionInfo *out) {
 
 void session_info_free(SessionInfo *info) {
     if (!info) return;
-    free(info->path); free(info->id); free(info->cwd); free(info->created); free(info->title);
+    free(info->path); free(info->id); free(info->cwd); free(info->project);
+    free(info->worktree_branch); free(info->worktree_base);
+    free(info->created); free(info->title);
     memset(info, 0, sizeof(*info));
+}
+
+int session_set_worktree(const char *dir, const char *project, const char *workdir,
+                         const char *branch, const char *base) {
+    if (!dir || !*dir) return -1;
+    char *path = path_join(dir, "session.json");
+    Json *j = config_read_json(path);
+    if (!j || j->type != J_OBJ) {
+        j_free(j);
+        j = j_obj();
+    }
+    if (workdir && *workdir) j_obj_set_str(j, "cwd", workdir);
+    if (project && *project) j_obj_set_str(j, "project", project);
+    Json *wt = j_obj();
+    j_obj_set_str(wt, "branch", branch ? branch : "");
+    j_obj_set_str(wt, "base", base ? base : "");
+    j_obj_set(j, "worktree", wt);
+    int rc = config_write_json(path, j);
+    j_free(j);
+    free(path);
+    return rc;
 }
 
 int session_set_title(const char *dir, const char *title) {
@@ -173,7 +203,12 @@ char *session_for_cwd(const char *cwd, int interactive_only) {
         if (session_read_info(all[i], &info) == 0) {
             char target[4096];
             const char *tcwd = realpath(info.cwd, target) ? target : info.cwd;
-            if (strcmp(tcwd, want) == 0 && (!interactive_only || info.interactive)) {
+            char ptarget[4096];
+            const char *tproj = info.project && *info.project
+                                    ? (realpath(info.project, ptarget) ? ptarget : info.project)
+                                    : tcwd;
+            if ((strcmp(tcwd, want) == 0 || strcmp(tproj, want) == 0) &&
+                (!interactive_only || info.interactive)) {
                 found = xstrdup(all[i]);
                 session_info_free(&info);
                 break;
@@ -361,7 +396,7 @@ static char **dir_chain(const char *root, const char *cwd, int *count) {
 
 char **session_project_files(const char *cwd, int *count) {
     char *root = git_root(cwd);
-    char *r = root ? root : xstrdup(cwd);
+    char *r = root ? xstrdup(root) : xstrdup(cwd);
     int nd = 0;
     char **dirs = dir_chain(r, cwd, &nd);
     Json *settings = settings_read();
@@ -923,7 +958,7 @@ static UserCommand *uc_commands(const char *cwd, int include_project, int *count
     free(user_cmds);
     if (include_project) {
         char *root = git_root(cwd);
-        char *base = root ? root : xstrdup(cwd);
+        char *base = root ? xstrdup(root) : xstrdup(cwd);
         char *rc = path_join(base, ".shellloom/commands");
         uc_scan_dir(rc, &list, &n);
         free(rc);

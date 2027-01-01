@@ -8,6 +8,9 @@ typedef struct {
     char *path;
     char *id;
     char *cwd;
+    char *project;         /* 项目目录（链接 worktree 会话为原目录，否则同 cwd） */
+    char *worktree_branch; /* 非空表示会话运行在链接 git worktree 中 */
+    char *worktree_base;
     char *created;
     char *title;
     int interactive;
@@ -30,6 +33,9 @@ char *session_resolve(const char *prefix, int *matches);
 char *session_latest(void);
 char *session_fork(const char *dir);
 int session_trash(const char *dir);
+/* 把会话关联到链接 worktree：更新 session.json 的 cwd/project/worktree（config.json 由调用者更新）。 */
+int session_set_worktree(const char *dir, const char *project, const char *workdir,
+                         const char *branch, const char *base);
 
 /* 上下文块（环境、AGENTS.md、技能列表）。 */
 char *session_context_block(const char *cwd, int include_project);

@@ -102,4 +102,12 @@ int settings_trust(const char *cwd);      /* 1 信任，0 不信任，-1 未决�
 int settings_set_trust(const char *cwd, int trusted);
 int settings_is_trusted(int trust_value);
 
+/* 命名连接 profiles（保存在全局 settings 的 profiles 对象中） */
+int config_profile_merge_settings(Json *settings, const char *name, char **err_out);
+char **config_profile_names(int *count);
+void config_profile_names_free(char **names, int count);
+int config_apply_profile(Config *cfg, const char *name, char **err_out);
+int config_save_profile(const Config *cfg, const char *name, char **err_out);
+int config_set_active_profile(const char *name);
+
 #endif

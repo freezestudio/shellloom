@@ -5,6 +5,7 @@
 #include "lineedit.h"
 #include "session.h"
 #include "util.h"
+#include "worktree.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -109,11 +110,13 @@ static void repl_help(void) {
     puts("Commands:\n"
          "  /help                 show this help\n"
          "  /model [NAME]         show or switch the model (saved to this session)\n"
+         "  /profile [NAME|list|save NAME]  switch, list or save connection profiles\n"
          "  /provider [NAME] [API_BASE]  switch between openai-responses, anthropic and openai-chat\n"
          "  /effort [LEVEL]       show or set reasoning effort (none|low|medium|high|xhigh|max)\n"
          "  /context              open transcript.json in $EDITOR; your edit is adopted before the next call\n"
          "  /undo                 restore files to before your last message (git snapshot)\n"
          "  /rewind               restore files and conversation to before your last message\n"
+         "  /worktree [merge]     show this session's git worktree, or merge its branch back\n"
          "  /export [FILE]        export this session as Markdown (or HTML when FILE ends in .html)\n"
          "  /cost                 show context, token and cost totals\n"
          "  /status               show session, model and provider settings\n"
@@ -327,13 +330,34 @@ static char *repl_clipboard_image(void *ud) {
 static char **repl_completer(const char *line, size_t cursor, void *ud) {
     Agent *a = ud;
     if (!line || cursor == 0 || line[0] != '/') return NULL;
+    if (cursor >= 9 && strncasecmp(line, "/profile ", 9) == 0) {
+        for (size_t i = 9; i < cursor; i++) if (isspace((unsigned char)line[i])) return NULL;
+        char *pfx = xstrndup(line + 9, cursor - 9);
+        size_t pl2 = strlen(pfx);
+        int pn = 0;
+        char **pnames = config_profile_names(&pn);
+        char **pout = NULL;
+        int poutn = 0, poutcap = 0;
+        for (int i = 0; i < pn; i++) {
+            if (strncasecmp(pnames[i], pfx, pl2) == 0) repl_candidate_add(&pout, &poutn, &poutcap, pnames[i]);
+        }
+        config_profile_names_free(pnames, pn);
+        free(pfx);
+        if (poutn == 0) {
+            free(pout);
+            return NULL;
+        }
+        pout = xrealloc(pout, (size_t)(poutn + 1) * sizeof(char *));
+        pout[poutn] = NULL;
+        return pout;
+    }
     for (size_t i = 0; i < cursor; i++) if (isspace((unsigned char)line[i])) return NULL;
     char *prefix = xstrndup(line, cursor);
     size_t pl = strlen(prefix);
     char **out = NULL;
     int n = 0, cap = 0;
-    static const char *builtins[] = {"/help", "/model", "/provider", "/effort", "/context", "/undo",
-                                     "/rewind", "/export", "/cost", "/status", "/quit", "/exit", NULL};
+    static const char *builtins[] = {"/help", "/model", "/profile", "/provider", "/effort", "/context", "/undo",
+                                     "/rewind", "/worktree", "/export", "/cost", "/status", "/quit", "/exit", NULL};
     for (int i = 0; builtins[i]; i++) {
         if (strncasecmp(builtins[i], prefix, pl) == 0) repl_candidate_add(&out, &n, &cap, builtins[i]);
     }
@@ -360,8 +384,8 @@ static char **repl_completer(const char *line, size_t cursor, void *ud) {
 static int repl_is_builtin_command(const char *line) {
     size_t n = 0;
     while (line[n] && line[n] != ' ' && line[n] != '\t') n++;
-    static const char *names[] = {"/quit", "/exit", "/help", "/model", "/provider", "/effort",
-                                  "/context", "/undo", "/rewind", "/export", "/cost", "/status", NULL};
+    static const char *names[] = {"/quit", "/exit", "/help", "/model", "/profile", "/provider", "/effort",
+                                  "/context", "/undo", "/rewind", "/worktree", "/export", "/cost", "/status", NULL};
     for (int i = 0; names[i]; i++) {
         if (strlen(names[i]) == n && strncmp(line, names[i], n) == 0) return 1;
     }
@@ -463,6 +487,75 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
             free(note);
             free(old);
         }
+    } else if (strcmp(cmd, "/profile") == 0) {
+        char *arg = trim_dup(rest);
+        if (!arg[0] || strcmp(arg, "list") == 0) {
+            int pn = 0;
+            char **names = config_profile_names(&pn);
+            Json *settings = settings_read();
+            const char *active = j_get_str(settings, "active_profile");
+            if (pn == 0) {
+                printf("No profiles saved. Use /profile save NAME to save the current connection.\n");
+            } else {
+                printf("profiles:\n");
+                for (int i = 0; i < pn; i++) {
+                    printf("  %s%s\n", names[i],
+                           active && strcmp(active, names[i]) == 0 ? " (active)" : "");
+                }
+            }
+            config_profile_names_free(names, pn);
+            j_free(settings);
+        } else if (strcmp(arg, "save") == 0 || starts_with(arg, "save ")) {
+            char *name = starts_with(arg, "save ") ? trim_dup(arg + 5) : xstrdup("");
+            if (!*name) {
+                fprintf(stderr, "Usage: /profile save NAME\n");
+            } else {
+                char *err = NULL;
+                if (config_save_profile(&a->cfg, name, &err) != 0) {
+                    fprintf(stderr, "%s\n", err ? err : "Could not save profile.");
+                } else {
+                    Json *f = j_obj();
+                    j_obj_set_str(f, "profile", name);
+                    agent_journal(a, "profile_save", f);
+                    printf("profile saved as %s\n", name);
+                }
+                free(err);
+            }
+            free(name);
+        } else {
+            char *name = trim_dup(starts_with(arg, "use ") ? arg + 4 : arg);
+            char *before_provider = xstrdup(a->cfg.provider ? a->cfg.provider : "");
+            char *before_model = xstrdup(a->cfg.model ? a->cfg.model : "");
+            char *err = NULL;
+            if (config_apply_profile(&a->cfg, name, &err) != 0) {
+                fprintf(stderr, "%s\n", err ? err : "Unknown profile.");
+            } else {
+                agent_reload_prompt(a);
+                config_set_active_profile(name);
+                char *note = xasprintf("[harness] the person switched to profile \"%s\" (provider %s, model %s).",
+                                       name, a->cfg.provider ? a->cfg.provider : "",
+                                       a->cfg.model ? a->cfg.model : "");
+                agent_add_note(a, note);
+                Json *f = j_obj();
+                j_obj_set_str(f, "profile", name);
+                j_obj_set_str(f, "provider_before", before_provider);
+                j_obj_set_str(f, "provider_after", a->cfg.provider ? a->cfg.provider : "");
+                j_obj_set_str(f, "model_before", before_model);
+                j_obj_set_str(f, "model_after", a->cfg.model ? a->cfg.model : "");
+                agent_journal(a, "profile_switch", f);
+                agent_save_config(a);
+                agent_save_transcript(a, 1);
+                agent_save_meta(a);
+                printf("profile set to %s (provider %s, model %s)\n", name,
+                       a->cfg.provider ? a->cfg.provider : "", a->cfg.model ? a->cfg.model : "");
+                free(note);
+            }
+            free(err);
+            free(name);
+            free(before_provider);
+            free(before_model);
+        }
+        free(arg);
     } else if (strcmp(cmd, "/provider") == 0) {
         if (!rest[0]) {
             printf("provider: %s\napi_base: %s\n", a->cfg.provider ? a->cfg.provider : "", a->cfg.api_base ? a->cfg.api_base : "");
@@ -551,6 +644,35 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
             fprintf(stderr, "%s\n", summary ? summary : "Could not rewind.");
         }
         free(summary);
+    } else if (strcmp(cmd, "/worktree") == 0) {
+        char *arg = trim_dup(rest);
+        SessionInfo info;
+        session_read_info(a->root, &info);
+        if (!arg[0] || strcmp(arg, "show") == 0) {
+            if (info.worktree_branch && *info.worktree_branch) {
+                printf("worktree: %s\nproject:  %s\nbranch:   %s\nbase:     %s\n",
+                       a->cfg.workdir ? a->cfg.workdir : "", info.project ? info.project : "",
+                       info.worktree_branch, info.worktree_base ? info.worktree_base : "");
+            } else {
+                printf("This session is not in a linked worktree.\n");
+            }
+        } else if (strcmp(arg, "merge") == 0) {
+            const char *wd = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+            char *msg = NULL;
+            int mrc = worktree_merge(wd, &msg);
+            Json *f = j_obj();
+            j_obj_set_str(f, "branch", info.worktree_branch ? info.worktree_branch : "");
+            j_obj_set_bool(f, "ok", mrc == 0);
+            j_obj_set_str(f, "summary", msg ? msg : "");
+            agent_journal(a, "worktree_merge", f);
+            if (mrc == 0) printf("%s\n", msg ? msg : "Merged.");
+            else fprintf(stderr, "%s\n", msg ? msg : "Could not merge worktree.");
+            free(msg);
+        } else {
+            fprintf(stderr, "Usage: /worktree [show|merge]\n");
+        }
+        session_info_free(&info);
+        free(arg);
     } else if (strcmp(cmd, "/export") == 0) {
         char *file = NULL;
         int html = 0;
@@ -576,6 +698,8 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
                a->cfg.api_base ? a->cfg.api_base : "", a->cfg.workdir ? a->cfg.workdir : "",
                (long)j_get_num(a->meta, "turn", 0), j_len(a->items),
                a->cfg.api_key_env ? a->cfg.api_key_env : "(none)");
+        if (info.worktree_branch && *info.worktree_branch)
+            printf("project:  %s\nbranch:   %s\n", info.project ? info.project : "", info.worktree_branch);
         session_info_free(&info);
     } else {
         fprintf(stderr, "Unknown command %s. Type /help for the list.\n", cmd);
@@ -592,6 +716,8 @@ static void repl_banner(Agent *a) {
     printf("\n%s %s — %s · %s\n", SL_NAME, SL_VERSION, a->cfg.model ? a->cfg.model : "(no model)",
            a->cfg.provider ? a->cfg.provider : "");
     printf("session %s\nworkdir %s\n", info.id ? info.id : "", a->cfg.workdir ? a->cfg.workdir : "");
+    if (info.worktree_branch && *info.worktree_branch)
+        printf("branch  %s (worktree of %s)\n", info.worktree_branch, info.project ? info.project : "");
     if (a->cfg.api_base && *a->cfg.api_base) printf("api     %s\n", a->cfg.api_base);
     printf("Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.\n\n");
     session_info_free(&info);

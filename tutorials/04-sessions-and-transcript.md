@@ -10,7 +10,7 @@
 $SHELLLOOM_HOME/sessions/<ID>/
   prompt.md                     系统提示词（保留 {transcript_path} / {image_part} 占位符）
   config.json                   会话配置（含 _doc 字段说明；可手工编辑）
-  session.json                  id / cwd / project / created / interactive（标题保存在 title 字段）
+  session.json                  id / cwd / project / created / interactive（标题保存在 title 字段；worktree 会话另有 worktree.branch/base）
   task.md                       无界面会话的任务：<context> 块 + 用户文本
   transcript.json               {"items": [...]} —— 模型与人都可以编辑的上下文
   log/

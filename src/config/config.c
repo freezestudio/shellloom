@@ -235,6 +235,20 @@ int config_save_session(const Config *cfg, const char *session_dir) {
     if (cfg->image_max_bytes > 0) j_obj_set_num(raw, "image_max_bytes", (double)cfg->image_max_bytes);
     if (cfg->request_extra) j_obj_set(raw, "request_extra", j_dup(cfg->request_extra));
     else j_obj_set_null(raw, "request_extra");
+    if (cfg->gateway) j_obj_set(raw, "gateway", j_dup(cfg->gateway));
+    else j_obj_set_null(raw, "gateway");
+    if (cfg->accounts) j_obj_set(raw, "accounts", j_dup(cfg->accounts));
+    else j_obj_set_null(raw, "accounts");
+    if (cfg->model_options) j_obj_set(raw, "model_options", j_dup(cfg->model_options));
+    else j_obj_set_null(raw, "model_options");
+    if (cfg->model_defaults) j_obj_set(raw, "model_defaults", j_dup(cfg->model_defaults));
+    else j_obj_set_null(raw, "model_defaults");
+    if (cfg->pricing_per_token) j_obj_set(raw, "pricing_per_token", j_dup(cfg->pricing_per_token));
+    else j_obj_set_null(raw, "pricing_per_token");
+    if (cfg->compaction) j_obj_set(raw, "compaction", j_dup(cfg->compaction));
+    else j_obj_set_null(raw, "compaction");
+    if (cfg->shell_environment_policy) j_obj_set(raw, "shell_environment_policy", j_dup(cfg->shell_environment_policy));
+    else j_obj_set_null(raw, "shell_environment_policy");
     j_obj_set_str(raw, "workdir", cfg->workdir ? cfg->workdir : "/app");
     j_obj_set_str(raw, "send_reasoning", cfg->send_reasoning ? cfg->send_reasoning : "auto");
     j_obj_set_bool(raw, "stream", cfg->stream);
@@ -814,6 +828,255 @@ int settings_write(const Json *settings) {
     char *path = settings_path();
     int rc = config_write_json(path, settings);
     free(path);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ 命名连接 profiles */
+
+static const char *PROFILE_CONNECTION_KEYS[] = {
+    "provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort",
+    "reasoning_summary", "service_tier", "gateway", "accounts", "request_extra",
+    "pricing_per_token", "model_options", "context_window", "max_output_tokens",
+    "image_max_bytes", "send_reasoning", "prompt_cache_key", "parallel_tool_calls",
+    "keep_reasoning_items", "compaction", "shell_environment_policy", "max_cost_usd",
+    "retry_budget_s", "request_max_retries", "stream_max_retries",
+    "unbounded_connection_retries", "stream_idle_timeout_ms", "cache_keepalive_s",
+    "cache_keepalive_max", NULL
+};
+
+static int profile_name_valid(const char *name) {
+    if (!name || !*name || strlen(name) > 64) return 0;
+    for (const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) return 0;
+    }
+    return 1;
+}
+
+static Json *profile_find(const Json *settings, const char *name) {
+    if (!settings || settings->type != J_OBJ || !name || !*name) return NULL;
+    Json *profiles = j_get(settings, "profiles");
+    if (!profiles || profiles->type != J_OBJ) return NULL;
+    Json *p = j_get(profiles, name);
+    return p && p->type == J_OBJ ? p : NULL;
+}
+
+static char *profile_not_found_msg(const char *name) {
+    return xasprintf("Profile \"%s\" was not found in ~/.shellloom/config.json profiles.", name ? name : "");
+}
+
+int config_profile_merge_settings(Json *settings, const char *name, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!settings || settings->type != J_OBJ || !profile_name_valid(name)) {
+        if (err_out) *err_out = xasprintf("Invalid profile name \"%s\".", name ? name : "");
+        return -1;
+    }
+    Json *prof = profile_find(settings, name);
+    if (!prof) {
+        if (err_out) *err_out = profile_not_found_msg(name);
+        return -1;
+    }
+    for (int i = 0; PROFILE_CONNECTION_KEYS[i]; i++) j_obj_del(settings, PROFILE_CONNECTION_KEYS[i]);
+    for (size_t i = 0; i < prof->u.obj.len; i++) {
+        const char *k = prof->u.obj.mem[i].key;
+        if (!k || !*k) continue;
+        if (strcmp(k, "profiles") == 0 || strcmp(k, "active_profile") == 0 || strcmp(k, "_doc") == 0) continue;
+        j_obj_set(settings, k, j_dup(prof->u.obj.mem[i].val));
+    }
+    return 0;
+}
+
+static int profile_name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+char **config_profile_names(int *count) {
+    if (count) *count = 0;
+    Json *settings = settings_read();
+    Json *profiles = j_get(settings, "profiles");
+    char **names = NULL;
+    int n = 0, cap = 0;
+    if (profiles && profiles->type == J_OBJ) {
+        for (size_t i = 0; i < profiles->u.obj.len; i++) {
+            const char *k = profiles->u.obj.mem[i].key;
+            Json *v = profiles->u.obj.mem[i].val;
+            if (!k || !v || v->type != J_OBJ) continue;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 8;
+                names = xrealloc(names, (size_t)cap * sizeof(char *));
+            }
+            names[n++] = xstrdup(k);
+        }
+    }
+    j_free(settings);
+    if (n > 1) qsort(names, (size_t)n, sizeof(char *), profile_name_cmp);
+    if (count) *count = n;
+    return names;
+}
+
+void config_profile_names_free(char **names, int count) {
+    if (!names) return;
+    for (int i = 0; i < count; i++) free(names[i]);
+    free(names);
+}
+
+int config_set_active_profile(const char *name) {
+    Json *settings = settings_read();
+    if (name && *name) j_obj_set_str(settings, "active_profile", name);
+    else j_obj_del(settings, "active_profile");
+    int rc = settings_write(settings);
+    j_free(settings);
+    return rc;
+}
+
+static Json *profile_model_defaults(const Config *cfg) {
+    Json *md = j_obj();
+    const char *keys[] = {"reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
+                          "request_extra", "service_tier", NULL};
+    for (int i = 0; keys[i]; i++) {
+        Json *v = NULL;
+        if (strcmp(keys[i], "reasoning_effort") == 0 && cfg->reasoning_effort)
+            v = j_str(cfg->reasoning_effort);
+        else if (strcmp(keys[i], "context_window") == 0 && cfg->context_window > 0)
+            v = j_num((double)cfg->context_window);
+        else if (strcmp(keys[i], "max_output_tokens") == 0 && cfg->max_output_tokens > 0)
+            v = j_num((double)cfg->max_output_tokens);
+        else if (strcmp(keys[i], "image_max_bytes") == 0 && cfg->image_max_bytes > 0)
+            v = j_num((double)cfg->image_max_bytes);
+        else if (strcmp(keys[i], "request_extra") == 0 && cfg->request_extra)
+            v = j_dup(cfg->request_extra);
+        else if (strcmp(keys[i], "service_tier") == 0 && cfg->service_tier)
+            v = j_str(cfg->service_tier);
+        j_obj_set(md, keys[i], v ? v : j_null());
+    }
+    return md;
+}
+
+int config_apply_profile(Config *cfg, const char *name, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!cfg) return -1;
+    if (!profile_name_valid(name)) {
+        if (err_out) *err_out = xasprintf("Invalid profile name \"%s\".", name ? name : "");
+        return -1;
+    }
+    Json *settings = settings_read();
+    Json *prof = profile_find(settings, name);
+    if (!prof) {
+        if (err_out) *err_out = profile_not_found_msg(name);
+        j_free(settings);
+        return -1;
+    }
+    char *saved_workdir = cfg->workdir ? xstrdup(cfg->workdir) : NULL;
+    /* 连接字段先复位到默认值，再叠加 profile 中显式给出的字段。 */
+    set_str(&cfg->provider, SL_PROVIDER_RESPONSES);
+    set_str(&cfg->api_base, provider_default_api_base(SL_PROVIDER_RESPONSES));
+    set_str(&cfg->model, provider_default_model(SL_PROVIDER_RESPONSES));
+    set_str(&cfg->api_key_env, NULL);
+    set_str(&cfg->auth, "auto");
+    set_str(&cfg->reasoning_effort, "high");
+    set_str(&cfg->reasoning_summary, NULL);
+    set_str(&cfg->service_tier, NULL);
+    set_str(&cfg->send_reasoning, "auto");
+    cfg->stream = 1;
+    cfg->prompt_cache_key = 1;
+    cfg->parallel_tool_calls = 1;
+    cfg->keep_reasoning_items = 1;
+    cfg->context_window = 0;
+    cfg->max_output_tokens = 0;
+    cfg->image_max_bytes = 4000000;
+    cfg->max_cost_usd = 0;
+    cfg->has_max_cost = 0;
+    cfg->retry_budget_s = 0;
+    cfg->has_retry_budget = 0;
+    cfg->request_max_retries = 4;
+    cfg->stream_max_retries = 5;
+    cfg->unbounded_connection_retries = 1;
+    cfg->stream_idle_timeout_ms = 300000;
+    cfg->cache_keepalive_s = 240;
+    cfg->cache_keepalive_max = 0;
+    j_free(cfg->gateway);
+    cfg->gateway = NULL;
+    j_free(cfg->accounts);
+    cfg->accounts = NULL;
+    j_free(cfg->request_extra);
+    cfg->request_extra = NULL;
+    j_free(cfg->pricing_per_token);
+    cfg->pricing_per_token = NULL;
+    j_free(cfg->model_options);
+    cfg->model_options = NULL;
+    j_free(cfg->compaction);
+    cfg->compaction = NULL;
+    j_free(cfg->shell_environment_policy);
+    cfg->shell_environment_policy = NULL;
+    apply_json(cfg, prof);
+    /* workdir 等会话级字段不从 profile 改变 */
+    if (saved_workdir) {
+        set_str(&cfg->workdir, saved_workdir);
+        free(saved_workdir);
+    }
+    if (!cfg->provider || !*cfg->provider) set_str(&cfg->provider, SL_PROVIDER_RESPONSES);
+    if (!cfg->model || !*cfg->model) set_str(&cfg->model, provider_default_model(cfg->provider));
+    if (!cfg->api_base || !*cfg->api_base) set_str(&cfg->api_base, provider_default_api_base(cfg->provider));
+    if (cfg->gateway && cfg->gateway->type == J_OBJ && j_get_str(cfg->gateway, "api_base")) {
+        config_apply_gateway_route(cfg, cfg->model ? cfg->model : "");
+    }
+    j_free(cfg->model_defaults);
+    cfg->model_defaults = profile_model_defaults(cfg);
+    if (cfg->context_window <= 0) {
+        long long w = context_window_for_model(cfg->model ? cfg->model : "");
+        if (w > 0) cfg->context_window = (long)w;
+    }
+    config_apply_model_switch(cfg, cfg->model ? cfg->model : "");
+    free(cfg->anthropic_wire);
+    cfg->anthropic_wire = NULL;
+    cfg->anthropic_wire_t0 = 0;
+    cfg->anthropic_cache_tokens = 0;
+    cfg->anthropic_keepalive_off = 0;
+    j_free(settings);
+    return 0;
+}
+
+int config_save_profile(const Config *cfg, const char *name, char **err_out) {
+    if (err_out) *err_out = NULL;
+    if (!cfg) return -1;
+    if (!profile_name_valid(name)) {
+        if (err_out) *err_out = xasprintf("Invalid profile name \"%s\".", name ? name : "");
+        return -1;
+    }
+    Json *settings = settings_read();
+    Json *profiles = j_get(settings, "profiles");
+    if (!profiles || profiles->type != J_OBJ) {
+        profiles = j_obj();
+        j_obj_set(settings, "profiles", profiles);
+    }
+    Json *p = j_obj();
+    if (cfg->provider) j_obj_set_str(p, "provider", cfg->provider);
+    if (cfg->model) j_obj_set_str(p, "model", cfg->model);
+    if (cfg->api_base) j_obj_set_str(p, "api_base", cfg->api_base);
+    if (cfg->api_key_env && *cfg->api_key_env) j_obj_set_str(p, "api_key_env", cfg->api_key_env);
+    if (cfg->auth) j_obj_set_str(p, "auth", cfg->auth);
+    if (cfg->reasoning_effort) j_obj_set_str(p, "reasoning_effort", cfg->reasoning_effort);
+    if (cfg->reasoning_summary) j_obj_set_str(p, "reasoning_summary", cfg->reasoning_summary);
+    if (cfg->send_reasoning) j_obj_set_str(p, "send_reasoning", cfg->send_reasoning);
+    if (cfg->service_tier) j_obj_set_str(p, "service_tier", cfg->service_tier);
+    if (cfg->gateway) j_obj_set(p, "gateway", j_dup(cfg->gateway));
+    if (cfg->accounts) j_obj_set(p, "accounts", j_dup(cfg->accounts));
+    if (cfg->request_extra) j_obj_set(p, "request_extra", j_dup(cfg->request_extra));
+    if (cfg->pricing_per_token) j_obj_set(p, "pricing_per_token", j_dup(cfg->pricing_per_token));
+    if (cfg->model_options) j_obj_set(p, "model_options", j_dup(cfg->model_options));
+    if (cfg->compaction) j_obj_set(p, "compaction", j_dup(cfg->compaction));
+    if (cfg->shell_environment_policy) j_obj_set(p, "shell_environment_policy", j_dup(cfg->shell_environment_policy));
+    if (cfg->context_window > 0) j_obj_set_num(p, "context_window", (double)cfg->context_window);
+    if (cfg->max_output_tokens > 0) j_obj_set_num(p, "max_output_tokens", (double)cfg->max_output_tokens);
+    if (cfg->image_max_bytes > 0) j_obj_set_num(p, "image_max_bytes", (double)cfg->image_max_bytes);
+    j_obj_set_bool(p, "prompt_cache_key", cfg->prompt_cache_key);
+    j_obj_set_bool(p, "parallel_tool_calls", cfg->parallel_tool_calls);
+    j_obj_set_bool(p, "keep_reasoning_items", cfg->keep_reasoning_items);
+    j_obj_set(profiles, name, p);
+    j_obj_set_str(settings, "active_profile", name);
+    int rc = settings_write(settings);
+    if (rc != 0 && err_out) *err_out = xstrdup("Could not write ~/.shellloom/config.json.");
+    j_free(settings);
     return rc;
 }
 

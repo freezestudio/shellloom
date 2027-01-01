@@ -1369,6 +1369,196 @@ if command -v git >/dev/null 2>&1; then
     stop_server
 fi
 
+# ------------------------------------------------------------------ 25d2. Git worktree 会话
+if command -v git >/dev/null 2>&1; then
+    new_case worktree_headless basic
+    git -C "$WORK" init -q
+    git -C "$WORK" config user.email test@example.com
+    git -C "$WORK" config user.name Test
+    printf 'base\n' > "$WORK/base.txt"
+    git -C "$WORK" add base.txt
+    git -C "$WORK" commit -q -m initial
+    WORK_REAL="$(cd "$WORK" && pwd -P)"
+    run_resp "Create proof.txt" --worktree=feature-wt
+    check_eq "$RC" "0" "worktree headless exit code"
+    check_file_eq "$CASE/stdout" "All done. Created proof.txt." "worktree headless stdout"
+    check_has "$(cat "$CASE/stderr")" "Worktree:" "worktree headless reports worktree"
+    if [ ! -e "$WORK/proof.txt" ]; then t_ok; else t_fail "main repo stays clean when running in worktree"; fi
+    WT="$(ls -d "$HOME_DIR"/worktrees/*/feature-wt-* 2>/dev/null | head -1)"
+    WT_REAL="$(cd "$WT" 2>/dev/null && pwd -P)"
+    if [ -n "$WT" ] && [ -f "$WT/proof.txt" ]; then t_ok; else t_fail "worktree contains agent-created file"; fi
+    check_eq "$(git -C "$WORK" branch --show-current)" "main" "main repo stays on its branch"
+    if git -C "$WORK" show-ref --verify --quiet refs/heads/feature-wt; then t_ok; else t_fail "worktree branch created"; fi
+    SD="$(sd)"
+    check_file_has "$SD/config.json" "\"workdir\": \"$WT_REAL\"" "session workdir points to worktree"
+    check_file_has "$SD/session.json" "\"branch\": \"feature-wt\"" "session metadata records branch"
+    check_file_has "$SD/session.json" "\"project\": \"$WORK_REAL\"" "session metadata records project"
+    SID="$(basename "$SD")"
+    client sessions show "$SID"
+    check_eq "$RC" "0" "sessions show worktree exit code"
+    check_has "$(cat "$CASE/stdout")" "worktree: feature-wt" "sessions show displays worktree"
+    check_has "$(cat "$CASE/stdout")" "project: $WORK_REAL" "sessions show displays project"
+    client sessions
+    check_has "$(cat "$CASE/stdout")" "$SID" "sessions lists worktree session under project"
+    stop_server
+
+    new_case worktree_cli basic
+    git -C "$WORK" init -q
+    git -C "$WORK" config user.email test@example.com
+    git -C "$WORK" config user.name Test
+    printf 'base\n' > "$WORK/base.txt"
+    git -C "$WORK" add base.txt
+    git -C "$WORK" commit -q -m initial
+    run_resp "Create proof.txt" --worktree=merge-wt
+    check_eq "$RC" "0" "worktree cli setup exit code"
+    WT="$(ls -d "$HOME_DIR"/worktrees/*/merge-wt-* 2>/dev/null | head -1)"
+    SID="$(basename "$(sd)")"
+    printf 'dirty\n' >> "$WT/base.txt"
+    client worktree merge "$SID"
+    check_ne "$RC" "0" "worktree merge refuses dirty worktree"
+    check_has "$(cat "$CASE/stderr")" "Commit the worktree's changes first" "dirty worktree refusal message"
+    git -C "$WT" add -A
+    git -C "$WT" commit -q -m "worktree change"
+    client worktree merge "$SID"
+    check_eq "$RC" "0" "worktree merge exit code"
+    check_has "$(cat "$CASE/stdout")" "Merged branch merge-wt" "worktree merge message"
+    check_file_eq "$WORK/proof.txt" "hello" "merged file appears in main repo"
+    check_file_has "$WORK/base.txt" "dirty" "merged change appears in main repo"
+    if git -C "$WORK" show-ref --verify --quiet refs/heads/merge-wt; then t_ok; else t_fail "worktree branch kept after merge"; fi
+    client worktree merge "$SID"
+    check_eq "$RC" "0" "second worktree merge exit code"
+    check_has "$(cat "$CASE/stdout")" "already merged" "second merge reports already merged"
+    client worktree remove "$SID"
+    check_eq "$RC" "0" "worktree remove exit code"
+    check_has "$(cat "$CASE/stdout")" "Removed worktree" "worktree remove message"
+    if [ ! -e "$WT" ]; then t_ok; else t_fail "worktree directory removed"; fi
+    if git -C "$WORK" show-ref --verify --quiet refs/heads/merge-wt; then t_ok; else t_fail "worktree branch kept after remove"; fi
+    stop_server
+
+    new_case worktree_conflict final_only
+    git -C "$WORK" init -q
+    git -C "$WORK" config user.email test@example.com
+    git -C "$WORK" config user.name Test
+    printf 'base\n' > "$WORK/base.txt"
+    git -C "$WORK" add base.txt
+    git -C "$WORK" commit -q -m initial
+    run_resp "noop" --worktree=conflict-wt
+    check_eq "$RC" "0" "conflict worktree setup exit code"
+    WT="$(ls -d "$HOME_DIR"/worktrees/*/conflict-wt-* 2>/dev/null | head -1)"
+    SID="$(basename "$(sd)")"
+    printf 'main\n' > "$WORK/base.txt"
+    git -C "$WORK" commit -q -am main-change
+    printf 'worktree\n' > "$WT/base.txt"
+    git -C "$WT" commit -q -am worktree-change
+    client worktree merge "$SID"
+    check_ne "$RC" "0" "conflicting worktree merge fails"
+    check_has "$(cat "$CASE/stderr")" "conflicts, so it was undone" "conflict merge reports abort"
+    check_file_eq "$WORK/base.txt" "main" "main folder unchanged after aborted merge"
+    stop_server
+
+    new_case worktree_repl basic
+    git -C "$WORK" init -q
+    git -C "$WORK" config user.email test@example.com
+    git -C "$WORK" config user.name Test
+    printf 'base\n' > "$WORK/base.txt"
+    git -C "$WORK" add base.txt
+    git -C "$WORK" commit -q -m initial
+    run_pipe "Create proof.txt\n!echo work >> base.txt\n/worktree merge\n!git add -A && git commit -q -m work\n/worktree merge\n/worktree\n/status\n/quit\n" \
+        --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY --worktree=wt-repl
+    check_eq "$RC" "0" "worktree repl exit code"
+    OUT="$(cat "$CASE/stdout")"
+    ERR="$(cat "$CASE/stderr")"
+    check_has "$OUT" "Merged branch wt-repl" "repl merge reports success"
+    check_has "$ERR" "Commit the worktree's changes first" "repl merge refuses dirty worktree"
+    check_has "$OUT" "branch  wt-repl" "repl banner shows worktree branch"
+    check_has "$OUT" "worktree: " "repl /worktree shows info"
+    check_has "$OUT" "branch:   wt-repl" "repl /status shows worktree branch"
+    check_file_eq "$WORK/proof.txt" "hello" "repl merge brings file into main repo"
+    check_file_has "$WORK/base.txt" "work" "repl merge brings tracked edit into main repo"
+    SD="$(sd)"
+    check_file_has "$SD/log/journal.jsonl" '"kind":"worktree_merge"' "repl merge journal event"
+    stop_server
+
+    new_case worktree_errors final_only
+    run_resp "task" --worktree
+    check_ne "$RC" "0" "worktree outside git repo fails"
+    check_has "$(cat "$CASE/stderr")" "Not inside a Git repository" "worktree outside git repo message"
+    git -C "$WORK" init -q
+    git -C "$WORK" config user.email test@example.com
+    git -C "$WORK" config user.name Test
+    printf 'base\n' > "$WORK/base.txt"
+    git -C "$WORK" add base.txt
+    git -C "$WORK" commit -q -m initial
+    run_resp "task" --worktree=main
+    check_ne "$RC" "0" "worktree on existing branch fails"
+    check_has "$(cat "$CASE/stderr")" "already exists" "existing branch error message"
+    run_resp "task" --worktree=bad..name
+    check_ne "$RC" "0" "worktree invalid branch fails"
+    check_has "$(cat "$CASE/stderr")" "Invalid branch name" "invalid branch error message"
+    run_resp "task" --worktree=
+    check_eq "$RC" "2" "empty worktree branch option fails"
+    run_resp "task" --worktree -c
+    check_eq "$RC" "2" "worktree with continue fails"
+    check_has "$(cat "$CASE/stderr")" "cannot be combined" "worktree combination error message"
+    run_resp "auto worktree task" --worktree
+    check_eq "$RC" "0" "auto worktree exit code"
+    check_file_eq "$CASE/stdout" "Responses reply." "auto worktree stdout"
+    AUTO_BRANCH="$(git -C "$WORK" branch --list 'shellloom-*' | tr -d ' *' | head -1)"
+    check_has "$AUTO_BRANCH" "shellloom-" "auto worktree branch name"
+    N_SD="$(ls "$HOME_DIR/sessions" 2>/dev/null | wc -l | tr -d ' ')"
+    check_eq "$N_SD" "1" "failed worktree runs leave only one session"
+    stop_server
+fi
+
+# ------------------------------------------------------------------ 25e. 连接 profiles（--profile 与 /profile）
+new_case profiles final_only
+cat > "$HOME_DIR/config.json" <<EOF
+{"profiles":{
+  "chatp":{"provider":"openai-chat","model":"fake-chat","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY"},
+  "anthp":{"provider":"anthropic","model":"claude-opus-5-5","api_base":"http://127.0.0.1:$PORT","api_key_env":"ANTHROPIC_API_KEY"}
+},"active_profile":"chatp"}
+EOF
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy ANTHROPIC_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" -p "active profile task" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "active profile run exit code"
+check_file_eq "$CASE/stdout" "Chat reply." "active profile selects chat provider"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"provider": "openai-chat"' "active profile provider saved"
+check_file_has "$SD/config.json" '"model": "fake-chat"' "active profile model saved"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy ANTHROPIC_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --profile anthp -p "explicit profile task" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "explicit profile run exit code"
+check_file_eq "$CASE/stdout" "Anthropic reply." "explicit profile selects anthropic"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"provider": "anthropic"' "explicit profile provider saved"
+check_file_has "$SD/config.json" '"model": "claude-opus-5-5"' "explicit profile model saved"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --profile missing -p "no profile task" > "$CASE/stdout" 2> "$CASE/stderr" )
+PROFILE_RC=$?
+check_ne "$PROFILE_RC" "0" "missing profile exits nonzero"
+check_has "$(cat "$CASE/stderr")" 'Profile "missing" was not found' "missing profile reports error"
+stop_server
+
+new_case profiles_repl final_only
+cat > "$HOME_DIR/config.json" <<EOF
+{"profiles":{"switchp":{"provider":"openai-chat","model":"fake-chat","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","reasoning_effort":"low"}}}
+EOF
+run_pipe "/profile list\n/profile switchp\n/profile save savedp\n/profile\n/quit\n" \
+    --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "profile repl exit code"
+OUT="$(cat "$CASE/stdout")"
+check_has "$OUT" "switchp" "profile list shows profile"
+check_has "$OUT" "profile set to switchp" "profile switch confirmation"
+check_has "$OUT" "profile saved as savedp" "profile save confirmation"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"provider": "openai-chat"' "profile switch updates session provider"
+check_file_has "$SD/config.json" '"model": "fake-chat"' "profile switch updates session model"
+check_file_has "$SD/config.json" '"reasoning_effort": "low"' "profile switch updates effort"
+check_file_has "$HOME_DIR/config.json" '"savedp"' "profile saved in settings"
+check_file_has "$HOME_DIR/config.json" '"active_profile": "savedp"' "profile save sets active profile"
+check_file_has "$SD/log/journal.jsonl" '"kind":"profile_switch"' "profile switch journal event"
+stop_server
+
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then
     CASE_NAME="pty"

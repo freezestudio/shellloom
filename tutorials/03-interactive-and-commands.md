@@ -30,8 +30,11 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 | `shellloom -c -p "next task"` | 无界面继续当前目录最近的会话（不区分交互/无界面） |
 | `shellloom --resume ID` | 按会话 ID 前缀恢复；无参数时在交互模式下取最近交互会话 |
 | `shellloom --resume --fork` | 先把选中的会话复制一份，再在副本里继续（原会话不受影响） |
+| `shellloom --worktree=BRANCH` | 新建会话：在当前 Git 仓库的链接工作树与新分支中运行（裸 `--worktree` 自动生成 `shellloom-<时间>-<随机>` 分支）；需要系统 `git`，不能与 `--resume`/`-c`/`--fork` 同用 |
 
 会话 ID 形如 `20270101-110942-bcfe00`，可以用 `shellloom sessions` 查看，`--resume` 接受唯一前缀。续跑/恢复/分叉选中已有会话时沿用会话配置里的 `provider`、`api_base` 与 `api_key_env`，命令行只有 `--model` 和 `--effort` 会在续跑时生效；换协议或地址请用 `/provider` 或编辑会话配置（见第 2 章）。
+
+worktree 会话的 `session.json` 会记录 `project`（原项目目录）与 `worktree.branch`/`worktree.base`，工作目录指向 `~/.shellloom/worktrees/<repo>/` 下的链接工作树；在主项目目录运行 `shellloom sessions` 或 `-c` 也能找到该会话。合并提交后的分支用 `shellloom worktree merge <ID>` 或交互 `/worktree merge`（工作树或主目录有未提交改动时拒绝，冲突会自动 abort 并保持主目录不变）；`shellloom worktree remove <ID> [--force]` 移除工作树但保留分支。
 
 ## 2. 斜杠命令
 
@@ -41,11 +44,13 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 |---|---|
 | `/help`（或 `?`） | 显示命令列表 |
 | `/model [NAME]` | 不带参数显示当前模型与上下文窗口；带参数切换模型并保存到会话 |
+| `/profile [NAME\|list\|save NAME]` | 列出、切换或保存 `~/.shellloom/config.json` 中的命名连接 profile；切换会更新当前会话并设为 active profile |
 | `/provider [NAME] [API_BASE]` | 不带参数显示当前协议与地址；带参数切换 `openai-responses`/`anthropic`/`openai-chat` |
 | `/effort [LEVEL]` | 显示或设置 `none`/`low`/`medium`/`high`/`xhigh`/`max` |
 | `/context` | 用 `$EDITOR` 打开 `transcript.json`，你的修改在下一次模型调用前生效 |
 | `/undo` | 用会话私有 git 快照把工作目录恢复到上一条消息之前（新增文件删除、修改/删除文件还原）；可连续 `/undo` 继续往前回退，需要系统 `git` |
 | `/rewind` | 在 `/undo` 恢复文件的同时，把 transcript 也回退到上一条用户消息之前（移除该消息及其回合产生的条目） |
+| `/worktree [merge]` | 显示本会话的链接工作树路径、项目目录、分支与基础提交；`merge` 把已提交的分支合并回主目录当前分支 |
 | `/export [FILE]` | 导出会话为 Markdown；`FILE` 以 `.html`/`.htm` 结尾（或写 `/export html`）时导出 HTML；默认 `shellloom-session.md` |
 | `/cost` | 显示当前状态行与模型/工具调用计数 |
 | `/status` | 显示会话路径、模型、协议、地址、工作目录、回合/条目数与密钥变量名 |
@@ -61,6 +66,8 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 - 消息中直接写（或粘贴/拖入）存在的本地图片路径（`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`，含空格时用引号）会自动冻结到会话 `image-blobs/` 并作为图片附件发送。
 - 多行粘贴通过 bracketed paste 合并为单行；`Ctrl-V` 会尝试读取系统剪贴板图片（macOS `pngpaste`/`osascript`，Linux `wl-paste`/`xclip`），并把保存后的路径插入输入框。
 - `/undo` 只恢复文件，不改写对话；它会在 transcript 中追加说明让模型知道文件被回退。`/rewind` 则同时回退文件与对话到上一条用户消息之前。快照保存在会话 `.state/snapshots.git`，在会话配置中设置 `"snapshots": false` 可关闭。
+- 连接 profiles 也可在命令行用 `--profile NAME` 指定（覆盖 `active_profile`；续跑会话同样生效），例如在 `~/.shellloom/config.json` 中定义 `profiles.deepseek` 后运行 `shellloom --profile deepseek`。
+- worktree 会话中的 `!command`、bash 工具、文件快照都在链接工作树目录内执行；`/worktree merge` 只合并已提交的提交，因此请先在会话里提交改动（例如 `!git add -A && git commit -m "..."`）。
 - `/status` 里的 `api key:` 显示的是**变量名**（如 `OPENAI_API_KEY`），不会显示密钥本身。
 - 切换模型会写入一条 `[harness] the person switched the model ...` 提示到 transcript，让模型知道配置变了；同时 `log/journal.jsonl` 会记录 `api_switch` 事件，其中 `before`/`after` 分别是旧模型名和新模型名（`/provider` 的 `before`/`after` 则是旧/新协议名）。
 - `/provider` 切换协议后 API key 环境变量会被重置；使用自定义地址时请退出后用 `--api-key-env` 重新开始，或在会话配置里设置。

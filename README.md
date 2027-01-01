@@ -44,9 +44,10 @@ make tutorial-check   # 运行教程中的两个离线示例
   - `SIGINT` 终止模型流与子进程组，收尾 transcript 并返回 130。
 - **调用追踪**：模型请求体与响应体记录在 `~/.shellloom/trace/<session-id>/`（会话目录之外，模型不可见），支持 `shellloom trace [ID] [--request N] [-o FILE] [--verify]`。
 - **会话与导出**：完整保留上游布局（`prompt.md`、`config.json`、`task.md`、`transcript.json`、`log/journal.jsonl`、`log/harness.log`、`log/outputs/`、`log/result.md`、`.state/meta.json`、`.state/transcript.last_good.json`），支持 `sessions` 列表/导出 Markdown 或 HTML/删除、`-c` 续跑、`--resume`、`--fork`。
+- **Git worktree 会话**：`--worktree[=BRANCH]` 在新的交互或无界面会话中创建 `~/.shellloom/worktrees/<repo>/` 下的链接工作树与新分支（缺省分支名 `shellloom-<时间>-<随机>`），会话记录 `project` 与 `worktree` 元数据并按项目目录查找；`shellloom worktree merge [ID]` 或交互 `/worktree merge` 把已提交分支合并回主目录（脏工作区拒绝、冲突自动 abort），`worktree remove [ID] [--force]` 移除工作树并保留分支。
 - **无界面 JSON 事件流**：`shellloom --json -p ...`（或配合 `SHELLLOOM_SESSION`）在 stdout 逐行输出与上游对齐的 JSON 事件（`schema: 1`；`session`、`model_call`、`text` / `reasoning`、`tool_start`、`tool_end`、`context_edit`、`usage`、`retry`、`result`），适合脚本与外部 UI 消费；该模式下 stderr 不输出人类可读日志，无界面运行失败也会以 `result` 事件结束（启动错误带 `error_code`）。
 - **上下文块**：环境信息、用户级 `~/.shellloom/AGENTS.md`、项目级 `AGENTS.md`/`CLAUDE.md`（带信任机制）、技能列表（`~/.agents/skills`、`~/.shellloom/skills`、项目技能目录）。
-- **交互界面**：自带的终端行编辑器（历史、方向键、Ctrl-A/E/K/U/C/D、UTF-8 退格、真实 PTY 已验证）、流式输出、工具调用预览、交互式 `request_user_input`（最多 3 个问题/选项/自由文本，同步回答）、`/help` `/model` `/provider` `/effort` `/context` `/export` `/cost` `/status` `/quit`。
+- **交互界面**：自带的终端行编辑器（历史、方向键、Ctrl-A/E/K/U/C/D、UTF-8 退格、真实 PTY 已验证）、流式输出、工具调用预览、交互式 `request_user_input`（最多 3 个问题/选项/自由文本，同步回答）、`/help` `/model` `/profile` `/provider` `/effort` `/context` `/undo` `/rewind` `/worktree` `/export` `/cost` `/status` `/quit`。
 
 ---
 
@@ -127,6 +128,15 @@ shellloom "first message"                # 带首条消息启动
 shellloom -c                             # 继续当前目录最近的交互会话
 shellloom --resume 20270101-0730         # 按会话 ID 前缀恢复
 shellloom --resume --fork                # 在会话副本里继续
+shellloom --worktree=feature-search      # 在独立 git worktree 与新分支中启动新会话（需要 git）
+shellloom --worktree -p "run the tests"  # 缺省自动生成分支名的无界面会话
+```
+
+worktree 会话的 `session.json` 会记录原项目目录（`project`）与分支（`worktree.branch`），主目录用 `-c`/`sessions` 也能找到；把提交后的分支合并回主目录：
+
+```bash
+shellloom worktree merge <ID>            # 或交互会话中的 /worktree merge
+shellloom worktree remove <ID> [--force] # 移除工作树，保留分支
 ```
 
 ### 4. 其他命令
@@ -136,6 +146,8 @@ shellloom status
 shellloom sessions [--all]
 shellloom sessions export <ID> [--html] [-o FILE]
 shellloom sessions delete <ID>            # 移入 ~/.shellloom/sessions/.trash
+shellloom worktree merge [ID]             # 把会话的 worktree 分支合并回主目录当前分支
+shellloom worktree remove [ID] [--force]  # 移除链接工作树（保留分支）
 shellloom trace [ID] [--request N]        # 查看请求摘要或导出第 N 个请求；--verify 校验请求体哈希
 shellloom skills                          # 列出当前目录可见的技能及来源
 shellloom stats [--days N] [--by-model]   # 汇总最近会话的 token / 费用
@@ -216,9 +228,11 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 其他子命令 | `sessions show` 查看单个会话详情与计数；`skills` 列出当前目录可见技能；`stats` 汇总最近会话 token/费用；`gc` 清理旧 trash 与无主 trace（支持 `--dry-run`）；`models` 列出内置目录并支持 `--sync` 同步 models.dev 的价格、上下文窗口、输出上限与 reasoning effort 元数据；`check` 运行真实小回合自检 |
 | 模型选项与拟合 | 新增会话、`--model` 与 `/model` 切换时应用 `model_defaults` 与 `model_options[model]`（上下文窗口、输出上限、图片上限、effort、request_extra、service_tier），并按 `models.json` 中按服务记录的 effort 级别拟合到最近可用档位 |
 | 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
-| CLI 与凭据 | `login`/`logout`/`status`/`sessions`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`）；`--model/--effort/--provider/--api-base/--api-key-env` |
-| 交互式界面 | PTY 行编辑（历史、光标移动、退格、Ctrl 快捷键、Tab 补全斜杠/用户命令与技能、bracketed paste 多行粘贴）、流式文本、工具调用/结果摘要、输入框中图片路径自动识别并冻结为附件、`Ctrl-V` 从系统剪贴板读取图片（`pngpaste`/`osascript` 或 `wl-paste`/`xclip`）、`/help` `/model` `/provider` `/effort` `/context` `/undo` `/rewind` `/export` `/cost` `/status` `/quit`、Ctrl-C 中断回合 |
+| CLI 与凭据 | `login`/`logout`/`status`/`sessions`/`worktree`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`）；`--model/--effort/--provider/--api-base/--api-key-env/--worktree[=BRANCH]` |
+| 交互式界面 | PTY 行编辑（历史、光标移动、退格、Ctrl 快捷键、Tab 补全斜杠/用户命令与技能、bracketed paste 多行粘贴）、流式文本、工具调用/结果摘要、输入框中图片路径自动识别并冻结为附件、`Ctrl-V` 从系统剪贴板读取图片（`pngpaste`/`osascript` 或 `wl-paste`/`xclip`）、`/help` `/model` `/profile` `/provider` `/effort` `/context` `/undo` `/rewind` `/worktree` `/export` `/cost` `/status` `/quit`、Ctrl-C 中断回合 |
+| 连接 Profiles | `~/.shellloom/config.json` 的 `profiles` 对象与 `active_profile`；`--profile NAME` 用于新会话/续跑；交互 `/profile` 列表、`/profile NAME`/`use NAME` 切换（更新会话并设为 active）、`/profile save NAME` 保存当前连接；列表支持 Tab 补全 |
 | 文件快照与回退 | 每回合前用会话私有影子 git 仓库（`.state/snapshots.git`）记录工作目录检查点，`snapshots.json` 保存最多 100 个检查点（含当时 transcript 条目数）；`/undo` 恢复最近一回合的增/改/删文件并向模型追加说明；`/rewind` 同时把文件与 transcript 回退到上一条用户消息之前（`snapshots: false` 可关闭；依赖系统 `git`） |
+| Git worktree | `--worktree[=BRANCH]` 为新的交互/无界面会话创建 `~/.shellloom/worktrees/<repo>/` 下的链接工作树与新分支；`session.json` 记录 `project`/`worktree.branch`/`worktree.base`，`sessions`/`-c` 按项目目录匹配；`worktree merge [ID]`（脏工作区拒绝，冲突自动 abort）与 `/worktree [merge]`；`worktree remove [ID] [--force]`；需要系统 `git`，不能与 `--resume`/`-c`/`--fork` 同用 |
 | 用户命令与快捷上下文 | 交互 `!command` / `!!command`；`~/.shellloom/commands` 与项目 `.shellloom/commands` 的 Markdown 命令、按技能名调用、内置 `/init` `/review`、消息内联 `/skill` 展开（交互与 `-p` 均生效） |
 | 结构化提问 | 交互式会话按 `request_user_input`（默认开启）向模型提供 `request_user_input` 工具：最多 3 个问题、选项或自由文本、空行跳过；`--json`/无界面模式不暴露该工具 |
 | 扩展与策略 | `shell_environment_policy`、用户级 hooks（`on_session_start`/`on_session_end`/`pre_bash`/`post_bash`/`post_turn`）、`progress_updates` 提示词与静默提醒、`--json` `schema: 1` 事件流 |
@@ -232,15 +246,15 @@ SHELLLOOM_SESSION=/freehand shellloom
 | ChatGPT OAuth / Google Vertex / GitHub Copilot 登录 | 未实现 | 仅支持 API key；`auth: "chatgpt"` / `"google"` / `copilot` 不工作；`login` 只保存 API key |
 | Web UI / 桌面 Electron 应用 | 未实现 | 无 `web` 命令、无浏览器界面、无图片展示 Markdown 约定 |
 | ACP、MCP 客户端 | 未实现 | `acp` / `mcp` 子命令返回未实现提示；不向上下文注入 MCP 服务器说明 |
-| worktree、冲突检查 | 未实现 | 逐轮文件快照、`/undo` 与 `/rewind` 已实现（会话私有 git 仓库）；`--worktree`、多人同时修改的冲突检测仍未实现 |
+| worktree、冲突检查 | 部分 | `--worktree[=BRANCH]`、会话 `project`/`worktree` 元数据、`worktree merge`/`remove` 与 `/worktree` 已实现（合并冲突自动 abort）；Web 工作台分支选择器与 `/undo` 对多人同时修改工作目录的冲突检测未实现 |
 | 模型目录自动同步 | 部分 | `models --sync` 可手动拉取 models.dev 目录到 `models.json`（含价格、上下文/输出上限与 effort 元数据）；后台每日自动同步与 `update` 未实现 |
-| 多连接 profiles、服务预设的 `{region}` 等占位符 | 未实现 | 单一当前配置；`gateway.model_providers` 按模型路由已实现，但连接 profile UI/切换与区域占位符预设未实现 |
+| 连接 profile UI、服务预设的 `{region}` 等占位符 | 部分 | 命名连接 profiles（`profiles`/`active_profile`、`--profile`、`/profile list|NAME|save`）已实现；图形化连接管理 UI 与区域占位符预设未实现 |
 | Prompt 缓存细节 | 部分 | Responses 在非 DeepSeek 兼容模式发送 `prompt_cache_key` 与 `session_id`；Anthropic 支持 `cache_control`/最近消息断点与长命令 `cache_keepalive`（`max_tokens: 0` 刷新）；尚未实现 WebSocket 传输与 Responses 高级缓存前缀处理 |
 | WebSocket 传输、steer 中途插话 | 未实现 | 仅 HTTP SSE |
 | 交互输入图片（剪贴板二进制粘贴） | 部分 | 输入框中写/粘贴本地图片路径（支持引号、反斜杠转义与拖入路径）会自动冻结到 `image-blobs/` 并按 `image_max_bytes` 校验；`Ctrl-V` 通过系统工具（macOS `pngpaste`/`osascript`、Linux `wl-paste`/`xclip`）读取剪贴板图片，缺少工具时会提示 |
 | 异步提问与后续问题建议 `next_question` | 部分未实现 | 交互终端同步回答 `request_user_input`；后台异步 pending/多窗口与 Web/桌面的 `next_question` 建议未实现 |
 | `reasoning_effort: "persistent"`、Responses timing 条目 | 未实现 | 会回退为 `high`；不发送 clock 工具 |
-| `print` 的 `--worktree` 等 | 未实现 | 无 worktree 管理；结构化事件流已通过 `--json` 提供 |
+| `print` 的其余上游选项 | 部分 | `--worktree[=BRANCH]` 与 `--json` 结构化事件流已实现；上游 print 的其他专属选项未逐项对齐 |
 | 原生 Windows | 未实现 | 仅 macOS / Linux |
 | transcript 图片“查看”编辑的专用 journal 字段 | 简化 | 会采纳图片追加，但不会额外统计 `viewed_images` |
 
@@ -254,15 +268,15 @@ SHELLLOOM_SESSION=/freehand shellloom
 src/
   cli/          main.c              CLI 与子命令（login/status/sessions/doctor/运行模式）
   ui/           repl.c lineedit.c   交互式终端界面、斜杠命令、流式展示、raw-mode 行编辑器
-  runtime/      agent.c session.c events.c snapshot.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出；JSON 事件流；逐轮文件快照与 /undo
+  runtime/      agent.c session.c events.c snapshot.c worktree.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出；JSON 事件流；逐轮文件快照与 /undo；链接 git worktree 创建/合并/移除
   provider/     provider.c         Responses / Anthropic / Chat 的请求构造、SSE/JSON 解析与转换
-  config/       config.c auth.c    会话配置、全局设置、信任、价格/窗口查询；auth.json 密钥存储与隐藏输入
+  config/       config.c auth.c    会话配置、全局设置、信任、连接 profiles、价格/窗口/effort 元数据；auth.json 密钥存储与隐藏输入
   core/         util.c json.c sha256.c http.c   动态字符串与文件/路径工具、JSON DOM、SHA-256、libcurl POST/流式回调/取消
   generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置与 _doc、价格/窗口表（生成自上游）
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   120 项单元检查
-  run_tests.sh  591 项端到端检查
+  run_tests.sh  665 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -280,7 +294,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；591 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 590 项；无 `git` 时跳过 `/undo` 与 `/rewind` 用例）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；665 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 664 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
@@ -290,6 +304,7 @@ make test
 - `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）、Anthropic adaptive thinking/effort 与 cache_control 请求字段、gateway 模型路由与账号配置、`skills`/`stats`/`gc` 子命令、`models` 内置目录/目录同步与 `check` 自检、Anthropic 长命令 `cache_keepalive`；
 - DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、流式/非流式纯文本 reasoning 与 `response.reasoning_text.delta` 往返）、`parallel_tool_calls` 跨协议配置、模型别名价格/上下文窗口查询；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
+- 连接 profiles（`active_profile`、`--profile`、`/profile list|NAME|save`）、逐轮文件快照与 `/undo`/`/rewind`、Git worktree 会话（`--worktree` 创建/错误/自动分支名、`worktree merge`/`remove`、冲突自动 abort、`/worktree`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。
 
 `.github/workflows/ci.yml` 会在 push / pull request 时运行 `make test` 与 `make tutorial-check`。教程中的两个离线示例也可以通过 `make tutorial-check` 运行；测试分层、假模型服务场景与扩展方法见 [docs/testing.md](docs/testing.md) 与教程第 8 章。

@@ -27,11 +27,11 @@
 |---|---|
 | 没有沙箱 | 见上文；自行用容器/虚拟机隔离 |
 | 压缩默认关闭 | 可用 `compaction.enabled` 开启滚动摘要；关闭时在窗口边缘或 overflow 时只做一次兜底摘要，仍不够则以 `context_full` 结束 |
-| 无文件快照、逐轮撤销、worktree | 用 Git 管理你的工作区；模型的改动没有内置撤销 |
+| 文件快照、撤销与 worktree 为简化实现 | 每回合快照保存在会话私有 `.state/snapshots.git`，`/undo`/`/rewind` 不检测外部并发编辑（覆盖式恢复）；`--worktree` 需要系统 `git`，不提供 Web 分支选择器，合并冲突会自动 abort |
 | 仅 API key 认证 | ChatGPT OAuth、Google Vertex、GitHub Copilot 登录未实现 |
 | 无 Web UI / ACP / MCP 客户端 | 相关子命令会提示未实现 |
 | 仅 HTTP SSE（可关流式用 JSON） | 无 WebSocket 传输 |
-| 交互输入图片未实现 | 可手工在 transcript 中加入 `input_image`（data URL）条目 |
+| 交互输入图片依赖路径或系统剪贴板工具 | 输入或粘贴本地图片路径会自动冻结为附件；`Ctrl-V` 需要 macOS 的 `pngpaste`/`osascript` 或 Linux 的 `wl-paste`/`xclip`，也可手工在 transcript 中加入 `input_image` 条目 |
 | 原生 Windows 不支持 | 需要 macOS 或 Linux |
 | transcript 为规范 Responses 格式 | 上游 FreeHand 的会话目录不能直接读取 |
 | `unbounded_connection_retries` 已解析但当前未生效 | 连接重试仍受 `request_max_retries` / `stream_max_retries` 限制 |
@@ -92,7 +92,7 @@ shellloom status
 
 ### `No earlier session in this directory to resume.` / `sessions` 列表为空
 
-会话是按创建时的真实工作目录匹配的，且受 `SHELLLOOM_HOME` 影响。用 `shellloom sessions --all` 查看全部会话及其 `cwd`；确认你用的 `SHELLLOOM_HOME` 与创建会话时一致。`-c` 在无界面模式下找最近任意会话，在交互模式下只找最近的交互会话。
+会话是按创建时的真实工作目录（worktree 会话则按 `project` 原项目目录）匹配的，且受 `SHELLLOOM_HOME` 影响。用 `shellloom sessions --all` 查看全部会话及其 `cwd`；确认你用的 `SHELLLOOM_HOME` 与创建会话时一致。`-c` 在无界面模式下找最近任意会话，在交互模式下只找最近的交互会话。
 
 ### 429 / 5xx 没有重试或一直失败
 

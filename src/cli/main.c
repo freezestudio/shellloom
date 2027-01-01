@@ -11,6 +11,7 @@
 #include "session.h"
 #include "sha256.h"
 #include "util.h"
+#include "worktree.h"
 
 #include <curl/curl.h>
 #include <dirent.h>
@@ -78,6 +79,7 @@ static void print_help(FILE *f) {
         "  shellloom -p - < task.txt         read the task from standard input\n"
         "  shellloom --resume [ID]           resume a session by ID prefix (latest when omitted)\n"
         "  shellloom --fork                  continue in a copy of the selected session\n"
+        "  shellloom --worktree[=BRANCH]     start a new session in a linked git worktree\n"
         "\n"
         "Options:\n"
         "  --model NAME        model sent to the API\n"
@@ -85,6 +87,8 @@ static void print_help(FILE *f) {
         "  --provider NAME     openai-responses | anthropic | openai-chat (new sessions only)\n"
         "  --api-base URL      API base address (new sessions only)\n"
         "  --api-key-env VAR   environment variable holding the API key (new sessions only)\n"
+        "  --profile NAME      use a named connection profile from ~/.shellloom/config.json\n"
+        "  --worktree[=BRANCH] new sessions only: create a linked git worktree on a new branch\n"
         "  --json              headless only: emit JSON Lines events on stdout\n"
         "  -h, --help          show this help\n"
         "  --version           show version\n"
@@ -97,6 +101,8 @@ static void print_help(FILE *f) {
         "  sessions show ID              show one session's details and counters\n"
         "  sessions export ID [--html] [-o FILE]   export a session\n"
         "  sessions delete ID            move a session to the trash under ~/.shellloom\n"
+        "  worktree merge [ID]           merge a session's worktree branch into the main folder\n"
+        "  worktree remove [ID] [--force]  remove a session's linked worktree (keeps its branch)\n"
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
         "  trace [ID] [--request N] [-o FILE]      show or dump recorded model requests\n"
         "  trace [ID] --verify                    verify stored request bodies against hashes\n"
@@ -333,6 +339,46 @@ static char *resolve_session_arg(const char *id) {
     return session_resolve(id, &matches);
 }
 
+static int cmd_worktree(int argc, char **argv) {
+    if (argc < 1 || (strcmp(argv[0], "merge") != 0 && strcmp(argv[0], "remove") != 0)) {
+        fprintf(stderr, "Usage: shellloom worktree merge [ID]\n"
+                        "       shellloom worktree remove [ID] [--force]\n");
+        return 1;
+    }
+    int merge = strcmp(argv[0], "merge") == 0;
+    int force = 0;
+    const char *id = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!merge && strcmp(argv[i], "--force") == 0) force = 1;
+        else if (!id) id = argv[i];
+        else {
+            fprintf(stderr, "worktree %s: unexpected argument %s\n", argv[0], argv[i]);
+            return 1;
+        }
+    }
+    char *dir = resolve_session_arg(id);
+    if (!dir) {
+        fprintf(stderr, "No single session matches %s (see `shellloom sessions --all`).\n", id ? id : "latest");
+        return 1;
+    }
+    SessionInfo info;
+    session_read_info(dir, &info);
+    if (!info.worktree_branch || !*info.worktree_branch) {
+        fprintf(stderr, "Session %s was not started in a linked worktree.\n", path_basename(dir));
+        session_info_free(&info);
+        free(dir);
+        return 1;
+    }
+    char *msg = NULL;
+    int rc = merge ? worktree_merge(info.cwd, &msg) : worktree_remove(info.cwd, force, &msg);
+    if (rc == 0) printf("%s\n", msg ? msg : (merge ? "Merged." : "Removed."));
+    else fprintf(stderr, "%s\n", msg ? msg : (merge ? "Could not merge worktree." : "Could not remove worktree."));
+    free(msg);
+    session_info_free(&info);
+    free(dir);
+    return rc == 0 ? 0 : 1;
+}
+
 static int cmd_sessions(int argc, char **argv) {
     if (argc > 0 && strcmp(argv[0], "show") == 0) {
         if (argc < 2) { fprintf(stderr, "Usage: shellloom sessions show ID\n"); return 1; }
@@ -356,6 +402,11 @@ static int cmd_sessions(int argc, char **argv) {
         printf("id: %s\n", info.id && *info.id ? info.id : path_basename(dir));
         printf("directory: %s\n", dir);
         printf("cwd: %s\n", info.cwd ? info.cwd : "");
+        if (info.worktree_branch && *info.worktree_branch) {
+            printf("project: %s\n", info.project ? info.project : "");
+            printf("worktree: %s\n", info.worktree_branch);
+            printf("worktree_base: %s\n", info.worktree_base ? info.worktree_base : "");
+        }
         printf("created: %s\n", info.created ? info.created : "");
         printf("mode: %s\n", info.interactive ? "interactive" : "headless");
         printf("title: %s\n", title);
@@ -443,13 +494,20 @@ static int cmd_sessions(int argc, char **argv) {
         if (session_read_info(all_dirs[i], &info) != 0) { session_info_free(&info); continue; }
         char target[PATH_MAX];
         const char *tcwd = realpath(info.cwd, target) ? target : info.cwd;
-        if (!all && strcmp(tcwd, want) != 0) { session_info_free(&info); continue; }
+        char ptarget[PATH_MAX];
+        const char *tproj = info.project && *info.project
+                                ? (realpath(info.project, ptarget) ? ptarget : info.project)
+                                : tcwd;
+        if (!all && strcmp(tcwd, want) != 0 && strcmp(tproj, want) != 0) { session_info_free(&info); continue; }
         char *title = session_title_of(all_dirs[i], &info);
         char created[20] = "";
         if (info.created && strlen(info.created) >= 19) memcpy(created, info.created, 19);
         printf("%-26s %-8s %-19s %s\n", info.id ? info.id : path_basename(all_dirs[i]), info.interactive ? "tty" : "print",
                created, title);
         if (all) printf("    cwd: %s\n", info.cwd);
+        if (info.worktree_branch && *info.worktree_branch)
+            printf("    worktree: %s (project %s)\n", info.worktree_branch,
+                   info.project ? info.project : "");
         free(title);
         session_info_free(&info);
         shown++;
@@ -1081,6 +1139,37 @@ static int ask_trust(const char *cwd) {
     return yes;
 }
 
+/* 新会话：把 CLI --profile 或 settings.active_profile 合并进 settings 副本。 */
+static int apply_profile_settings(Json *settings, const char *cli_profile) {
+    const char *name = (cli_profile && *cli_profile) ? cli_profile : j_get_str(settings, "active_profile");
+    if (!name || !*name) return 0;
+    char *err = NULL;
+    if (config_profile_merge_settings(settings, name, &err) != 0) {
+        if (cli_profile && *cli_profile) {
+            fprintf(stderr, "%s\n", err ? err : "Unknown profile.");
+            free(err);
+            return -1;
+        }
+        fprintf(stderr, "shellloom: warning: %s\n", err ? err : "active profile not found");
+    }
+    free(err);
+    return 0;
+}
+
+/* 续跑会话：把 CLI --profile 应用到已有 Agent。 */
+static int apply_profile_agent(Agent *a, const char *profile) {
+    if (!profile || !*profile) return 0;
+    char *err = NULL;
+    if (config_apply_profile(&a->cfg, profile, &err) != 0) {
+        fprintf(stderr, "%s\n", err ? err : "Unknown profile.");
+        free(err);
+        return -1;
+    }
+    agent_reload_prompt(a);
+    agent_save_config(a);
+    return 0;
+}
+
 static void apply_overrides_agent(Agent *a, const Json *ov) {
     int changed = 0;
     const char *m = j_get_str(ov, "model");
@@ -1112,7 +1201,51 @@ static int headless_fail_code(int json_mode, const char *message, int code, cons
     return code;
 }
 
-static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, int json_mode) {
+/* 新会话：如果请求了 --worktree，创建链接工作树并更新 cfgjson、config.json 与 session.json。
+ * worktree_req 为 NULL 表示不使用 worktree；"" 表示自动生成分支名；其他为分支名。
+ * 成功返回 0，workdir_out/branch_out 可为 NULL；失败返回 -1 并写 err_out。 */
+static int session_apply_worktree(Json *cfgjson, const char *session_dir, const char *project_cwd,
+                                  const char *worktree_req, char **workdir_out, char **branch_out,
+                                  char **err_out) {
+    if (workdir_out) *workdir_out = xstrdup(project_cwd);
+    if (branch_out) *branch_out = NULL;
+    if (err_out) *err_out = NULL;
+    if (!worktree_req) return 0;
+    const char *branch_in = *worktree_req ? worktree_req : NULL;
+    char *branch = NULL, *root = NULL, *base = NULL, *err = NULL;
+    char *path = worktree_create(project_cwd, branch_in, &branch, &root, &base, &err);
+    free(root);
+    if (!path) {
+        if (err_out) *err_out = err ? err : xstrdup("Could not create worktree.");
+        else free(err);
+        return -1;
+    }
+    j_obj_set_str(cfgjson, "workdir", path);
+    char *cfg_path = path_join(session_dir, "config.json");
+    int wrc = config_write_json(cfg_path, cfgjson);
+    free(cfg_path);
+    int src = wrc == 0 ? session_set_worktree(session_dir, project_cwd, path, branch, base) : -1;
+    if (wrc != 0 || src != 0) {
+        char *msg = NULL;
+        worktree_remove(path, 1, &msg);
+        free(msg);
+        if (err_out) *err_out = xstrdup("Could not save worktree metadata for the session.");
+        free(path); free(branch); free(base);
+        return -1;
+    }
+    if (workdir_out) {
+        free(*workdir_out);
+        *workdir_out = xstrdup(path);
+    }
+    if (branch_out) *branch_out = branch;
+    else free(branch);
+    free(base);
+    free(path);
+    return 0;
+}
+
+static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, int json_mode,
+                            const char *worktree_req) {
     if (!task || !*task) {
         return headless_fail_code(json_mode, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.", 1, "empty_task");
     }
@@ -1133,6 +1266,17 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
         free(dir);
         return rc;
     }
+    char *workdir = NULL, *wt_branch = NULL, *wt_err = NULL;
+    if (session_apply_worktree(cfgjson, dir, cwd, worktree_req, &workdir, &wt_branch, &wt_err) != 0) {
+        int rc = headless_fail_code(json_mode, wt_err ? wt_err : "Could not create worktree.", 1, "worktree");
+        free(wt_err); free(workdir); free(wt_branch);
+        rm_rf(dir);
+        free(dir);
+        return rc;
+    }
+    if (wt_branch && !json_mode)
+        fprintf(stderr, "Worktree: %s (branch %s)\n", workdir ? workdir : "", wt_branch);
+    const char *session_cwd = workdir ? workdir : cwd;
     int tr = settings_trust(cwd);
     int trusted = tr == 1;
     if (!trusted) {
@@ -1145,14 +1289,16 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
                             "run `shellloom` here once and trust the folder.\n");
         }
     }
-    char *expanded = session_expand_command(cwd, task, trusted);
+    char *expanded = session_expand_command(session_cwd, task, trusted);
     const char *final_task = expanded ? expanded : task;
-    char *context = session_context_block(cwd, trusted);
+    char *context = session_context_block(session_cwd, trusted);
     char *taskmd = xasprintf("%s%s\n", context, final_task);
     char *tpath = path_join(dir, "task.md");
     write_file_atomic(tpath, taskmd, strlen(taskmd), 0644);
     free(tpath); free(taskmd); free(context);
     free(expanded);
+    free(workdir);
+    free(wt_branch);
     Agent *a = agent_new(dir, 0);
     EventStream *events = json_mode ? events_attach(a) : NULL;
     char *status = NULL, *summary = NULL;
@@ -1171,13 +1317,19 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
 }
 
 static int run_interactive(const char *cwd, const char *session_dir, Json *cfgjson, const Json *overrides,
-                           const char *initial_message, int new_session) {
+                           const char *profile, const char *initial_message, int new_session,
+                           const char *worktree_req) {
     char *dir = NULL;
     Agent *a = NULL;
     if (session_dir) {
         dir = xstrdup(session_dir);
         a = agent_new(dir, 1);
         agent_start(a);
+        if (apply_profile_agent(a, profile) != 0) {
+            agent_free(a);
+            free(dir);
+            return 2;
+        }
         apply_overrides_agent(a, overrides);
     } else {
         int trusted = ask_trust(cwd);
@@ -1224,6 +1376,18 @@ static int run_interactive(const char *cwd, const char *session_dir, Json *cfgjs
             fprintf(stderr, "Could not create a session directory.\n");
             return 1;
         }
+        char *workdir = NULL, *wt_branch = NULL, *wt_err = NULL;
+        if (session_apply_worktree(cfgjson, dir, cwd, worktree_req, &workdir, &wt_branch, &wt_err) != 0) {
+            fprintf(stderr, "%s\n", wt_err ? wt_err : "Could not create worktree.");
+            free(wt_err); free(workdir); free(wt_branch);
+            rm_rf(dir);
+            free(dir);
+            return 1;
+        }
+        if (wt_branch && !is_tty(stdout))
+            fprintf(stderr, "Worktree: %s (branch %s)\n", workdir ? workdir : "", wt_branch);
+        free(workdir);
+        free(wt_branch);
         a = agent_new(dir, 1);
         agent_start(a);
     }
@@ -1252,6 +1416,7 @@ int main(int argc, char **argv) {
         if (strcmp(cmd, "logout") == 0) return cmd_logout(argc - 2, argv + 2);
         if (strcmp(cmd, "status") == 0) return cmd_status();
         if (strcmp(cmd, "sessions") == 0) return cmd_sessions(argc - 2, argv + 2);
+        if (strcmp(cmd, "worktree") == 0) return cmd_worktree(argc - 2, argv + 2);
         if (strcmp(cmd, "export") == 0) {
             char **nargv = xmalloc((size_t)(argc + 2) * sizeof(char *));
             nargv[0] = (char *)"export";
@@ -1276,9 +1441,11 @@ int main(int argc, char **argv) {
     int start = 1;
     if (argc >= 2 && strcmp(argv[1], "run") == 0) start = 2;
 
-    int has_print = 0, cont = 0, fork_flag = 0, has_resume = 0, json_mode = 0;
+    int has_print = 0, cont = 0, fork_flag = 0, has_resume = 0, json_mode = 0, worktree_flag = 0;
     const char *print_task = NULL;
     const char *resume_id = NULL;
+    const char *profile_arg = NULL;
+    const char *worktree_branch = NULL;
     Json *ov = overrides_new();
     char **pos = xcalloc((size_t)(argc + 1), sizeof(char *));
     int npos = 0;
@@ -1306,6 +1473,20 @@ int main(int argc, char **argv) {
             fork_flag = 1;
         } else if (strcmp(arg, "--json") == 0) {
             json_mode = 1;
+        } else if (strcmp(arg, "--profile") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "--profile needs a name\n"); return 2; }
+            profile_arg = argv[++i];
+        } else if (starts_with(arg, "--profile=")) {
+            profile_arg = arg + 10;
+        } else if (strcmp(arg, "--worktree") == 0) {
+            worktree_flag = 1;
+        } else if (starts_with(arg, "--worktree=")) {
+            worktree_flag = 1;
+            worktree_branch = arg + 11;
+            if (!*worktree_branch) {
+                fprintf(stderr, "--worktree= needs a branch name (use --worktree for an automatic one)\n");
+                return 2;
+            }
         } else if (strcmp(arg, "--model") == 0 || strcmp(arg, "--effort") == 0 || strcmp(arg, "--provider") == 0 ||
                    strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); return 2; }
@@ -1332,8 +1513,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Unknown provider %s; choose openai-responses, anthropic or openai-chat.\n", prov_override);
         return 2;
     }
+    if (worktree_flag && (has_resume || cont || fork_flag)) {
+        fprintf(stderr, "--worktree creates a new session and cannot be combined with --resume, --continue or --fork.\n");
+        return 2;
+    }
+    const char *wt_req = worktree_flag ? (worktree_branch ? worktree_branch : "") : NULL;
     const char *env_session = getenv("SHELLLOOM_SESSION");
-    int container_mode = !has_print && !cont && !has_resume && npos == 0 && env_session && *env_session;
+    int container_mode = !has_print && !cont && !has_resume && !worktree_flag && npos == 0 &&
+                         env_session && *env_session;
     if (json_mode && !has_print && !container_mode) {
         fprintf(stderr, "--json is only supported in headless mode (with -p, or with SHELLLOOM_SESSION).\n");
         return 2;
@@ -1440,6 +1627,12 @@ int main(int argc, char **argv) {
             Agent *a = agent_new(selected, 0);
             EventStream *events = json_mode ? events_attach(a) : NULL;
             agent_start(a);
+            if (apply_profile_agent(a, profile_arg) != 0) {
+                if (events) events_free(events);
+                agent_free(a);
+                free(selected); free(headless_task); free(cwd); j_free(ov); free(pos);
+                return 2;
+            }
             apply_overrides_agent(a, ov);
             int trusted = settings_trust(cwd) == 1;
             Json *pi = j_get(a->cfg.raw, "project_instructions");
@@ -1464,6 +1657,10 @@ int main(int argc, char **argv) {
             return rc;
         }
         Json *settings = settings_read();
+        if (apply_profile_settings(settings, profile_arg) != 0) {
+            j_free(settings); free(headless_task); free(cwd); j_free(ov); free(pos);
+            return 2;
+        }
         Json *cfgjson = config_new_session_json(cwd, 0, settings, ov);
         if (!j_get_str(cfgjson, "model")) {
             const char *msg = "A chat-completions session needs a model: pass --model NAME (for example "
@@ -1472,7 +1669,7 @@ int main(int argc, char **argv) {
             j_free(cfgjson); j_free(settings); free(headless_task); free(cwd); j_free(ov); free(pos);
             return 1;
         }
-        int rc = run_headless_new(cwd, cfgjson, headless_task, json_mode);
+        int rc = run_headless_new(cwd, cfgjson, headless_task, json_mode, wt_req);
         j_free(cfgjson); j_free(settings);
         free(headless_task); free(cwd); j_free(ov); free(pos);
         return rc;
@@ -1483,13 +1680,17 @@ int main(int argc, char **argv) {
     char *initial = npos > 0 ? join_positionals(pos, npos) : NULL;
     if (selected) {
         if (initial) {
-            int rc = run_interactive(cwd, selected, NULL, ov, initial, 0);
+            int rc = run_interactive(cwd, selected, NULL, ov, profile_arg, initial, 0, NULL);
             free(initial); free(selected); free(cwd); j_free(ov); j_free(settings); free(pos);
             return rc;
         }
-        int rc = run_interactive(cwd, selected, NULL, ov, NULL, 0);
+        int rc = run_interactive(cwd, selected, NULL, ov, profile_arg, NULL, 0, NULL);
         free(selected); free(cwd); j_free(ov); j_free(settings); free(pos);
         return rc;
+    }
+    if (apply_profile_settings(settings, profile_arg) != 0) {
+        free(initial); free(cwd); j_free(ov); j_free(settings); free(pos);
+        return 2;
     }
     Json *cfgjson = config_new_session_json(cwd, 1, settings, ov);
     if (!j_get_str(cfgjson, "model")) {
@@ -1498,7 +1699,7 @@ int main(int argc, char **argv) {
         j_free(cfgjson); j_free(settings); free(initial); free(cwd); j_free(ov); free(pos);
         return 1;
     }
-    int rc = run_interactive(cwd, NULL, cfgjson, ov, initial, 1);
+    int rc = run_interactive(cwd, NULL, cfgjson, ov, profile_arg, initial, 1, wt_req);
     j_free(cfgjson); j_free(settings);
     free(initial); free(cwd); j_free(ov); free(pos);
     return rc;

@@ -36,14 +36,15 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
-| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面（含用户命令/技能展开）、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`（`merge`/`remove`）`/export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面（含用户命令/技能展开）、交互、`-c`/`--resume`/`--fork`、`--worktree[=BRANCH]`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
 | TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、`!command`/`!!command`、用户命令与内联技能展开、Tab 补全、bracketed paste、输入图片路径识别与 `Ctrl-V` 剪贴板图片、流式输出、Ctrl-C；raw-mode 行编辑、补全/粘贴回调与历史 |
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、带图片的用户消息提交、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
-| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、用户/项目命令与内联技能展开、补全命令名枚举、Markdown/HTML 导出 |
+| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能）、用户/项目命令与内联技能展开、补全命令名枚举、Markdown/HTML 导出 |
 | 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合检查点索引 `snapshots.json`（记录 transcript 条目数）；`/undo` 恢复最近一回合增/改/删的文件，`/rewind` 同时裁剪 transcript 回退对话（依赖系统 git，`snapshots: false` 可关闭） |
+| Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支（自动或指定分支名）、校验已有分支/无提交仓库、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage、`input_transformations`；错误分类；请求/响应 call trace |
-| 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询、gateway 模型到协议/地址/key 的路由；`models.json` 目录缓存（价格/窗口/effort 元数据）、`model_defaults`/`model_options` 应用与 effort 拟合 |
+| 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询、gateway 模型到协议/地址/key 的路由；`models.json` 目录缓存（价格/窗口/effort 元数据）、`model_defaults`/`model_options` 应用与 effort 拟合；命名连接 profiles 的合并/切换/保存 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
 | 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
 | 生成物 | `src/generated/*` | 内置系统提示词、默认配置及 `_doc`、模型价格与上下文窗口表 |
@@ -126,4 +127,4 @@ main()
 
 ## 10. 已知边界
 
-ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力（ChatGPT OAuth、Web UI/ACP/MCP、快照/undo、worktree 等）在本实现中未实现或简化，完整对照见根 [README.md](../README.md)。
+ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力（ChatGPT OAuth、Web UI/ACP/MCP 等）在本实现中未实现或简化；文件快照、`/undo`/`/rewind` 与 `--worktree` 已实现 CLI 版本，完整对照见根 [README.md](../README.md)。
