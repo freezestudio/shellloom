@@ -107,9 +107,11 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 - `messages`：规范条目转成用户/助手消息；工具调用变成 `tool_use` 块，工具结果变成 `tool_result` 块，图片变成 Anthropic 的 image block；
 - `tools`：用 `input_schema` 包装参数；
 - `parallel_tool_calls`：配置为 `false` 时发送 `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}`；默认 `true` 时省略；
+- `cache_control`：顶层发送 `{"type":"ephemeral"}`（工具自动缓存），并在最近最多 3 条 user/assistant 消息的最后一个内容块上加显式断点；工具带 `eager_input_streaming: true`；
+- thinking/effort：非旧模型（如 Claude Opus 5.5 / Sonnet 5 / Haiku 5.5）发送 `thinking: {"type":"adaptive"}`（有 `reasoning_summary` 时加 `display: "summarized"`）与 `output_config: {"effort": <reasoning_effort>}`；`effort: none/off` 发送 `thinking: {"type":"disabled"}`，`persistent` 回退为 `high`；旧 4.x 模型不发送 adaptive thinking/output_config；
 - `stream`：默认 true。
 
-> 本实现**不会**把 `reasoning_effort` 发送给 Anthropic，也不会主动发送 `thinking` 配置；它只负责把模型返回的 thinking / redacted_thinking 块保存在规范条目的 `anthropic_thinking` 字段里，并在后续请求中回传。
+模型返回的 thinking / redacted_thinking 块保存在规范条目的 `anthropic_thinking` 字段里，并在后续请求中回传。长命令运行期间自动刷新 Anthropic prompt cache（`cache_keepalive_s`）尚未实现。
 
 响应解析（`anth_sse_event` / `anth_consume`）：
 

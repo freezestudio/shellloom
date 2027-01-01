@@ -18,7 +18,7 @@
 
 ```bash
 make              # 构建 ./shellloom
-make test         # 104 项单元检查 + 448 项端到端检查（使用假模型服务）
+make test         # 104 项单元检查 + 452 项端到端检查（使用假模型服务）
 make tutorial-check   # 运行教程里的两个离线示例
 ```
 

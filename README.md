@@ -204,7 +204,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 上下文压缩 | 可选滚动摘要 `compaction`（阈值、reserve、keep_recent、model_overrides）；关闭时在窗口边缘或 overflow 错误时做一次兜底摘要，原始 transcript 归档到 `log/outputs/compaction-*.json` |
 | 计量 | 53 个模型价格 + 长上下文阶梯价、`pricing_per_token` 覆盖、缓存读/写 token、推理 token、provider 上报费用、状态行格式化 |
 | 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
-| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Anthropic thinking/signature 往返；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
+| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Anthropic adaptive thinking/`output_config.effort`/signature 往返/`cache_control` 与最近消息断点；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
 | 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
 | 调用追踪 | `~/.shellloom/trace/<id>/` 保存每个请求/响应体与哈希、上下文编辑记录；`trace [ID] [--request N] [-o FILE] [--verify]` |
 | 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
@@ -224,7 +224,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 文件快照、逐轮撤销、worktree | 未实现 | 无快照 git 仓库、无 `/undo`、无 worktree 管理 |
 | 模型目录同步、模型元数据 effort 表 | 未实现 | 只用内置价格/上下文窗口表；`models`、`check`、`stats`、`gc`、`update`、`skills` 未实现 |
 | 网关按模型路由、服务预设的 `{region}` 等占位符 | 未实现 | `gateway` 字段会写入配置但不参与路由；需要显式 `--provider/--api-base/--model` |
-| Prompt 缓存控制、缓存保活、Anthropic cache breakpoints | 未实现 | 不发送 `cache_control`；不调用 `cache_keepalive`；Responses 在非 DeepSeek 兼容模式仍发送 `prompt_cache_key` 与 `session_id` |
+| Prompt 缓存保活 `cache_keepalive` | 部分 | Anthropic 已发送 `cache_control` 与最近消息断点；长命令期间尚不主动发送 `max_tokens: 0` 刷新缓存；Responses 在非 DeepSeek 兼容模式仍发送 `prompt_cache_key` 与 `session_id` |
 | WebSocket 传输、steer 中途插话 | 未实现 | 仅 HTTP SSE |
 | 交互输入图片（粘贴/拖入/文件名识别） | 未实现 | 可通过编辑 `transcript.json` 插入 `input_image`（本地路径或 data URL）；本地路径会冻结到 `image-blobs/` 并按 `image_max_bytes` 校验，但终端不做自动捕获 |
 | 异步提问与后续问题建议 `next_question` | 部分未实现 | 交互终端同步回答 `request_user_input`；后台异步 pending/多窗口与 Web/桌面的 `next_question` 建议未实现 |
@@ -254,7 +254,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   104 项单元检查
-  run_tests.sh  448 项端到端检查
+  run_tests.sh  452 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -272,14 +272,14 @@ tutorials/
 make test
 ```
 
-当前基线：**104 项单元检查全部通过；448 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 447 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**104 项单元检查全部通过；452 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 451 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
 - 项目信任与 `AGENTS.md` 加载、容器式会话目录（含缺失目录/文件快速失败）、非流式 JSON、`--json` `schema: 1` 事件流（会话/模型调用/文本/推理/工具/用量/重试/结果、`error_code`、续跑/分叉、stderr 干净）、UTF-8 安全截断与会话标题、`/model` journal 字段、`login/status/doctor/logout`；
-- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）；
+- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）、Anthropic adaptive thinking/effort 与 cache_control 请求字段；
 - DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、流式/非流式纯文本 reasoning 与 `response.reasoning_text.delta` 往返）、`parallel_tool_calls` 跨协议配置、模型别名价格/上下文窗口查询；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。

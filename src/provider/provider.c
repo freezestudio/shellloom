@@ -2453,6 +2453,7 @@ static Json *anth_tools_wire(const Json *tools) {
         if (j_get_str(t, "description")) j_obj_set_str(w, "description", j_get_str(t, "description"));
         Json *params = j_get(t, "parameters");
         j_obj_set(w, "input_schema", params ? j_dup(params) : j_obj());
+        j_obj_set_bool(w, "eager_input_streaming", 1);
         j_arr_push(out, w);
     }
     return out;
@@ -2466,16 +2467,69 @@ static int anth_old_model(const char *model) {
     return 0;
 }
 
+static void anth_mark_cache_points(Json *msgs) {
+    int marked = 0;
+    size_t n = j_len(msgs);
+    if (n < 2) return;
+    /* 最后一个消息由顶层 automatic breakpoint 覆盖；在前面的最近消息上放最多 3 个显式断点。 */
+    for (size_t i = n - 1; i > 0 && marked < 3; i--) {
+        Json *m = j_arr_get(msgs, i - 1);
+        if (!m || m->type != J_OBJ) continue;
+        const char *role = j_get_str(m, "role");
+        if (!role || (strcmp(role, "user") != 0 && strcmp(role, "assistant") != 0)) continue;
+        Json *content = j_get(m, "content");
+        if (!content || content->type != J_ARR || j_len(content) == 0) continue;
+        Json *last = j_arr_get(content, j_len(content) - 1);
+        if (!last || last->type != J_OBJ) continue;
+        const char *lt = j_get_str(last, "type");
+        if (lt && (strcmp(lt, "thinking") == 0 || strcmp(lt, "redacted_thinking") == 0)) continue;
+        if (lt && strcmp(lt, "text") == 0) {
+            const char *txt = j_get_str(last, "text");
+            if (!txt || !*txt) continue;
+        }
+        if (j_get(last, "cache_control")) continue;
+        Json *cc = j_obj();
+        j_obj_set_str(cc, "type", "ephemeral");
+        j_obj_set(last, "cache_control", cc);
+        marked++;
+    }
+}
+
 static Json *anth_build_body(const Config *cfg, const char *prompt, const Json *items, const Json *tools, int streaming) {
     Json *body = j_obj();
     char *model = deployment_name(cfg->model, cfg->accounts);
     j_obj_set_str(body, "model", model);
     free(model);
-    long max_tokens = cfg->max_output_tokens > 0 ? cfg->max_output_tokens : (anth_old_model(cfg->model) ? 64000 : 128000);
+    int old_model = anth_old_model(cfg->model);
+    long max_tokens = cfg->max_output_tokens > 0 ? cfg->max_output_tokens : (old_model ? 64000 : 128000);
     j_obj_set_num(body, "max_tokens", (double)max_tokens);
     j_obj_set_str(body, "system", prompt ? prompt : "");
-    j_obj_set(body, "messages", anth_messages_from_canonical(items));
+    Json *msgs = anth_messages_from_canonical(items);
+    anth_mark_cache_points(msgs);
+    j_obj_set(body, "messages", msgs);
     j_obj_set(body, "tools", anth_tools_wire(tools));
+    Json *top_cc = j_obj();
+    j_obj_set_str(top_cc, "type", "ephemeral");
+    j_obj_set(body, "cache_control", top_cc);
+    const char *effort = cfg->reasoning_effort ? cfg->reasoning_effort : "medium";
+    if (strcmp(effort, "persistent") == 0) effort = "high";
+    if (!old_model) {
+        int off = strcmp(effort, "none") == 0 || strcmp(effort, "off") == 0;
+        Json *thinking = j_obj();
+        if (off) {
+            j_obj_set_str(thinking, "type", "disabled");
+            j_obj_set(body, "thinking", thinking);
+        } else {
+            j_obj_set_str(thinking, "type", "adaptive");
+            if (cfg->reasoning_summary && *cfg->reasoning_summary && strcmp(cfg->reasoning_summary, "none") != 0) {
+                j_obj_set_str(thinking, "display", "summarized");
+            }
+            j_obj_set(body, "thinking", thinking);
+            Json *oc = j_obj();
+            j_obj_set_str(oc, "effort", effort);
+            j_obj_set(body, "output_config", oc);
+        }
+    }
     if (!cfg->parallel_tool_calls) {
         Json *tc = j_obj();
         j_obj_set_str(tc, "type", "auto");
