@@ -21,6 +21,7 @@ typedef struct {
     void (*retry)(const char *reason, double wait_s, int attempt, int max_attempts, void *ud);
     void (*usage)(long turn, const Json *meta, void *ud);
     void (*context_edit)(const Json *fields, void *ud);
+    void (*compaction)(const char *kind, const Json *fields, void *ud);
     void *ud;
 } AgentCallbacks;
 

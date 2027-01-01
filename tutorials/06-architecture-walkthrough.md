@@ -72,11 +72,12 @@ while (1) {
   agent_load_transcript_if_edited("before the call")   ← 采纳外部编辑
   flush_notes()                                         ← 把提示/状态行并入 transcript
   turn++；记录 step_len = saved_len（当前回合开始时条目数）
+  必要时按 compaction 配置/窗口边缘做摘要压缩（原始 transcript 归档到 log/outputs/compaction-*.json）
   call_model()  → provider_send()：带重试的模型请求
     ├─ API 拒绝编辑 → 回退 last_good，加说明，重试
     ├─ 缺少工具配对 → provider_pair_calls() 修复后重试
     ├─ 图片/推理块被拒 → 剥离后重试
-    ├─ context 溢出 → status=context_full
+    ├─ context 溢出 → 先尝试一次兜底摘要；仍失败则 status=context_full
     ├─ 用户取消 → status=cancelled
     └─ 其他错误 → status=error
   空回复且无工具调用 → 最多连续重试 3 次后报错
@@ -99,7 +100,7 @@ while (1) {
 | `stopped_max_turns` | 本次运行达到 `max_turns` | 0 |
 | `stopped_max_cost` | 达到 `max_cost_usd` | 0 |
 | `stopped_refusal` | 模型安全分类器拒绝 | 0 |
-| `context_full` | 上下文/输出上限触发，不调用压缩模型 | 0 |
+| `context_full` | 上下文/输出上限触发且兜底摘要无法继续 | 0 |
 | `stopped_usage_limit` | 服务商用量上限 | 1 |
 | `error` | 请求失败、空回复耗尽重试等 | 1 |
 | `cancelled` | 用户中断（`SIGINT`/`Ctrl-C`） | 130 |

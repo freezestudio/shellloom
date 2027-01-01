@@ -600,6 +600,41 @@ check_eq "$RC" "1" "trace missing request exit code"
 check_has "$(cat "$CASE/stderr")" "No request 99" "trace missing request message"
 stop_server
 
+# ------------------------------------------------------------------ 15j. 上下文压缩与 overflow 兜底
+new_case compact_enabled compact_once
+printf '{"compaction":{"enabled":true,"threshold_tokens":50,"reserve_tokens":10,"keep_recent_tokens":1},"context_window":1000}\n' > "$HOME_DIR/config.json"
+LONG_TASK="$(printf 'x%.0s' $(seq 1 1200))"
+run_resp "$LONG_TASK"
+check_eq "$RC" "0" "compaction enabled exit code"
+check_file_eq "$CASE/stdout" "Compacted and done." "compaction enabled stdout"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"enabled": true' "compaction setting saved in session config"
+check_file_has "$SD/transcript.json" 'compacted into the following summary' "compaction summary in transcript"
+check_file_has "$SD/transcript.json" 'Summary of earlier work.' "compaction summary text kept"
+check_file_has "$SD/log/journal.jsonl" '"kind":"compaction_start"' "compaction_start journal"
+check_file_has "$SD/log/journal.jsonl" '"kind":"compaction"' "compaction journal"
+ARCHIVES=$(ls "$SD"/log/outputs/compaction-*.json 2>/dev/null | wc -l | tr -d ' ')
+check_eq "$ARCHIVES" "1" "compaction archive saved"
+check_eq "$(req_count "$REQLOG")" "3" "compaction made summary request then model request"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ2" '"tools":[]' "summary request has no tools"
+check_has "$REQ2" '<conversation>' "summary request carries serialized history"
+stop_server
+
+new_case compact_fallback overflow_after_turn
+printf '{"compaction":{"enabled":false,"reserve_tokens":10,"keep_recent_tokens":1},"context_window":1000}\n' > "$HOME_DIR/config.json"
+LONG_TASK="$(printf 'x%.0s' $(seq 1 1200))"
+run_resp "$LONG_TASK"
+check_eq "$RC" "0" "overflow fallback exit code"
+check_file_eq "$CASE/stdout" "Recovered from overflow." "overflow fallback stdout"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" 'Summary after overflow.' "overflow fallback summary kept"
+check_file_has "$SD/log/journal.jsonl" '"kind":"compaction"' "overflow fallback journal"
+check_file_has "$SD/log/journal.jsonl" '"reason":"overflow"' "overflow fallback reason"
+check_file_has "$SD/log/journal.jsonl" '"fallback":true' "overflow fallback flagged"
+check_eq "$(req_count "$REQLOG")" "4" "overflow fallback retried after summary"
+stop_server
+
 # ------------------------------------------------------------------ 16. 采纳手工编辑的 transcript
 new_case edit basic
 run_resp "first task"

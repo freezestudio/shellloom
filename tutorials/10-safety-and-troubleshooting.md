@@ -26,7 +26,7 @@
 | 限制 | 影响与应对 |
 |---|---|
 | 没有沙箱 | 见上文；自行用容器/虚拟机隔离 |
-| 不自动压缩上下文 | 超限会以 `context_full` 结束。用 `/context` 或手工编辑 transcript 精简上下文，或开新会话 |
+| 压缩默认关闭 | 可用 `compaction.enabled` 开启滚动摘要；关闭时在窗口边缘或 overflow 时只做一次兜底摘要，仍不够则以 `context_full` 结束 |
 | 无文件快照、逐轮撤销、worktree | 用 Git 管理你的工作区；模型的改动没有内置撤销 |
 | 仅 API key 认证 | ChatGPT OAuth、Google Vertex、GitHub Copilot 登录未实现 |
 | 无 Web UI / ACP / MCP 客户端 | 相关子命令会提示未实现 |
@@ -100,7 +100,7 @@ shellloom status
 
 ### 上下文满了（`context_full`）
 
-本实现不做自动摘要压缩。可以在下次调用前用 `/context`（或直接编辑 `$SHELLLOOM_SESSION/transcript.json`）删除无关条目/缩短旧消息，减少工具输出长度（调低 `tool_output_max_chars`），或开启新会话。如果仍然不够，换用上下文窗口更大的模型。
+默认使用模型自管上下文，但会在窗口边缘或 API 报 overflow 时尝试一次兜底摘要；也可在会话/全局 `config.json` 中开启 `compaction.enabled` 与 `threshold_tokens`/`keep_recent_tokens`。压缩会把原始 transcript 归档到 `log/outputs/compaction-*.json`；摘要本身也有成本且可能丢失细节。也可以继续用 `/context`（或直接编辑 `transcript.json`）手工精简上下文、减少工具输出长度，或开新会话；仍不够时换用上下文窗口更大的模型。
 
 ### 费用显示为未知
 

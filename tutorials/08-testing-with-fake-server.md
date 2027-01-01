@@ -12,7 +12,7 @@ make test
 
 1. 构建 `shellloom`、`tests/fake_server`、`tests/test_unit`；
 2. 运行 `./tests/test_unit`：只链接 `core`、`config`、`provider` 的对象文件，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 102 项检查；
-3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 417 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 416 项）。
+3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 435 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 434 项）。
 
 单独运行：
 
@@ -85,6 +85,8 @@ make tests/fake_server
 | `deepseek_reasoning_once` | 第一次返回 DeepSeek 风格纯文本 reasoning（`reasoning_text`）与工具调用（流式或 `--json` 非流式），第二次最终回复 |
 | `env_once` | bash 打印环境变量，用于验证 `shell_environment_policy` |
 | `silent_progress` | 前 5 次返回无文本的 bash 调用，第 6 次最终回复（验证进度提醒） |
+| `compact_once` | 第一次工具调用、第二次返回摘要文本（压缩）、第三次最终回复 |
+| `overflow_after_turn` | 第一次工具调用、第二次返回上下文溢出错误，之后摘要并最终回复 |
 
 手动调用示例：
 

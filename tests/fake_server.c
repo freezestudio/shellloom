@@ -413,6 +413,15 @@ static void handle(int fd, const char *req, size_t reqlen) {
     } else if (strcmp(g_scenario, "silent_progress") == 0) {
         if (g_count <= 5) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
         else responses_final(fd, "Progress done.");
+    } else if (strcmp(g_scenario, "compact_once") == 0) {
+        if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
+        else if (g_count == 2) responses_final(fd, "Summary of earlier work.");
+        else responses_final(fd, "Compacted and done.");
+    } else if (strcmp(g_scenario, "overflow_after_turn") == 0) {
+        if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
+        else if (g_count == 2) send_json(fd, 400, NULL, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"context length exceeded\"}}");
+        else if (g_count == 3) responses_final(fd, "Summary after overflow.");
+        else responses_final(fd, "Recovered from overflow.");
     } else if (strcmp(g_scenario, "final_only") == 0) {
         if (anth) anth_final(fd, "Anthropic reply."); else if (chat) chat_final(fd, "Chat reply."); else responses_final(fd, "Responses reply.");
     } else {

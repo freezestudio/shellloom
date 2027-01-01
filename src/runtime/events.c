@@ -122,6 +122,19 @@ static void on_usage(long turn, const Json *meta, void *ud) {
     emit(o);
 }
 
+static void on_compaction(const char *kind, const Json *fields, void *ud) {
+    EventStream *ev = ud;
+    (void)ev;
+    Json *o = j_obj();
+    j_obj_set_str(o, "type", kind ? kind : "compaction");
+    if (fields && fields->type == J_OBJ) {
+        for (size_t i = 0; i < fields->u.obj.len; i++) {
+            j_obj_set(o, fields->u.obj.mem[i].key, j_dup(fields->u.obj.mem[i].val));
+        }
+    }
+    emit(o);
+}
+
 static void on_context_edit(const Json *fields, void *ud) {
     EventStream *ev = ud;
     (void)ev;
@@ -148,6 +161,7 @@ EventStream *events_attach(Agent *a) {
     a->cb.retry = on_retry;
     a->cb.usage = on_usage;
     a->cb.context_edit = on_context_edit;
+    a->cb.compaction = on_compaction;
     a->quiet_stderr = 1;
     return ev;
 }

@@ -37,6 +37,7 @@ make tutorial-check   # 运行教程中的两个离线示例
   - 图片被拒 / 推理块被拒：自动剥离后继续；
   - 本地图片冻结到会话 `image-blobs/`，校验 PNG/JPEG/GIF/WebP、路径范围与 `image_max_bytes`；
   - `shell_environment_policy` 子进程环境过滤（inherit/exclude/include_only/set）；
+  - 可选 `compaction` 滚动摘要（threshold/reserve/keep_recent/model_overrides），以及关闭时接近窗口/overflow 的兜底摘要与归档；
   - 用户级生命周期 hooks（`on_session_start` / `on_session_end` / `pre_bash` / `post_bash` / `post_turn`）；
   - `progress_updates` 提示词与静默提醒；
   - 同一会话的跨进程锁（`flock`）；
@@ -200,6 +201,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 单 bash 工具 | 工具描述（交互/非交互两种 schema）、`bash -lc`、`workdir`、`timeout_s` 校验（1–86400）、进程组终止、stdout+stderr 合并、`$ cmd` 输出文件前缀、结果尾部 `[exit N, X.Xs]` / `[killed after Ns timeout]` |
 | 上下文管理 | SHA-256 检测编辑；中途编辑时保留当前回合尾部；拒绝编辑时回退 `transcript.last_good.json` 并说明原因；token 估算；本地图片冻结与 `image_max_bytes`；图片/推理块被拒后的剥离恢复 |
 | 循环与停止条件 | `max_turns`、`max_cost_usd`、`stopped_refusal`、`context_full`、`stopped_usage_limit`、空回复最多重试 3 次、不完整输出（`length`/`max_tokens`）继续 |
+| 上下文压缩 | 可选滚动摘要 `compaction`（阈值、reserve、keep_recent、model_overrides）；关闭时在窗口边缘或 overflow 错误时做一次兜底摘要，原始 transcript 归档到 `log/outputs/compaction-*.json` |
 | 计量 | 53 个模型价格 + 长上下文阶梯价、`pricing_per_token` 覆盖、缓存读/写 token、推理 token、provider 上报费用、状态行格式化 |
 | 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
 | 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Anthropic thinking/signature 往返；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
@@ -216,7 +218,6 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 上游能力 | 状态 | 说明 |
 |---|---|---|
 | ChatGPT OAuth / Google Vertex / GitHub Copilot 登录 | 未实现 | 仅支持 API key；`auth: "chatgpt"` / `"google"` / `copilot` 不工作；`login` 只保存 API key |
-| 自动上下文压缩（`compaction`） | 未实现 | 上游默认也关闭；溢出时直接以 `context_full` 结束，不调用摘要模型 |
 | Web UI / 桌面 Electron 应用 | 未实现 | 无 `web` 命令、无浏览器界面、无图片展示 Markdown 约定 |
 | ACP、MCP 客户端 | 未实现 | `acp` / `mcp` 子命令返回未实现提示；不向上下文注入 MCP 服务器说明 |
 | 文件快照、逐轮撤销、worktree | 未实现 | 无快照 git 仓库、无 `/undo`、无 worktree 管理 |
@@ -252,7 +253,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   102 项单元检查
-  run_tests.sh  417 项端到端检查
+  run_tests.sh  435 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -270,14 +271,14 @@ tutorials/
 make test
 ```
 
-当前基线：**102 项单元检查全部通过；417 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 416 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**102 项单元检查全部通过；435 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 434 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
 - 项目信任与 `AGENTS.md` 加载、容器式会话目录（含缺失目录/文件快速失败）、非流式 JSON、`--json` `schema: 1` 事件流（会话/模型调用/文本/推理/工具/用量/重试/结果、`error_code`、续跑/分叉、stderr 干净）、UTF-8 安全截断与会话标题、`/model` journal 字段、`login/status/doctor/logout`；
-- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验；
+- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要；
 - DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、流式/非流式纯文本 reasoning 与 `response.reasoning_text.delta` 往返）、`parallel_tool_calls` 跨协议配置、模型别名价格/上下文窗口查询；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。

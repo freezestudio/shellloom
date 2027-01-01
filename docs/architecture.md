@@ -89,7 +89,7 @@ main()
 
 ## 6. 上下文编辑协议
 
-- 每次模型调用前 `agent_load_transcript_if_edited()` 读取文件并与内存中的 SHA-256 比较；变化即解析 `{"items": [...]}`；本地图片引用经 `image_max_bytes`/路径范围/格式校验后冻结到 `image-blobs/`。
+- 每次模型调用前 `agent_load_transcript_if_edited()` 读取文件并与内存中的 SHA-256 比较；变化即解析 `{"items": [...]}`；本地图片引用经 `image_max_bytes`/路径范围/格式校验后冻结到 `image-blobs/`。随后按 `compaction` 配置检查是否达到阈值，必要时调用当前模型生成摘要并归档原始 transcript。
 - 解析失败：保留旧 transcript，并在下一条消息里告诉模型“编辑无法加载”；请求仍可继续。
 - 回合中途编辑：当前回合已经产生的尾部条目会被保留（避免丢掉工具调用/结果），若编辑只是在末尾追加图片消息则按“查看图片”处理。
 - 每次被 API 接受的 transcript 会保存到 `.state/transcript.last_good.json`。若 API 拒绝带编辑的请求（例如引用了不存在的工具调用），框架回退到这份快照并在上下文中说明原因。
@@ -125,4 +125,4 @@ main()
 
 ## 10. 已知边界
 
-ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力（ChatGPT OAuth、Web UI/ACP/MCP、自动压缩、快照/undo、worktree 等）在本实现中未实现或简化，完整对照见根 [README.md](../README.md)。
+ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力（ChatGPT OAuth、Web UI/ACP/MCP、快照/undo、worktree 等）在本实现中未实现或简化，完整对照见根 [README.md](../README.md)。
