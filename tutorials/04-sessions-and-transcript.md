@@ -119,15 +119,15 @@ ID                         MODE     CREATED             TITLE
 下面的实验完全离线：先用 `basic` 场景跑一轮（产生 2 个请求），然后用 Python 往 transcript 追加一条 `developer` 消息，再用 `-c` 续跑，最后在假服务的请求日志里找回这条消息。需要 `python3`。
 
 ```bash
-make shellloom tests/fake_server    # 在仓库根目录
+make build/bin/shellloom build/tests/fake_server    # 在仓库根目录
 REPO="$(pwd)"
 TMP="$(mktemp -d /tmp/sl-edit-demo.XXXXXX)"
 mkdir -p "$TMP/home" "$TMP/work"
-./tests/fake_server 18769 basic "$TMP/requests.log" > "$TMP/srv.out" 2>&1 & SRV_PID=$!
+./build/tests/fake_server 18769 basic "$TMP/requests.log" > "$TMP/srv.out" 2>&1 & SRV_PID=$!
 
 # 1) 跑一轮：2 次模型请求
 ( cd "$TMP/work" && SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" --model fake-model --api-base http://127.0.0.1:18769/v1 \
+  "$REPO/build/bin/shellloom" --model fake-model --api-base http://127.0.0.1:18769/v1 \
   --api-key-env OPENAI_API_KEY -p "Create proof.txt" >/dev/null 2>&1 )
 SD="$(ls -dt "$TMP/home"/sessions/*/ | head -1)"
 SD="${SD%/}"
@@ -149,7 +149,7 @@ PY
 
 # 3) 在同一目录 -c 续跑（假服务第 3 次请求仍会直接返回最终回复）
 ( cd "$TMP/work" && SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" -c -p "What was the code word?" >/dev/null 2>&1 )
+  "$REPO/build/bin/shellloom" -c -p "What was the code word?" >/dev/null 2>&1 )
 
 # 4) 验证：请求数 3；第 3 个请求带上了 pineapple；meta 记录了编辑
 grep -c '^=====REQUEST ' "$TMP/requests.log"                # 3

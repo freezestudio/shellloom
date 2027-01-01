@@ -61,9 +61,24 @@ make tutorial-check   # 运行教程中的两个离线示例
 依赖：C11 编译器、`make`、libcurl 开发头文件（macOS 使用系统 SDK；Debian/Ubuntu 为 `libcurl4-openssl-dev`）、`pkg-config`（可选）。
 
 ```bash
-make                 # 生成 ./shellloom
-make test            # 单元测试 + 使用假模型服务的端到端测试
-make tutorial-check  # 运行教程里的离线示例
+make                    # 构建 build/bin/shellloom（所有产物都在 build/ 下）
+make test               # 单元测试 + 使用假模型服务的端到端测试
+make test-unit          # 只跑单元测试（build/tests/test_unit）
+make test-e2e           # 只跑端到端测试（tests/e2e/run_tests.sh）
+make tutorial-check     # 运行教程里的离线示例
+make install            # 可选：安装到 $(PREFIX)/bin/shellloom（默认 /usr/local/bin）
+make clean              # 删除 build/ 及旧布局遗留产物
+```
+
+构建产物布局（全部在 `build/` 下，已被 `.gitignore` 忽略，不会写入 `src/` 或 `tests/`）：
+
+```text
+build/
+  bin/shellloom             主程序
+  obj/<模块>/*.o, *.d       目标文件与依赖
+  generated/web_assets.h    由 assets/web/index.html + tools/embed.sh 生成的嵌入式页面
+  tests/fake_server         假模型服务
+  tests/test_unit           单元测试
 ```
 
 默认使用 `cc` 与 `pkg-config --cflags --libs libcurl`。也可以显式指定：
@@ -73,13 +88,15 @@ make CC=clang
 make CC=gcc
 ```
 
-目标平台：macOS 与 Linux（POSIX）。本实现未针对原生 Windows 构建（依赖 `fork`/`flock`/`termios`/POSIX 信号）。
+目标平台：macOS 与 Linux（POSIX）。本实现未针对原生 Windows 构建（依赖 `fork`/`flock`/`termios`/POSIX 信号与 pthread）。
 
 ---
 
 ## 快速开始
 
 ### 1. 保存 API key
+
+> 未执行 `make install` 时，用 `./build/bin/shellloom` 代替下文示例中的 `shellloom`。
 
 ```bash
 shellloom login openai --default      # 或 anthropic / deepseek / kimi / openrouter / gemini ...
@@ -295,26 +312,32 @@ SHELLLOOM_SESSION=/freehand shellloom
 
 ```
 src/
-  cli/          main.c              CLI 与子命令（login/status/sessions/worktree/mcp/acp/web/update/doctor/运行模式）
-  ui/           repl.c lineedit.c web_assets.html/web_assets.h  交互式终端界面、斜杠命令、流式展示、运行中插话、raw-mode 行编辑器；Web 单页资源
-  runtime/      agent.c session.c events.c snapshot.c worktree.c mcp.c acp.c web.c  循环、会话、上下文、bash 工具、账本、重试、锁、steer 队列、next_question；JSON 事件流；快照/undo/rewind；worktree；MCP/ACP/Web 服务
+  cli/          main.c             CLI 与子命令（login/status/sessions/worktree/mcp/acp/web/update/doctor/运行模式）
+  ui/           repl.c lineedit.c web.c  交互式终端界面、斜杠命令、流式展示、运行中插话、raw-mode 行编辑器；本机 Web 服务
+  integrations/ acp.c mcp.c        ACP v1 stdio 服务与 MCP 客户端（独立于核心 runtime 的外部集成）
+  runtime/      agent.c session.c events.c snapshot.c worktree.c  循环、会话、上下文、bash 工具、账本、重试、锁、steer 队列、next_question；JSON 事件流；快照/undo/rewind；worktree
   provider/     provider.c         Responses / Anthropic / Chat 的请求构造、SSE/JSON 解析与转换（含 Persistent、Vertex Claude）
   config/       config.c auth.c    会话配置、全局设置、信任、连接 profiles、价格/窗口/effort 元数据、服务预设占位符；auth.json API key、ChatGPT OAuth/刷新与 Google ADC
   core/         util.c json.c sha256.c http.c   动态字符串与文件/路径工具、JSON DOM、SHA-256、libcurl POST/流式回调/取消
-  generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置与 _doc、价格/窗口表（生成自上游）
+  generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置与 _doc、价格/窗口表（随源码提交的生成物）
+assets/
+  web/index.html                   Web UI 页面模板（构建时嵌入为 build/generated/web_assets.h）
+tools/
+  embed.sh                         纯 POSIX sh/awk 的文本资源嵌入脚本
 tests/
-  fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
-  test_unit.c   120 项单元检查
-  run_tests.sh  848 项端到端检查
-  test_pty.py   可选的真实 PTY 行编辑与运行中插话测试（仅测试阶段使用 Python）
-  mcp_stub.sh   端到端测试用的最小 stdio MCP 服务器
+  README.md                       测试目录说明
+  unit/test_unit.c                120 项单元检查
+  e2e/fake_server.c               本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
+  e2e/run_tests.sh                848 项端到端检查
+  e2e/test_pty.py                 可选的真实 PTY 行编辑与运行中插话测试（仅测试阶段使用 Python）
+  fixtures/mcp_stub.sh            端到端测试用的最小 stdio MCP 服务器
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
   testing.md      测试分层与假模型服务场景
   naming.md       命名评估
 tutorials/
   README.md       教程导览
-  01-build-and-first-run.md ... 10-safety-and-troubleshooting.md   10 章教程
+  01-build-and-first-run.md ... 11-web-and-integrations.md   11 章教程
   examples/       离线示例脚本与示例项目（AGENTS.md、技能）
 ```
 
@@ -324,7 +347,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；848 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 847 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；848 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 847 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；

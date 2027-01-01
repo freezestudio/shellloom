@@ -15,23 +15,44 @@
 ```
 src/
 ├── cli/          main.c             命令行入口、子命令、会话选择
-├── ui/           repl.c lineedit.c web_assets.html/web_assets.h  交互界面、终端行编辑、运行中插话、Web 页面资源
-├── runtime/      agent.c session.c events.c snapshot.c worktree.c mcp.c acp.c web.c
-│                                    智能体循环、工具执行、会话目录与上下文块、JSON 事件流、文件快照、worktree、MCP、ACP、Web 服务
+├── ui/           repl.c lineedit.c web.c
+│                                    交互界面、终端行编辑、运行中插话、本机 Web 服务
+├── integrations/ acp.c mcp.c        ACP v1 stdio 服务、MCP stdio/HTTP 客户端
+├── runtime/      agent.c session.c events.c snapshot.c worktree.c
+│                                    智能体循环、工具执行、会话目录与上下文块、JSON 事件流、文件快照、worktree
 ├── provider/     provider.c         三种模型协议的请求构造、响应解析与格式转换
-├── config/       config.c auth.c    会话/全局配置、价格表查询、profiles、服务预设占位符、API key/ChatGPT OAuth/Google ADC
+├── config/       config.c auth.c    会话/全局配置、模型目录、profiles、服务预设占位符、API key/ChatGPT OAuth/Google ADC
 ├── core/         util.c json.c sha256.c http.c   通用工具、JSON、哈希、HTTP POST（保留响应头）
-└── generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置、价格/窗口表
+└── generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置、价格/窗口表（随源码提交）
+assets/
+└── web/index.html                   Web UI 页面模板
+tools/
+└── embed.sh                         POSIX sh/awk：把文本资源嵌入 C 头文件
+tests/
+├── unit/test_unit.c                 单元测试源码
+├── e2e/{fake_server.c,run_tests.sh,test_pty.py}
+├── fixtures/mcp_stub.sh             端到端夹具
+└── README.md
+build/                               所有构建产物（.gitignore 忽略）：bin/ obj/ generated/ tests/
 ```
 
 依赖方向（自上而下，不存在反向依赖）：
 
 ```
 cli ──► ui ──► runtime ──► provider ──► config ──► core
-                         └──────────────► core
+ │       │       │
+ │       └───────┴──► core/util · config · provider
+ └──► integrations (acp ──► runtime/config/core；mcp ──► config/core)
 ```
 
-`session.c` 依赖 `core` 与 `generated`；`provider.c` 依赖 `config`、`core`（JSON/HTTP）；`agent.c` 依赖 `provider`、`config`、`core`。Makefile 通过多个 `-I` 目录把各模块头文件加入包含路径。
+`session.c` 依赖 `core` 与 `generated`，不依赖 `integrations/`（MCP 服务器列表在会话上下文里直接读取 settings）；`provider.c` 依赖 `config`、`core`（JSON/HTTP）；`agent.c` 依赖 `provider`、`config`、`core`；`ui/web.c` 依赖 `runtime`、`config`、`core`；`integrations/acp.c` 依赖 `runtime`、`config`、`core`；`integrations/mcp.c` 只依赖 `config/core`。Makefile 通过 `-I` 目录把各模块头文件加入包含路径，并用 `tools/embed.sh` 在 `build/generated/` 生成 Web 页面头文件。
+
+### 构建产物管理
+
+- 所有 `.o`/`.d` 在 `build/obj/<模块>/`，主程序在 `build/bin/shellloom`，测试二进制在 `build/tests/`，生成头文件在 `build/generated/`；`make clean` 删除整个 `build/`（并清理旧布局遗留的根目录产物）。
+- `assets/web/index.html` 是唯一需要编辑的 Web 页面源文件；`build/generated/web_assets.h` 不提交、每次构建按需生成。
+- `src/generated/` 保存随源码提交的、来自上游数据的静态头文件（提示词、默认配置、价格/窗口表）。
+- 测试源码与测试运行产物分离：`tests/unit`、`tests/e2e`、`tests/fixtures` 只放源码/脚本，执行 `make test` 后产物只出现在 `build/tests/`。
 
 ## 3. 模块职责速查
 
@@ -43,9 +64,9 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能/MCP 服务器说明）、用户/项目命令与内联技能展开、Markdown/HTML 导出 |
 | 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合前/后检查点、`snapshots.json`（记录 transcript 条目数、`after` 提交）；`/undo` 恢复并检测回合后外部修改冲突（`--force` 覆盖），`/rewind` 同时裁剪 transcript（依赖系统 git，`snapshots: false` 可关闭） |
 | Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支、校验、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
-| MCP | `src/runtime/mcp.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`；`mcp_servers` 列表与上下文注入 |
-| ACP | `src/runtime/acp.c` | stdio 换行 JSON-RPC 的 ACP v1 服务：`initialize`、`session/new`/`load`（历史回放）、`session/prompt` 事件流、`session/cancel` 路由、图片/资源块 |
-| Web | `src/runtime/web.c`、`src/ui/web_assets.*` | 绑定 `127.0.0.1` 的 HTTP 服务与单页 UI：会话列表/新建/详情/删除、SSE 流式提示、`/undo`、profile 保存/切换、模型/effort 切换、`next_question` 建议缓存 |
+| MCP | `src/integrations/mcp.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`；MCP 服务器配置读取与 `mcp` 子命令（会话上下文中的服务器列表由 `session.c` 从 settings 读取注入） |
+| ACP | `src/integrations/acp.c` | stdio 换行 JSON-RPC 的 ACP v1 服务：`initialize`、`session/new`/`load`（历史回放）、`session/prompt` 事件流、`session/cancel` 路由、图片/资源块 |
+| Web | `src/ui/web.c`、`assets/web/index.html` | 绑定 `127.0.0.1` 的 HTTP 服务与单页 UI：会话列表/新建/详情/删除、SSE 流式提示、`/undo`、profile 保存/切换、模型/effort 切换、`next_question` 建议缓存；页面模板构建时经 `tools/embed.sh` 生成 `build/generated/web_assets.h` |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`） |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具 schema、调用、推理块、usage、`input_transformations`；Persistent 请求/Vertex Claude 端点；错误分类；call trace |
 | 配置 | `src/config/config.c` | 默认值、settings 与会话配置、信任决定、价格/窗口/effort 查询、gateway 路由、`models.json` 目录缓存与后台自动同步、`model_defaults`/`model_options`、命名 profiles、服务预设占位符 `config_resolve_api_base` |
@@ -126,8 +147,10 @@ main()
 | 新增交互斜杠命令 | `src/ui/repl.c` 的命令分派 `run_command` |
 | 调整工具描述或循环 | `src/provider/provider.c` 的 `provider_tools_spec`，`src/runtime/agent.c` |
 | 新协议适配 | `src/provider/provider.c` 新增 `*_send` 及请求/响应转换，在 `provider_send` 分派，并更新 `provider_valid_name` 与配置默认值 |
+| MCP / ACP 集成 | `src/integrations/mcp.c`、`src/integrations/acp.c`；Makefile 会自动发现 `src/*/*.c`，必要时更新测试排除列表 |
+| Web UI | 编辑 `assets/web/index.html`；构建时由 `tools/embed.sh` 生成 `build/generated/web_assets.h` |
 | 价格/上下文窗口 | 重新生成 `src/generated/tables.h`，或会话 config 的 `pricing_per_token` 覆盖 |
-| 测试场景 | `tests/fake_server.c` 增加 scenario，`tests/run_tests.sh` 增加断言 |
+| 测试场景 | `tests/e2e/fake_server.c` 增加 scenario，`tests/e2e/run_tests.sh` 增加断言；夹具放 `tests/fixtures/` |
 
 ## 10. 已知边界
 

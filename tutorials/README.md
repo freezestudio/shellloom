@@ -2,7 +2,7 @@
 
 这套教程带你从“跑起来”走到“读懂并能修改”ShellLoom：一个纯 C11 的单工具智能体运行框架。教程与源码放在同一个 Git 仓库里，每一章都对应可验证的代码或命令。
 
-所有示例都可以**完全离线**运行：`tests/fake_server` 在本机回放模型协议帧，不需要真实 API key。
+所有示例都可以**完全离线**运行：`build/tests/fake_server` 在本机回放模型协议帧，不需要真实 API key。
 
 ## 适合谁
 
@@ -17,7 +17,7 @@
 在仓库根目录执行：
 
 ```bash
-make              # 构建 ./shellloom
+make              # 构建 build/bin/shellloom（所有产物都在 build/ 下）
 make test         # 120 项单元检查 + 848 项端到端检查（使用假模型服务）
 make tutorial-check   # 运行教程里的两个离线示例
 ```
@@ -76,13 +76,17 @@ tutorials/
 ```
 src/
 ├── cli/         命令行入口与子命令
-├── ui/          交互式终端、行编辑与 Web 页面资源
-├── runtime/     智能体循环、会话、快照/worktree、MCP/ACP/Web
+├── ui/          交互式终端、行编辑与本机 Web 服务
+├── integrations/ ACP 服务与 MCP 客户端
+├── runtime/     智能体循环、会话、快照/worktree、事件流
 ├── provider/    模型协议适配
 ├── config/      配置、凭据（API key / ChatGPT OAuth / Google ADC）与价格表查询
 ├── core/        工具、JSON、SHA-256、HTTP
 └── generated/   内置提示词、默认配置、模型表
-tests/           单元测试、端到端测试、假模型服务、PTY 测试
+assets/web/      Web 页面模板（构建时嵌入）
+tools/           文本资源嵌入脚本
+tests/           unit/、e2e/、fixtures/ 测试源码与夹具
 docs/            架构、测试与命名文档
 tutorials/       本教程与离线示例
+build/           所有构建产物（.gitignore 忽略）
 ```

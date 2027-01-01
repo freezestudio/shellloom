@@ -80,23 +80,23 @@ worktree 会话的 `session.json` 会记录 `project`（原项目目录）与 `w
 - **Ctrl-C**：回合正在运行时打断当前回合（终止模型流与 bash 子进程组，收尾 transcript），并继续等待下一条输入；空闲时 Ctrl-C 清空当前行（非 TTY 除外）。
 - 无界面模式收到 `SIGINT` 时退出码为 130，未配对的工具调用会被关闭并在 transcript 中记录中断。
 
-行编辑细节与真实 PTY 测试见 `tests/test_pty.py` 与 [第 8 章](08-testing-with-fake-server.md)。
+行编辑细节与真实 PTY 测试见 `tests/e2e/test_pty.py` 与 [第 8 章](08-testing-with-fake-server.md)。
 
 ## 4. 离线体验交互会话
 
 没有 API key 也可以体验：启动假模型服务（`final_only` 场景对每次请求都直接返回最终回复），然后通过管道喂入输入。管道模式下不启用 raw-mode 行编辑，但所有斜杠命令与对话流程与终端一致：
 
 ```bash
-make shellloom tests/fake_server
+make build/bin/shellloom build/tests/fake_server
 REPO="$(pwd)"
 TMP="$(mktemp -d /tmp/sl-repl-demo.XXXXXX)"
 mkdir -p "$TMP/home" "$TMP/work"
-./tests/fake_server 18768 final_only "$TMP/req.log" > "$TMP/srv.out" 2>&1 & SRV_PID=$!
+./build/tests/fake_server 18768 final_only "$TMP/req.log" > "$TMP/srv.out" 2>&1 & SRV_PID=$!
 
 cd "$TMP/work"
 printf 'hello from piped input\n/cost\n/status\n/export out.md\n/quit\n' | \
   SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" --model fake-model \
+  "$REPO/build/bin/shellloom" --model fake-model \
     --api-base http://127.0.0.1:18768/v1 --api-key-env OPENAI_API_KEY
 
 kill $SRV_PID

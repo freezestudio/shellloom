@@ -158,7 +158,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 
 ## 9. 离线观察与练习
 
-1. 运行 `make test`，在 `tests/fake_server.c` 的 `handle()` 中找到 `basic` 场景，对照 `tests/run_tests.sh` 的请求断言（如 `POST /v1/responses`、`stream_options`、`session_id:` 头）。
+1. 运行 `make test`，在 `tests/e2e/fake_server.c` 的 `handle()` 中找到 `basic` 场景，对照 `tests/e2e/run_tests.sh` 的请求断言（如 `POST /v1/responses`、`stream_options`、`session_id:` 头）。
 2. 用第 2 章的离线命令分别跑 Chat 与 Anthropic，查看各自的请求日志：
 
 ```bash
@@ -167,7 +167,7 @@ grep '^POST' /tmp/sl-anth.log
 grep -o '"stream_options":{[^}]*}' /tmp/sl-chat.log | head -1
 ```
 
-3. 把一次会话的 `config.json` 里的 `"stream": true` 改成 `false`，并把 `api_base` 指向用 `--json` 启动的假服务（先运行 `./tests/fake_server 18774 final_only /tmp/sl-json.log --json &`），再用 `--resume <ID> -p "..."` 续跑，验证非流式 JSON 路径也能完成对话。
+3. 把一次会话的 `config.json` 里的 `"stream": true` 改成 `false`，并把 `api_base` 指向用 `--json` 启动的假服务（先运行 `./build/tests/fake_server 18774 final_only /tmp/sl-json.log --json &`），再用 `--resume <ID> -p "..."` 续跑，验证非流式 JSON 路径也能完成对话。
 
 练习：在 `chat_effort_fields()` 中找到 DeepSeek 与 OpenAI 模型分别发送哪些推理字段；把 `reasoning_effort` 改成 `low` 后对比请求日志。
 

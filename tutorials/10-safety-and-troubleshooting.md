@@ -112,7 +112,7 @@ Ctrl-C 只打断当前回合或清空当前行，不退出程序；用 `/quit`�
 
 ### `make test` 失败
 
-先确认基线环境：`make clean && make test`。端到端测试使用本机端口，请确认 `18600` 起的端口与 PTY 测试的 `18999` 未被占用；没有 `python3` 时会自动跳过 PTY 用例（检查数少 1）。失败的用例名会打印 `FAIL [name] ...`，按名称在 `tests/run_tests.sh` 中定位对应小节。
+先确认基线环境：`make clean && make test`。端到端测试使用本机端口，请确认 `18600` 起的端口与 PTY 测试的 `18999` 未被占用；没有 `python3` 时会自动跳过 PTY 用例（检查数少 1）。失败的用例名会打印 `FAIL [name] ...`，按名称在 `tests/e2e/run_tests.sh` 中定位对应小节。
 
 ## 5. 本章验收
 

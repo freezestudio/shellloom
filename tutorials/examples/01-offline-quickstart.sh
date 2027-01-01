@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 教程示例 1：离线完成一次“模型调用 → bash 工具 → 最终回复”的完整循环。
-# 不需要真实 API key：tests/fake_server 在本机回放 OpenAI Responses 协议。
+# 不需要真实 API key：build/tests/fake_server 在本机回放 OpenAI Responses 协议。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -18,13 +18,15 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$TMP/home" "$TMP/work"
-make -C "$ROOT" shellloom tests/fake_server >/dev/null
+BIN="${SHELLLOOM_BIN:-$ROOT/build/bin/shellloom}"
+FAKE_SERVER="${SHELLLOOM_FAKE_SERVER:-$ROOT/build/tests/fake_server}"
+make -C "$ROOT" build/bin/shellloom build/tests/fake_server >/dev/null
 
 # 从 BASE_PORT 开始找一个本机可用端口并启动假模型服务。
 PORT=""
 for candidate in $(seq "$BASE_PORT" $((BASE_PORT + 20))); do
     : > "$TMP/server.log"
-    "$ROOT/tests/fake_server" "$candidate" basic "$TMP/requests.log" > "$TMP/server.log" 2>&1 &
+    "$FAKE_SERVER" "$candidate" basic "$TMP/requests.log" > "$TMP/server.log" 2>&1 &
     SRV_PID=$!
     i=0
     while [ "$i" -lt 100 ]; do
@@ -53,7 +55,7 @@ echo "== 2. 运行 shellloom -p，任务：Create proof.txt"
 set +e
 ( cd "$TMP/work" && \
   SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$ROOT/shellloom" --model fake-model \
+  "$BIN" --model fake-model \
       --api-base "http://127.0.0.1:$PORT/v1" \
       --api-key-env OPENAI_API_KEY \
       -p "Create proof.txt" \

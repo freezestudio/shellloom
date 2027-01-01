@@ -135,25 +135,6 @@ char *mcp_describe_spec(const Json *spec) {
     return sb_detach(&sb);
 }
 
-char *mcp_context_note(const Json *settings) {
-    int n = 0;
-    char **names = mcp_server_names(settings, &n);
-    if (n == 0) {
-        mcp_server_names_free(names, n);
-        return NULL;
-    }
-    StrBuf sb;
-    sb_init(&sb);
-    sb_add(&sb, "<mcp_servers>\nMCP servers the person has set up, reached from bash: "
-                "`shellloom mcp tools <server>` lists a server's tools, `shellloom mcp tools <server> <tool>` "
-                "shows one with its input schema, and `shellloom mcp call <server> <tool> '<JSON arguments>'` "
-                "calls it.\n");
-    for (int i = 0; i < n; i++) sb_addf(&sb, "- %s\n", names[i]);
-    sb_add(&sb, "</mcp_servers>");
-    mcp_server_names_free(names, n);
-    return sb_detach(&sb);
-}
-
 static void buf_append(McpClient *c, const char *data, size_t n) {
     if (c->buf_len + n + 1 > c->buf_cap) {
         size_t cap = c->buf_cap ? c->buf_cap : 4096;

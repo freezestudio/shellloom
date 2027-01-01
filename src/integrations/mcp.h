@@ -25,7 +25,5 @@ void mcp_server_names_free(char **names, int count);
 const Json *mcp_server_spec(const Json *settings, const char *name);
 /* 服务器的一行描述（命令或 URL）；malloc。 */
 char *mcp_describe_spec(const Json *spec);
-/* 构造给模型的 <mcp_servers> 说明；没有配置服务器时返回 NULL。 */
-char *mcp_context_note(const Json *settings);
 
 #endif

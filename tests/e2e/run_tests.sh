@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# ShellLoom 集成测试：使用 tests/fake_server 回放 Responses / Chat / Anthropic 协议。
+# ShellLoom 端到端测试：使用 build/tests/fake_server 回放 Responses / Chat / Anthropic 协议。
+# 可通过 SHELLLOOM_BIN / SHELLLOOM_FAKE_SERVER 覆盖被测可执行文件路径。
 set -u
 # 默认关闭后台模型目录同步，避免测试访问外网；catalog_auto 用例会显式取消该变量。
 export SHELLLOOM_NO_CATALOG_SYNC=1
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/shellloom"
-SRV="$ROOT/tests/fake_server"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BIN="${SHELLLOOM_BIN:-$ROOT/build/bin/shellloom}"
+SRV="${SHELLLOOM_FAKE_SERVER:-$ROOT/build/tests/fake_server}"
 TMPBASE="$(mktemp -d "${TMPDIR:-/tmp}/shellloom-tests.XXXXXX")"
 PORT=18600
 PASS=0
@@ -1030,7 +1031,7 @@ new_case mcp_cmd final_only
 client mcp list
 check_eq "$RC" "0" "mcp list empty exit code"
 check_has "$(cat "$CASE/stdout")" "No MCP servers" "mcp list reports none"
-client mcp add echo --env MCP_GREETING=hi -- "$ROOT/tests/mcp_stub.sh"
+client mcp add echo --env MCP_GREETING=hi -- "$ROOT/tests/fixtures/mcp_stub.sh"
 check_eq "$RC" "0" "mcp add stdio exit code"
 check_has "$(cat "$CASE/stdout")" "Added echo:" "mcp add stdio output"
 check_file_has "$HOME_DIR/config.json" '"MCP_GREETING": "hi"' "mcp add stores env"
@@ -1995,9 +1996,9 @@ check_file_has "$SD/log/journal.jsonl" '"kind":"profile_switch"' "profile switch
 stop_server
 
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
-if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/e2e/test_pty.py" ]; then
     CASE_NAME="pty"
-    if python3 "$ROOT/tests/test_pty.py" "$BIN" "$SRV" "$TMPBASE/pty" > "$TMPBASE/pty.out" 2>&1; then
+    if python3 "$ROOT/tests/e2e/test_pty.py" "$BIN" "$SRV" "$TMPBASE/pty" > "$TMPBASE/pty.out" 2>&1; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))

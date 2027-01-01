@@ -1,10 +1,8 @@
-build/
-shellloom
-tests/fake_server
-tests/test_unit
+# 所有构建产物统一放在 build/ 下
+/build/
 *.o
 *.d
+*.dSYM/
 .DS_Store
 shellloom-session.md
 shellloom-session.html
-*.dSYM/

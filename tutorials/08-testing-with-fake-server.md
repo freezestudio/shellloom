@@ -1,6 +1,6 @@
 # 08 测试与假模型服务
 
-本章目标：会跑、会读、会扩展 ShellLoom 的测试。测试全部离线，核心是 `tests/fake_server.c` 这个本机假模型服务。参考版文档见 [docs/testing.md](../docs/testing.md)。
+本章目标：会跑、会读、会扩展 ShellLoom 的测试。测试全部离线，核心是 `tests/e2e/fake_server.c` 这个本机假模型服务。参考版文档见 [docs/testing.md](../docs/testing.md)。
 
 ## 1. 一条命令跑全部
 
@@ -10,21 +10,21 @@ make test
 
 它依次做三件事：
 
-1. 构建 `shellloom`、`tests/fake_server`、`tests/test_unit`；
-2. 运行 `./tests/test_unit`：只链接 `core`、`config`、`provider` 的对象文件，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 120 项检查；
-3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 501 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 500 项）。
+1. 构建 `build/bin/shellloom`、`build/tests/fake_server`、`build/tests/test_unit`；
+2. 运行 `build/tests/test_unit`：只链接库式模块，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 120 项检查；
+3. 运行 `tests/e2e/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 848 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 847 项）。
 
-单独运行：
+测试源码位于 `tests/unit/`、`tests/e2e/` 与 `tests/fixtures/`，所有产物都在 `build/` 下。单独运行：
 
 ```bash
-make tests/test_unit && ./tests/test_unit
-make tests/fake_server shellloom && bash tests/run_tests.sh
-python3 tests/test_pty.py ./shellloom ./tests/fake_server /tmp/pty-demo
+make test-unit
+make build/tests/fake_server build/bin/shellloom && bash tests/e2e/run_tests.sh
+python3 tests/e2e/test_pty.py ./build/bin/shellloom ./build/tests/fake_server /tmp/pty-demo
 ```
 
 ## 2. 单元测试长什么样
 
-`tests/test_unit.c` 用一个 `CHECK` 宏统计检查项：
+`tests/unit/test_unit.c` 用一个 `CHECK` 宏统计检查项：
 
 ```c
 #define CHECK(cond, msg) do { \
@@ -44,13 +44,13 @@ CHECK(strcmp(pretty, expected) == 0, "pretty printing matches indent=1 style");
 
 新增一个检查：在合适的 `test_*` 函数里加 `CHECK(你的条件, "说明")`，或新建函数并在 `main()` 调用。
 
-## 3. 假模型服务：`tests/fake_server`
+## 3. 假模型服务：`build/tests/fake_server`
 
 它是一个单文件 C 程序，监听本机回环地址，按场景回放响应：
 
 ```bash
-make tests/fake_server
-./tests/fake_server PORT SCENARIO [LOGFILE] [--json]
+make build/tests/fake_server
+./build/tests/fake_server PORT SCENARIO [LOGFILE] [--json]
 ```
 
 | 参数 | 说明 |
@@ -93,7 +93,7 @@ make tests/fake_server
 手动调用示例：
 
 ```bash
-./tests/fake_server 18770 basic /tmp/sl-fake.log & SRV_PID=$!
+./build/tests/fake_server 18770 basic /tmp/sl-fake.log & SRV_PID=$!
 curl -sN -X POST http://127.0.0.1:18770/v1/responses \
   -H 'Content-Type: application/json' -d '{"input":"hi"}' | head -c 400
 echo
@@ -103,7 +103,7 @@ kill $SRV_PID
 
 ## 4. 端到端脚本的隔离与辅助函数
 
-`tests/run_tests.sh` 为每个用例建一个临时目录，里面有独立的 `HOME_DIR`（作为 `SHELLLOOM_HOME`）和 `WORK`（子进程 cwd）。端口从 `18600` 起递增，环境变量 `SHELLLOOM_RETRY_BASE_MS=2` 让退避等待变短。常见辅助函数：
+`tests/e2e/run_tests.sh` 为每个用例建一个临时目录，里面有独立的 `HOME_DIR`（作为 `SHELLLOOM_HOME`）和 `WORK`（子进程 cwd）。端口从 `18600` 起递增，环境变量 `SHELLLOOM_RETRY_BASE_MS=2` 让退避等待变短。常见辅助函数：
 
 | 函数 | 用途 |
 |---|---|
@@ -133,7 +133,7 @@ stop_server
 
 目标：新增场景 `tutorial_custom`，让假服务直接返回固定文本 `Tutorial custom reply.`，并在端到端脚本中断言它。
 
-第一步，在 `tests/fake_server.c` 的 `handle()` 分支链（找到 `final_only` 分支）后添加：
+第一步，在 `tests/e2e/fake_server.c` 的 `handle()` 分支链（找到 `final_only` 分支）后添加：
 
 ```c
 } else if (strcmp(g_scenario, "tutorial_custom") == 0) {
@@ -141,7 +141,7 @@ stop_server
 } else {
 ```
 
-第二步，在 `tests/run_tests.sh` 的 PTY 测试小节之前加入：
+第二步，在 `tests/e2e/run_tests.sh` 的 PTY 测试小节之前加入：
 
 ```bash
 # ------------------------------------------------------------------ 教程示例：自定义场景
@@ -156,15 +156,15 @@ stop_server
 第三步，重新构建并运行：
 
 ```bash
-make tests/fake_server shellloom
-bash tests/run_tests.sh | tail -5
+make build/tests/fake_server build/bin/shellloom
+bash tests/e2e/run_tests.sh | tail -5
 ```
 
 应该看到 `passed:` 的数字比之前多 3（新增了 3 条断言），`failed: 0`。完成后可以保留这个场景，也可以撤销两处改动。
 
 ## 6. 可选的真实 PTY 测试
 
-`tests/test_pty.py` 只在 `python3` 可用时由脚本自动运行。它用 `openpty()` 启动一个真实伪终端，验证：
+`tests/e2e/test_pty.py` 只在 `python3` 可用时由脚本自动运行。它用 `openpty()` 启动一个真实伪终端，验证：
 
 - 退格修正（输入 `hello worldd` 后退格删除 `d`）；
 - 上箭头从历史取回上一行；
@@ -187,8 +187,10 @@ make tutorial-check
 - [ ] `make test` 输出 120 checks / 0 failures 与 `failed: 0`；
 - [ ] 能解释为什么测试里要设置 `SHELLLOOM_HOME` 与 `OPENAI_API_KEY=dummy`；
 - [ ] 完成上面的 `tutorial_custom` 场景并看到检查数增加；
-- [ ] 有 `python3` 时跑一次 `tests/test_pty.py`，看到 `pty ok`。
+- [ ] 有 `python3` 时跑一次 `tests/e2e/test_pty.py`，看到 `pty ok`。
 
-练习：在 `tests/test_unit.c` 的 `test_json()` 里加一条对 `j_stringify_compact()` 结果的检查，并让 `make test` 通过。
+练习：在 `tests/unit/test_unit.c` 的 `test_json()` 里加一条对 `j_stringify_compact()` 结果的检查，并让 `make test` 通过。
+
+扩展阅读：测试目录职责与构建产物布局见 [tests/README.md](../tests/README.md) 与 [docs/architecture.md](../docs/architecture.md)。
 
 下一章：[09 扩展练习](09-extending-shellloom.md)

@@ -85,14 +85,14 @@ shellloom logout deepseek        # 删除已保存的 DeepSeek key；不带参�
 ```bash
 # DeepSeek（官方 Responses API；内置 deepseek 预设已使用此配置）
 SHELLLOOM_HOME=/tmp/sl-demo-home DEEPSEEK_API_KEY=sk-... \
-  ./shellloom --provider openai-responses \
+  ./build/bin/shellloom --provider openai-responses \
     --api-base https://api.deepseek.com \
     --api-key-env DEEPSEEK_API_KEY \
     --model deepseek-flash \
     -p "列出当前目录的文件"
 
 # 仍想走 Chat Completions：
-# ./shellloom --provider openai-chat --api-base https://api.deepseek.com/v1 \
+# ./build/bin/shellloom --provider openai-chat --api-base https://api.deepseek.com/v1 \
 #   --api-key-env DEEPSEEK_API_KEY --model deepseek-v4-pro ...
 ```
 
@@ -112,26 +112,26 @@ SHELLLOOM_HOME=/tmp/sl-demo-home DEEPSEEK_API_KEY=sk-... \
 
 ## 5. 离线验证三种协议
 
-`tests/fake_server` 会按请求路径选择协议，所以可以用它分别跑通 Responses、Chat、Anthropic。每个实例独立计数，第一次请求返回工具调用，第二次返回最终回复：
+`build/tests/fake_server` 会按请求路径选择协议，所以可以用它分别跑通 Responses、Chat、Anthropic。每个实例独立计数，第一次请求返回工具调用，第二次返回最终回复：
 
 ```bash
-make shellloom tests/fake_server
+make build/bin/shellloom build/tests/fake_server
 REPO="$(pwd)"
 mkdir -p /tmp/sl-home /tmp/sl-chat /tmp/sl-anth
 
 # Chat Completions：/v1/chat/completions
-./tests/fake_server 18766 basic /tmp/sl-chat.log & CHAT_PID=$!
+./build/tests/fake_server 18766 basic /tmp/sl-chat.log & CHAT_PID=$!
 ( cd /tmp/sl-chat && SHELLLOOM_HOME=/tmp/sl-home OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" --provider openai-chat --model fake-chat \
+  "$REPO/build/bin/shellloom" --provider openai-chat --model fake-chat \
     --api-base http://127.0.0.1:18766/v1 --api-key-env OPENAI_API_KEY \
     -p "make chat.txt" )
 cat /tmp/sl-chat/chat.txt        # chat-ok
 kill $CHAT_PID
 
 # Anthropic Messages：/v1/messages
-./tests/fake_server 18767 basic /tmp/sl-anth.log & ANTH_PID=$!
+./build/tests/fake_server 18767 basic /tmp/sl-anth.log & ANTH_PID=$!
 ( cd /tmp/sl-anth && SHELLLOOM_HOME=/tmp/sl-home ANTHROPIC_API_KEY=dummy \
-  "$REPO/shellloom" --provider anthropic --model fake-claude \
+  "$REPO/build/bin/shellloom" --provider anthropic --model fake-claude \
     --api-base http://127.0.0.1:18767 --api-key-env ANTHROPIC_API_KEY \
     -p "make anth.txt" )
 cat /tmp/sl-anth/anth.txt        # anth-ok

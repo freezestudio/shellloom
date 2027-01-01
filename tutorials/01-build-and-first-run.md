@@ -21,17 +21,20 @@
 
 ```bash
 make
-./shellloom --version
+./build/bin/shellloom --version
 # 输出：shellloom 0.1.0
 
 make test
 ```
 
-`make` 会按模块把 `src/*/*.c` 编译到 `build/<模块>/` 下的目标文件，再链接成 `./shellloom`。可以显式选择编译器：
+`make` 会把 `src/*/*.c` 编译到 `build/obj/<模块>/` 下的目标文件，再链接成 `build/bin/shellloom`；测试二进制与 Web 生成头也在 `build/` 下。可以显式选择编译器或安装：
 
 ```bash
 make CC=clang      # 或 make CC=gcc
-make clean         # 删除 build/、二进制与测试产物
+make test-unit     # 只跑单元测试 build/tests/test_unit
+make test-e2e      # 只跑端到端测试 tests/e2e/run_tests.sh
+make install       # 可选：安装到 /usr/local/bin/shellloom（PREFIX=... 可改）
+make clean         # 删除 build/ 及旧布局遗留产物
 ```
 
 `make test` 先运行单元测试，再运行端到端测试（使用假模型服务）：
@@ -39,10 +42,10 @@ make clean         # 删除 build/、二进制与测试产物
 ```text
 120 checks, 0 failures
 
-passed: 501, failed: 0
+passed: 848, failed: 0
 ```
 
-> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 501 项；没有 `python3` 时该项被跳过，为 500 项。
+> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 848 项；没有 `python3` 时该项被跳过，为 847 项。
 
 教程自带的两个离线示例可以单独验证：
 
@@ -52,7 +55,7 @@ make tutorial-check
 
 ## 3. 第一次离线运行（一键脚本）
 
-`tutorials/examples/01-offline-quickstart.sh` 会启动 `tests/fake_server`，让它在 `basic` 场景下扮演模型，然后以 `-p` 无界面模式运行 ShellLoom。执行：
+`tutorials/examples/01-offline-quickstart.sh` 会启动 `build/tests/fake_server`，让它在 `basic` 场景下扮演模型，然后以 `-p` 无界面模式运行 ShellLoom。执行：
 
 ```bash
 bash tutorials/examples/01-offline-quickstart.sh
@@ -94,16 +97,16 @@ hello
 想看清每一步，可以在仓库根目录手动执行（端口被占用时换一个）：
 
 ```bash
-make shellloom tests/fake_server
+make build/bin/shellloom build/tests/fake_server
 rm -rf /tmp/sl-demo-home /tmp/sl-demo-work /tmp/sl-demo-requests.log
-./tests/fake_server 18765 basic /tmp/sl-demo-requests.log &
+./build/tests/fake_server 18765 basic /tmp/sl-demo-requests.log &
 SRV_PID=$!
 
 mkdir -p /tmp/sl-demo-home /tmp/sl-demo-work
 REPO="$(pwd)"
 ( cd /tmp/sl-demo-work && \
   SHELLLOOM_HOME=/tmp/sl-demo-home OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" \
+  "$REPO/build/bin/shellloom" \
     --model fake-model \
     --api-base http://127.0.0.1:18765/v1 \
     --api-key-env OPENAI_API_KEY \
@@ -153,7 +156,7 @@ ls -R /tmp/sl-demo-home/sessions/*/
 ```bash
 shellloom login openai      # 或 shellloom login anthropic / deepseek ...
 mkdir -p /tmp/sl-first && cd /tmp/sl-first
-"$REPO/shellloom" -p "创建 hello.txt，内容为 hello，然后运行 cat hello.txt 确认"
+"$REPO/build/bin/shellloom" -p "创建 hello.txt，内容为 hello，然后运行 cat hello.txt 确认"
 ```
 
 这里的 `$REPO` 需要指向仓库根目录（新开终端时重新设置）。不同提供方、模型与自定义端点的配置方法见 [第 2 章](02-models-and-providers.md)。
@@ -162,7 +165,7 @@ mkdir -p /tmp/sl-first && cd /tmp/sl-first
 
 ## 7. 本章验收与练习
 
-- [ ] `make` 生成 `./shellloom`，`make test` 全部通过；
+- [ ] `make` 生成 `build/bin/shellloom`，`make test` 全部通过；
 - [ ] `bash tutorials/examples/01-offline-quickstart.sh` 能输出 `All done. Created proof.txt.`，且工作目录生成 `hello` 的 `proof.txt`；
 - [ ] 在会话目录里找到 `transcript.json`、`.state/meta.json` 与 `log/outputs/t001_c1.txt`。
 

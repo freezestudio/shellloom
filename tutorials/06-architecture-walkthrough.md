@@ -7,22 +7,27 @@
 ```
 src/
 ├── cli/          main.c             命令行、子命令、模式与会话选择
-├── ui/           repl.c lineedit.c  交互循环、斜杠命令、行编辑
-├── runtime/      agent.c session.c events.c  回合循环、工具、会话、上下文块、导出、JSON 事件流
+├── ui/           repl.c lineedit.c web.c  交互循环、斜杠命令、行编辑、本机 Web 服务
+├── integrations/ acp.c mcp.c        ACP stdio 服务与 MCP 客户端
+├── runtime/      agent.c session.c events.c snapshot.c worktree.c  回合循环、工具、会话、上下文块、导出、JSON 事件流、快照与 worktree
 ├── provider/     provider.c         三种协议的请求/响应与格式转换
-├── config/       config.c auth.c    配置合并、凭据、价格与窗口表查询
+├── config/       config.c auth.c    配置合并、凭据、价格与窗口表查询、profiles
 ├── core/         util.c json.c sha256.c http.c
-└── generated/    提示词、默认配置、价格/窗口表（随上游生成）
+└── generated/    提示词、默认配置、价格/窗口表（随源码提交的生成物）
+assets/web/      Web 页面模板
+tools/           embed.sh（文本资源嵌入 C 头文件）
+tests/           unit/test_unit.c、e2e/{fake_server.c,run_tests.sh,test_pty.py}、fixtures/mcp_stub.sh
+build/           构建产物：bin/、obj/<模块>/、generated/web_assets.h、tests/
 ```
 
 依赖方向：
 
 ```text
-cli → ui → runtime → provider → config → core
-                  └─────────────→ core
+cli → ui / integrations → runtime → provider → config → core
+                 └──────────────→ config/core
 ```
 
-构建时 Makefile 把各模块目录都加入 `-I` 包含路径，所以源码里可以直接写 `#include "json.h"`。目标文件按源码相对路径生成到 `build/<模块>/` 下。
+构建时 Makefile 把各模块目录与 `build/generated/` 加入 `-I` 包含路径，所以源码里可以直接写 `#include "json.h"` 与 `#include "web_assets.h"`。目标文件按源码相对路径生成到 `build/obj/<模块>/` 下；主程序在 `build/bin/shellloom`，测试二进制在 `build/tests/`。
 
 ## 2. 入口：`src/cli/main.c`
 
@@ -142,7 +147,7 @@ anthropic        → anth_send()       → POST {api_base}/v1/messages
 ## 7. 会话与上下文：`src/runtime/session.c`
 
 - 会话 ID 生成、目录创建、按目录/前缀查找、标题读取；
-- `session_context_block()`：环境信息、用户/项目指令、技能列表；
+- `session_context_block()`：环境信息、用户/项目指令、技能列表、`<mcp_servers>` 列表；
 - `session_export_markdown()` / `session_export_html()`：从 `journal.jsonl` 生成导出；
 - `session_fork()` 复制目录；`session_trash()` 将目录移入 `.trash/`。
 
@@ -155,7 +160,9 @@ anthropic        → anth_send()       → POST {api_base}/v1/messages
 | `src/core/sha256.c` | SHA-256（用于 transcript 变化检测与 `src_hash`） |
 | `src/core/http.c` | libcurl POST、流式分块回调、取消检查、空闲超时、重试所需状态 |
 | `src/config/config.c` | 默认值、全局/会话配置、信任决定、`pricing_lookup`、`context_window_for_model` |
-| `src/config/auth.c` | 环境变量优先的 key 读取、`auth.json` 写入（0600）、隐藏输入 |
+| `src/config/auth.c` | 环境变量优先的 key 读取、`auth.json` 写入（0600）、隐藏输入、ChatGPT OAuth 与 Google ADC token 刷新 |
+| `src/integrations/mcp.c` / `acp.c` | MCP 客户端（stdio/HTTP）与 ACP v1 stdio 服务 |
+| `src/ui/web.c` / `assets/web/index.html` | 本机 Web UI 服务与页面模板（模板在构建时嵌入） |
 
 ## 9. 落盘与并发
 
@@ -171,7 +178,7 @@ anthropic        → anth_send()       → POST {api_base}/v1/messages
 1. **CLI/交互**：`src/cli/main.c` → `src/ui/repl.c` → `agent_submit()` / `run_turn()`；
 2. **协议**：`src/provider/provider.h` 的 `ModelReply` → `provider_send()` → 三个 `*_send` → `sse_*` 与 `*_consume`；
 3. **上下文**：`session_context_block()` → `agent_load_transcript_if_edited()` → `agent_save_transcript()` / `restore_last_good()`；
-4. **测试**：`tests/fake_server.c` 的 `handle()` → `tests/run_tests.sh` 的 `basic` 用例。
+4. **测试**：`tests/e2e/fake_server.c` 的 `handle()` → `tests/e2e/run_tests.sh` 的 `basic` 用例。
 
 练习：在 `run_turn()` 循环开头临时加一行调试输出（打印 `turn` 与条目数），重新 `make` 后运行 `tutorials/examples/01-offline-quickstart.sh`，观察回合推进；完成后记得撤销这行调试代码。
 

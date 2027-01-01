@@ -38,11 +38,11 @@ make
 REPO="$(pwd)"
 TMP="$(mktemp -d /tmp/sl-version-demo.XXXXXX)"
 mkdir -p "$TMP/home" "$TMP/work"
-./tests/fake_server 18773 final_only "$TMP/req.log" > "$TMP/srv.log" 2>&1 & SRV_PID=$!
+./build/tests/fake_server 18773 final_only "$TMP/req.log" > "$TMP/srv.log" 2>&1 & SRV_PID=$!
 sleep 0.2
 ( cd "$TMP/work" && printf '/version\n/help\n/quit\n' | \
   SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" --model fake-model \
+  "$REPO/build/bin/shellloom" --model fake-model \
     --api-base http://127.0.0.1:18773/v1 --api-key-env OPENAI_API_KEY ) 2>/dev/null | grep '^shellloom'
 kill $SRV_PID
 rm -rf "$TMP"
@@ -50,7 +50,7 @@ rm -rf "$TMP"
 
 预期能看到两行 `shellloom 0.1.0`（横幅与 `/version` 的输出）。完成后可撤销：`git restore src/ui/repl.c`。
 
-进阶：在 `tests/run_tests.sh` 的交互管道用例旁边，为 `/version` 增加一条 `check_has` 断言，再运行 `make test`。
+进阶：在 `tests/e2e/run_tests.sh` 的交互管道用例旁边，为 `/version` 增加一条 `check_has` 断言，再运行 `make test`。
 
 ## 练习 2：修改会话配置，观察输出截断（20 分钟）
 
@@ -64,10 +64,10 @@ TMP="$(mktemp -d /tmp/sl-truncate-demo.XXXXXX)"
 mkdir -p "$TMP/home" "$TMP/work"
 
 # 1) 用 final_only 建一个会话（1 次请求）
-./tests/fake_server 18771 final_only "$TMP/req-a.log" > "$TMP/srv-a.log" 2>&1 & SRV_A=$!
+./build/tests/fake_server 18771 final_only "$TMP/req-a.log" > "$TMP/srv-a.log" 2>&1 & SRV_A=$!
 sleep 0.2
 ( cd "$TMP/work" && SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" --model fake-model --api-base http://127.0.0.1:18771/v1 \
+  "$REPO/build/bin/shellloom" --model fake-model --api-base http://127.0.0.1:18771/v1 \
   --api-key-env OPENAI_API_KEY -p "prepare session" >/dev/null 2>&1 )
 kill $SRV_A
 
@@ -75,7 +75,7 @@ SD="$(ls -dt "$TMP/home"/sessions/*/ | head -1)"
 SD="${SD%/}"
 
 # 2) 启动 big_output 假服务，并改写会话配置
-./tests/fake_server 18772 big_output "$TMP/req-big.log" > "$TMP/srv-big.log" 2>&1 & SRV_B=$!
+./build/tests/fake_server 18772 big_output "$TMP/req-big.log" > "$TMP/srv-big.log" 2>&1 & SRV_B=$!
 sleep 0.2
 python3 - "$SD/config.json" <<'PY'
 import json, sys
@@ -90,7 +90,7 @@ PY
 
 # 3) 恢复该会话并让它触发 seq 1 20000 的工具调用
 ( cd "$TMP/work" && SHELLLOOM_HOME="$TMP/home" OPENAI_API_KEY=dummy \
-  "$REPO/shellloom" --resume "$(basename "$SD")" -p "big output" )
+  "$REPO/build/bin/shellloom" --resume "$(basename "$SD")" -p "big output" )
 
 # 4) 验证
 grep -c 'chars truncated' "$SD/transcript.json"        # 1
@@ -112,7 +112,7 @@ rm -rf "$TMP"
 
 ### A. 新增一个协议场景，验证用量上限停止
 
-在 `tests/fake_server.c` 增加一个场景，让第一次请求返回类型为 `subscription_sharing_usage_limit_exceeded` 的错误（例如 `{"error":{"type":"subscription_sharing_usage_limit_exceeded","message":"..."}}`），然后写端到端测试断言：
+在 `tests/e2e/fake_server.c` 增加一个场景，让第一次请求返回类型为 `subscription_sharing_usage_limit_exceeded` 的错误（例如 `{"error":{"type":"subscription_sharing_usage_limit_exceeded","message":"..."}}`），然后写端到端测试断言：
 
 - 无界面运行退出码为 1；
 - 会话 `.state/meta.json` 的 `status` 为 `stopped_usage_limit`；
@@ -124,7 +124,7 @@ rm -rf "$TMP"
 
 在 `src/cli/main.c` 的 `cmd_sessions()` 里增加一个 `show` 分支：打印匹配到的会话目录、`session.json` 字段与 `.state/meta.json` 中的 `turn`、`model_calls`、`status`、`cost_usd`。
 
-验收：`shellloom sessions show <前缀>` 对唯一前缀成功、对不存在的 ID 返回非零；在 `tests/run_tests.sh` 增加断言。可复用 `resolve_session_arg()` 与 `config_read_json()`。
+验收：`shellloom sessions show <前缀>` 对唯一前缀成功、对不存在的 ID 返回非零；在 `tests/e2e/run_tests.sh` 增加断言。可复用 `resolve_session_arg()` 与 `config_read_json()`。
 
 ### C. 为一种新协议做接入设计（不要求实现完整）
 
@@ -133,7 +133,7 @@ rm -rf "$TMP"
 - `src/config/config.h`：新增 provider 常量；`src/config/config.c`：`provider_default_api_base()` / `provider_default_api_key_env()` / `provider_default_model()`、`provider_image_part()`；
 - `src/provider/provider.c`：`provider_valid_name()`、`provider_send()` 分派，新增 `*_send()` 以及请求构造/响应解析；
 - `src/cli/main.c` 与 `src/ui/repl.c`：帮助文本与 `/provider` 的可选值；
-- `tests/fake_server.c` 与 `tests/run_tests.sh`：协议路径判断、场景与端到端测试；
+- `tests/e2e/fake_server.c` 与 `tests/e2e/run_tests.sh`：协议路径判断、场景与端到端测试；
 - 根 `README.md`：更新能力与对照表。
 
 ### D. 为 README 的“未实现”列表挑一项做小步实现

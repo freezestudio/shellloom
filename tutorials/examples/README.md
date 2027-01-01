@@ -1,6 +1,6 @@
 # 教程示例
 
-这里的脚本全部可以**离线**运行：使用 `tests/fake_server`（本机假模型服务）与临时 `SHELLLOOM_HOME`，不需要真实 API key，也不会修改仓库里的文件。运行前会通过 `make` 构建 `shellloom` 与 `tests/fake_server`。
+这里的脚本全部可以**离线**运行：使用 `build/tests/fake_server`（本机假模型服务）与临时 `SHELLLOOM_HOME`，不需要真实 API key，也不会修改仓库里的文件。运行前会通过 `make` 构建 `build/bin/shellloom` 与 `build/tests/fake_server`。
 
 从仓库根目录运行：
 

@@ -2,7 +2,6 @@
 #define _DARWIN_C_SOURCE
 #include "session.h"
 #include "config.h"
-#include "mcp.h"
 #include "prompt_text.h"
 #include "util.h"
 
@@ -160,6 +159,12 @@ static int cmp_str_desc(const void *a, const void *b) {
     const char *sa = *(const char *const *)a;
     const char *sb = *(const char *const *)b;
     return strcmp(sb, sa);
+}
+
+static int cmp_str_asc(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
 }
 
 char **session_list_all(int *count) {
@@ -723,10 +728,34 @@ char *session_context_block(const char *cwd, int include_project) {
     if (skills && *skills) sb_addf(&sb, "\n%s", skills);
     free(skills);
     {
+        /* 不直接依赖 integrations/mcp.c：这里只读取 settings.mcp_servers 的服务器名注入上下文。 */
         Json *settings = settings_read();
-        char *note = mcp_context_note(settings);
-        if (note) sb_addf(&sb, "\n%s", note);
-        free(note);
+        Json *servers = j_get(settings, "mcp_servers");
+        char **names = NULL;
+        int nn = 0;
+        if (servers && servers->type == J_OBJ) {
+            for (size_t i = 0; i < servers->u.obj.len; i++) {
+                const char *k = servers->u.obj.mem[i].key;
+                Json *v = servers->u.obj.mem[i].val;
+                if (!k || !*k || !v || v->type != J_OBJ) continue;
+                const char *cmd = j_get_str(v, "command");
+                const char *url = j_get_str(v, "url");
+                if ((!cmd || !*cmd) && (!url || !*url)) continue;
+                names = xrealloc(names, (size_t)(nn + 1) * sizeof(char *));
+                names[nn++] = xstrdup(k);
+            }
+        }
+        if (nn > 0) {
+            qsort(names, (size_t)nn, sizeof(char *), cmp_str_asc);
+            sb_add(&sb, "\n<mcp_servers>\nMCP servers the person has set up, reached from bash: "
+                        "`shellloom mcp tools <server>` lists a server's tools, `shellloom mcp tools <server> <tool>` "
+                        "shows one with its input schema, and `shellloom mcp call <server> <tool> '<JSON arguments>'` "
+                        "calls it.\n");
+            for (int i = 0; i < nn; i++) sb_addf(&sb, "- %s\n", names[i]);
+            sb_add(&sb, "</mcp_servers>");
+        }
+        for (int i = 0; i < nn; i++) free(names[i]);
+        free(names);
         j_free(settings);
     }
     sb_add(&sb, "\n</context>\n\n");

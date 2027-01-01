@@ -1,4 +1,21 @@
 # ShellLoom — 纯 C 智能体运行框架
+#
+# 目录约定：
+#   src/           C 源码（core/config/provider/runtime/integrations/ui/cli/generated）
+#   assets/        非代码资源（Web 页面模板等）
+#   tools/         构建辅助脚本（将文本资源嵌入 C 头文件）
+#   tests/unit/    单元测试源码
+#   tests/e2e/     端到端测试脚本与假模型服务源码
+#   tests/fixtures/ 测试夹具（MCP stub 等）
+#   build/         所有生成物（目标文件、依赖文件、可执行文件、生成的头文件）；可安全删除
+#
+# 常用目标：
+#   make / make all        构建 build/bin/shellloom
+#   make test              运行单元测试 + 端到端测试（make test-unit / make test-e2e 可分开）
+#   make tutorial-check    运行教程离线示例
+#   make install           安装到 $(PREFIX)/bin/shellloom（默认 /usr/local/bin）
+#   make clean             删除 build/ 与旧布局遗留产物
+
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 CURL_CFLAGS := $(shell $(PKG_CONFIG) --cflags libcurl 2>/dev/null)
@@ -6,46 +23,92 @@ CURL_LIBS := $(shell $(PKG_CONFIG) --libs libcurl 2>/dev/null)
 ifeq ($(strip $(CURL_LIBS)),)
 CURL_LIBS := -lcurl
 endif
+
+PREFIX ?= /usr/local
+BUILD_DIR := build
+OBJ_DIR := $(BUILD_DIR)/obj
+GENDIR := $(BUILD_DIR)/generated
+BIN_DIR := $(BUILD_DIR)/bin
+TEST_DIR := $(BUILD_DIR)/tests
+
+BIN := $(BIN_DIR)/shellloom
+FAKE_SERVER := $(TEST_DIR)/fake_server
+UNIT_TEST := $(TEST_DIR)/test_unit
+
 CFLAGS ?= -O2 -g
-# 源码按职责分层（见 README“代码结构”），头文件按模块目录加入包含路径。
-INCLUDES := -Isrc/core -Isrc/config -Isrc/provider -Isrc/runtime -Isrc/ui -Isrc/cli -Isrc/generated
+# 头文件按领域模块加入包含路径；生成的 Web 资源头也作为生成物参与构建。
+INCLUDES := -Isrc/core -Isrc/config -Isrc/provider -Isrc/runtime -Isrc/integrations -Isrc/ui -Isrc/cli -Isrc/generated -I$(GENDIR)
 CFLAGS += -std=c11 -Wall -Wextra -MMD -MP -pthread $(INCLUDES) $(CURL_CFLAGS)
 LDLIBS += $(CURL_LIBS) -lm -pthread
 
 SRC := $(sort $(wildcard src/*/*.c))
-OBJ := $(patsubst src/%.c,build/%.o,$(SRC))
+OBJ := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRC))
 DEPS := $(OBJ:.o=.d)
-BIN := shellloom
 
 all: $(BIN)
 
-$(BIN): $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+$(BIN_DIR) $(TEST_DIR):
+	@mkdir -p $@
 
-build/%.o: src/%.c
+$(BIN): $(OBJ) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
+
+$(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-tests/fake_server: tests/fake_server.c
+# Web UI 页面模板 -> build/generated/web_assets.h（不把生成物写入源码树）
+$(GENDIR)/web_assets.h: assets/web/index.html tools/embed.sh
+	@mkdir -p $(dir $@)
+	sh tools/embed.sh assets/web/index.html $@ SL_WEB_HTML
+
+$(OBJ_DIR)/ui/web.o: $(GENDIR)/web_assets.h
+
+$(FAKE_SERVER): tests/e2e/fake_server.c | $(TEST_DIR)
 	$(CC) -O2 -Wall -Wextra -o $@ $<
 
-# 单元测试只链接库式模块，不链接 CLI、终端界面与会话循环。
-UNIT_EXCLUDE := build/cli/main.o build/ui/repl.o build/ui/lineedit.o build/runtime/session.o build/runtime/agent.o build/runtime/events.o build/runtime/acp.o build/runtime/web.o
-tests/test_unit: tests/test_unit.c $(OBJ)
-	$(CC) $(CFLAGS) -o $@ tests/test_unit.c $(filter-out $(UNIT_EXCLUDE),$(OBJ)) $(LDLIBS)
+# 单元测试只链接库式模块，不链接 CLI、终端界面、会话循环与外部集成服务。
+UNIT_EXCLUDE := \
+	$(OBJ_DIR)/cli/main.o \
+	$(OBJ_DIR)/ui/repl.o \
+	$(OBJ_DIR)/ui/lineedit.o \
+	$(OBJ_DIR)/ui/web.o \
+	$(OBJ_DIR)/runtime/session.o \
+	$(OBJ_DIR)/runtime/agent.o \
+	$(OBJ_DIR)/runtime/events.o \
+	$(OBJ_DIR)/integrations/acp.o
 
-test: $(BIN) tests/fake_server tests/test_unit
-	./tests/test_unit
-	./tests/run_tests.sh
+$(UNIT_TEST): tests/unit/test_unit.c $(OBJ) | $(TEST_DIR)
+	$(CC) $(CFLAGS) -o $@ tests/unit/test_unit.c $(filter-out $(UNIT_EXCLUDE),$(OBJ)) $(LDLIBS)
 
-# 教程示例完全离线运行（使用 tests/fake_server，不需要真实 API key）。
-tutorial-check: $(BIN) tests/fake_server
+test-unit: $(UNIT_TEST)
+	$(UNIT_TEST)
+
+test-e2e: $(BIN) $(FAKE_SERVER)
+	SHELLLOOM_BIN="$(abspath $(BIN))" SHELLLOOM_FAKE_SERVER="$(abspath $(FAKE_SERVER))" bash tests/e2e/run_tests.sh
+
+test: test-unit test-e2e
+	@:
+
+# 教程示例完全离线运行（使用构建出的假模型服务，不需要真实 API key）。
+tutorial-check: $(BIN) $(FAKE_SERVER)
+	SHELLLOOM_BIN="$(abspath $(BIN))" SHELLLOOM_FAKE_SERVER="$(abspath $(FAKE_SERVER))" \
 	SHELLLOOM_NO_CATALOG_SYNC=1 bash tutorials/examples/01-offline-quickstart.sh
+	SHELLLOOM_BIN="$(abspath $(BIN))" SHELLLOOM_FAKE_SERVER="$(abspath $(FAKE_SERVER))" \
 	SHELLLOOM_NO_CATALOG_SYNC=1 bash tutorials/examples/02-session-tour.sh
 
+install: $(BIN)
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 755 "$(BIN)" "$(DESTDIR)$(PREFIX)/bin/shellloom"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/shellloom"
+
 clean:
-	rm -rf build $(BIN) tests/fake_server tests/test_unit
+	rm -rf $(BUILD_DIR)
+	# 兼容清理旧布局遗留产物
+	rm -rf shellloom tests/fake_server tests/test_unit tests/test_unit.d tests/test_unit.dSYM
 
 -include $(DEPS)
 
-.PHONY: all test tutorial-check clean
+.PHONY: all test test-unit test-e2e tutorial-check install uninstall clean
