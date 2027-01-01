@@ -1039,6 +1039,31 @@ check_file_has "$(sd)/log/journal.jsonl" '"model":"switched-model","before":"fak
 check_file_has "$(sd)/config.json" '"model": "switched-model"' "repl /model saved to session config"
 stop_server
 
+# ------------------------------------------------------------------ 25a. models / check 子命令
+new_bare_case models_cmd
+client models
+check_eq "$RC" "0" "models exit code"
+MODELS_OUT="$(cat "$CASE/stdout")"
+check_has "$MODELS_OUT" "Default: openai-responses · gpt-6.1-sol" "models shows default"
+check_has "$MODELS_OUT" "deepseek-v4-pro" "models lists built-in catalog"
+client models --provider anthropic
+check_eq "$RC" "0" "models anthropic exit code"
+check_has "$(cat "$CASE/stdout")" "Default: anthropic · claude-opus-5-5" "models provider default"
+client models --sync
+check_eq "$RC" "1" "models sync unsupported exit code"
+check_has "$(cat "$CASE/stderr")" "--sync is not implemented" "models sync notice"
+
+new_case check_cmd basic
+client check --provider openai-responses --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY --model fake-model
+check_eq "$RC" "0" "check exit code"
+CHECK_OUT="$(cat "$CASE/stdout")"
+check_has "$CHECK_OUT" "ShellLoom 0.1.0 check: openai-responses" "check header"
+check_has "$CHECK_OUT" "OK agent run: status done after 2 model calls" "check agent run"
+check_has "$CHECK_OUT" "OK function tool call (bash) accepted and executed" "check tool call"
+check_has "$CHECK_OUT" "tokens: input 250 (cached 50), output 35" "check tokens"
+check_has "$CHECK_OUT" "All checks passed." "check summary"
+stop_server
+
 # ------------------------------------------------------------------ 25b. skills / stats / gc 子命令
 new_bare_case skills_cmd
 mkdir -p "$HOME_DIR/skills/release" "$WORK/.shellloom/skills/project"

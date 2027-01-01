@@ -12,7 +12,7 @@ make test
 
 1. 构建 `shellloom`、`tests/fake_server`、`tests/test_unit`；
 2. 运行 `./tests/test_unit`：只链接 `core`、`config`、`provider` 的对象文件，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 120 项检查；
-3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 474 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 473 项）。
+3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 487 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 486 项）。
 
 单独运行：
 

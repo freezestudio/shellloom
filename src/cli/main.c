@@ -102,6 +102,8 @@ static void print_help(FILE *f) {
         "  skills                        list the skills visible in this directory\n"
         "  stats [--days N] [--by-model]  token/cost usage across recent sessions\n"
         "  gc [--days N] [--dry-run]     clean old trash and orphan call traces\n"
+        "  models [--provider NAME]      show the default model and built-in catalog\n"
+        "  check [SERVICE] [--provider P] [--api-base URL] [--model M]  live tiny agent check\n"
         "  doctor                        offline environment self-check\n"
         "  version                       show version\n"
         "\n"
@@ -790,6 +792,145 @@ static int cmd_gc(int argc, char **argv) {
     return 0;
 }
 
+
+static int cmd_models(int argc, char **argv) {
+    const char *provider_arg = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) provider_arg = argv[++i];
+        else if (starts_with(argv[i], "--provider=")) provider_arg = argv[i] + 11;
+        else if (strcmp(argv[i], "--sync") == 0 || starts_with(argv[i], "--catalog-url")) {
+            fprintf(stderr, "models: --sync is not implemented; showing the built-in catalog only.\n");
+            return 1;
+        } else { fprintf(stderr, "models: unknown option %s\n", argv[i]); return 1; }
+    }
+    Json *settings = settings_read();
+    const char *provider = provider_arg ? provider_arg : j_get_str(settings, "provider");
+    if (!provider || !*provider) provider = SL_PROVIDER_RESPONSES;
+    if (!provider_valid_name(provider)) {
+        fprintf(stderr, "Unknown provider %s; choose openai-responses, anthropic or openai-chat.\n", provider);
+        j_free(settings);
+        return 2;
+    }
+    const char *settings_prov = j_get_str(settings, "provider");
+    if (!settings_prov || !*settings_prov) settings_prov = SL_PROVIDER_RESPONSES;
+    const char *model = (strcmp(settings_prov, provider) == 0) ? j_get_str(settings, "model") : NULL;
+    if (!model || !*model) model = provider_default_model(provider);
+    const char *base = j_get_str(settings, "api_base");
+    if (!base || !*base) base = provider_default_api_base(provider);
+    printf("Default: %s · %s · %s\n", provider, model ? model : "(no model)", base ? base : "");
+    size_t np = sizeof(SL_PRICES) / sizeof(SL_PRICES[0]);
+    size_t nw = sizeof(SL_CONTEXT_WINDOWS) / sizeof(SL_CONTEXT_WINDOWS[0]);
+    printf("Built-in catalog: %zu priced models, %zu context-window models\n", np, nw);
+    for (size_t i = 0; i < nw; i++) {
+        const char *name = SL_CONTEXT_WINDOWS[i].name;
+        const PriceEntry *pe = pricing_lookup(name);
+        if (pe) {
+            printf("  %-28s window %8lld  input $%.2f/M  output $%.2f/M\n", name, SL_CONTEXT_WINDOWS[i].window,
+                   pe->input * 1e6, pe->output * 1e6);
+        } else {
+            printf("  %-28s window %8lld\n", name, SL_CONTEXT_WINDOWS[i].window);
+        }
+    }
+    j_free(settings);
+    return 0;
+}
+
+static int cmd_check(int argc, char **argv) {
+    const char *service = NULL, *prov_arg = NULL, *base_arg = NULL, *env_arg = NULL, *model_arg = NULL;
+    const char *effort_arg = "low";
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) prov_arg = argv[++i];
+        else if (starts_with(argv[i], "--provider=")) prov_arg = argv[i] + 11;
+        else if (strcmp(argv[i], "--api-base") == 0 && i + 1 < argc) base_arg = argv[++i];
+        else if (starts_with(argv[i], "--api-base=")) base_arg = argv[i] + 11;
+        else if (strcmp(argv[i], "--api-key-env") == 0 && i + 1 < argc) env_arg = argv[++i];
+        else if (starts_with(argv[i], "--api-key-env=")) env_arg = argv[i] + 14;
+        else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_arg = argv[++i];
+        else if (starts_with(argv[i], "--model=")) model_arg = argv[i] + 8;
+        else if (strcmp(argv[i], "--effort") == 0 && i + 1 < argc) effort_arg = argv[++i];
+        else if (starts_with(argv[i], "--effort=")) effort_arg = argv[i] + 9;
+        else if (argv[i][0] == '-') { fprintf(stderr, "check: unknown option %s\n", argv[i]); return 2; }
+        else if (!service) service = argv[i];
+        else { fprintf(stderr, "check: unexpected argument %s\n", argv[i]); return 2; }
+    }
+    const Service *svc = service ? find_service(service) : NULL;
+    if (service && !svc) {
+        fprintf(stderr, "Unknown service %s.\n", service);
+        return 2;
+    }
+    Json *settings = settings_read();
+    Json *ov = j_obj();
+    const char *provider = prov_arg ? prov_arg : (svc ? svc->provider : j_get_str(settings, "provider"));
+    if (!provider || !*provider) provider = SL_PROVIDER_RESPONSES;
+    if (!provider_valid_name(provider)) {
+        fprintf(stderr, "Unknown provider %s.\n", provider);
+        j_free(ov); j_free(settings);
+        return 2;
+    }
+    const char *base = base_arg ? base_arg : (svc ? svc->api_base : j_get_str(settings, "api_base"));
+    const char *env = env_arg ? env_arg : (svc ? svc->env : j_get_str(settings, "api_key_env"));
+    const char *model = model_arg ? model_arg : (svc ? svc->model : j_get_str(settings, "model"));
+    if (!model || !*model) model = provider_default_model(provider);
+    if (!model || !*model) {
+        fprintf(stderr, "check needs a model: pass --model NAME.\n");
+        j_free(ov); j_free(settings);
+        return 2;
+    }
+    override_set(ov, "provider", provider);
+    if (base && *base) override_set(ov, "api_base", base);
+    if (env && *env) override_set(ov, "api_key_env", env);
+    override_set(ov, "model", model);
+    override_set(ov, "effort", effort_arg);
+    char tmpl[] = "/tmp/shellloom-check-XXXXXX";
+    if (!mkdtemp(tmpl)) { fprintf(stderr, "check: could not create temporary directory\n"); j_free(ov); j_free(settings); return 1; }
+    char *td = xstrdup(tmpl);
+    char *sdir = path_join(td, "session");
+    char *work = path_join(td, "work");
+    mkdir_p(sdir, 0700);
+    mkdir_p(work, 0755);
+    Json *cfg = config_new_session_json(work, 0, settings, ov);
+    j_obj_set_num(cfg, "max_turns", 6);
+    j_obj_set_bool(cfg, "status_line", 0);
+    char *cpath = path_join(sdir, "config.json");
+    config_write_json(cpath, cfg);
+    free(cpath);
+    const char *base_now = j_get_str(cfg, "api_base");
+    const char *model_now = j_get_str(cfg, "model");
+    printf("ShellLoom %s check: %s at %s (model %s, effort %s)\n", SL_VERSION, provider,
+           base_now ? base_now : "", model_now ? model_now : "", effort_arg);
+    char *tpath = path_join(sdir, "task.md");
+    const char *task = "Use the bash tool to run: printf 'shellloom-check\\n'\nThen reply with the command output.\n";
+    write_file_atomic(tpath, task, strlen(task), 0644);
+    free(tpath);
+    Agent *a = agent_new(sdir, 0);
+    char *status = NULL, *summary = NULL;
+    int rc = agent_run_headless(a, &status, &summary);
+    Json *meta = a->meta;
+    long calls = (long)j_get_num(meta, "model_calls", 0);
+    int done = status && strcmp(status, "done") == 0;
+    printf("  %s agent run: status %s after %ld model calls\n", done ? "OK" : "FAIL", status ? status : "error", calls);
+    Json *items = a->items;
+    int outputs = 0;
+    for (size_t i = 0; i < j_len(items); i++) {
+        Json *it = j_arr_get(items, i);
+        if (it && strcmp(j_get_str(it, "type") ? j_get_str(it, "type") : "", "function_call_output") == 0) outputs++;
+    }
+    printf("  %s function tool call (bash) accepted and executed (%d result%s)\n", outputs > 0 ? "OK" : "FAIL",
+           outputs, outputs == 1 ? "" : "s");
+    if (!done && summary && *summary) printf("  detail: %s\n", summary);
+    long in = (long)j_get_num(meta, "input_tokens", 0), cached = (long)j_get_num(meta, "cached_tokens", 0);
+    long out = (long)j_get_num(meta, "output_tokens", 0);
+    printf("  tokens: input %ld (cached %ld), output %ld\n", in, cached, out);
+    int ok = rc == 0 && done && outputs > 0;
+    printf("%s\n", ok ? "All checks passed." : "Some checks failed.");
+    agent_free(a);
+    free(status); free(summary);
+    j_free(cfg); j_free(ov); j_free(settings);
+    rm_rf(td);
+    free(sdir); free(work); free(td);
+    return ok ? 0 : 1;
+}
+
 /* ------------------------------------------------------------------ 运行辅助 */
 
 static int ask_trust(const char *cwd) {
@@ -984,8 +1125,10 @@ int main(int argc, char **argv) {
         if (strcmp(cmd, "skills") == 0) return cmd_skills();
         if (strcmp(cmd, "stats") == 0) return cmd_stats(argc - 2, argv + 2);
         if (strcmp(cmd, "gc") == 0) return cmd_gc(argc - 2, argv + 2);
-        if (strcmp(cmd, "web") == 0 || strcmp(cmd, "check") == 0 || strcmp(cmd, "models") == 0 ||
-            strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 || strcmp(cmd, "update") == 0) {
+        if (strcmp(cmd, "models") == 0) return cmd_models(argc - 2, argv + 2);
+        if (strcmp(cmd, "check") == 0) return cmd_check(argc - 2, argv + 2);
+        if (strcmp(cmd, "web") == 0 || strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 ||
+            strcmp(cmd, "update") == 0) {
             return cmd_unavailable(cmd);
         }
     }

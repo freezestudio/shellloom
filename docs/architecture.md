@@ -36,7 +36,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
-| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/trace/skills/stats/gc/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
 | TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
