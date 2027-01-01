@@ -416,6 +416,49 @@ check_not_has "$REQ2" '"annotations"' "deepseek message annotations stripped"
 check_not_has "$REQ2" '"logprobs"' "deepseek message logprobs stripped"
 stop_server
 
+# ------------------------------------------------------------------ 15c. DeepSeek 非流式 reasoning 往返
+new_case deepseek_json deepseek_reasoning_once --json
+mkdir -p "$CASE/sess"
+printf 'You are a coding agent. transcript={transcript_path} image={image_part}\n' > "$CASE/sess/prompt.md"
+cat > "$CASE/sess/config.json" <<EOF
+{"provider":"openai-responses","model":"deepseek-flash","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":false,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"context_window":1048576,"parallel_tool_calls":true,"prompt_cache_key":true,"keep_reasoning_items":true,"send_reasoning":"auto"}
+EOF
+printf 'think deepseek non-stream\n' > "$CASE/sess/task.md"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "deepseek non-stream exit code"
+check_file_eq "$CASE/stdout" "Reasoning round trip done." "deepseek non-stream stdout"
+check_file_eq "$WORK/ds.txt" "ds-reasoned" "deepseek non-stream tool ran"
+check_file_has "$CASE/sess/transcript.json" '"type": "reasoning_text"' "deepseek non-stream reasoning kept"
+check_file_has "$CASE/sess/.state/meta.json" '"reasoning_tokens": 5' "deepseek non-stream reasoning tokens"
+REQ1="$(req_chunk 1 "$REQLOG")"
+check_has "$REQ1" '"stream":false' "deepseek non-stream flag"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ2" '"type":"reasoning_text","text":"DeepSeek thinking."' "deepseek non-stream reasoning sent back"
+stop_server
+
+# ------------------------------------------------------------------ 15d. parallel_tool_calls 跨协议配置
+new_case parallel_resp basic
+printf '{"parallel_tool_calls": false}\n' > "$HOME_DIR/config.json"
+run_resp "Create proof.txt"
+check_eq "$RC" "0" "parallel responses exit code"
+check_file_has "$(sd)/config.json" '"parallel_tool_calls": false' "parallel_tool_calls setting saved"
+check_has "$(req_chunk 1 "$REQLOG")" '"parallel_tool_calls":false' "responses sends parallel_tool_calls=false"
+stop_server
+
+new_case parallel_chat basic
+printf '{"parallel_tool_calls": false}\n' > "$HOME_DIR/config.json"
+run_chat "make chat.txt"
+check_eq "$RC" "0" "parallel chat exit code"
+check_has "$(req_chunk 1 "$REQLOG")" '"parallel_tool_calls":false' "chat sends parallel_tool_calls=false"
+stop_server
+
+new_case parallel_anth basic
+printf '{"parallel_tool_calls": false}\n' > "$HOME_DIR/config.json"
+run_anth "make anth.txt"
+check_eq "$RC" "0" "parallel anthropic exit code"
+check_has "$(req_chunk 1 "$REQLOG")" '"tool_choice":{"type":"auto","disable_parallel_tool_use":true}' "anthropic disables parallel tool use"
+stop_server
+
 # ------------------------------------------------------------------ 16. 采纳手工编辑的 transcript
 new_case edit basic
 run_resp "first task"

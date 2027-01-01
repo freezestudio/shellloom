@@ -593,7 +593,7 @@ static const char *claude_model_slice(const char *model) {
 /* DeepSeek 的 Responses API 是无状态实现，不支持 include / store / prompt_cache_key /
  * parallel_tool_calls / service_tier，推理条目使用纯文本 content 而不是 encrypted_content。
  * 按官方地址（deepseek.com）或模型名识别，避免把不兼容字段发给 DeepSeek。 */
-static int responses_deepseek_compat(const Config *cfg) {
+int provider_responses_deepseek_compat(const Config *cfg) {
     const char *base = (cfg->api_base && *cfg->api_base) ? cfg->api_base
                                                          : provider_default_api_base(SL_PROVIDER_RESPONSES);
     char host[256];
@@ -702,7 +702,7 @@ static Json *responses_wire_items(const Json *items, int deepseek) {
 
 static Json *responses_body(const Config *cfg, const char *prompt, const Json *items, const Json *tools,
                             const char *session_id) {
-    int deepseek = responses_deepseek_compat(cfg);
+    int deepseek = provider_responses_deepseek_compat(cfg);
     char *model = deployment_name(cfg->model, cfg->accounts);
     Json *body = j_obj();
     j_obj_set_str(body, "model", model);
@@ -1008,7 +1008,7 @@ static int responses_send(const Config *cfg, const char *prompt, const Json *ite
     free(base);
     char *auth = token ? xasprintf("Authorization: Bearer %s", token) : NULL;
     char *sessh = NULL;
-    if (!responses_deepseek_compat(cfg) && cfg->prompt_cache_key && session_id) {
+    if (!provider_responses_deepseek_compat(cfg) && cfg->prompt_cache_key && session_id) {
         char *uuid = uuid_dashed_from_hex(session_id);
         sessh = xasprintf("session_id: %s", uuid);
         free(uuid);
@@ -1495,6 +1495,7 @@ static Json *chat_build_body(const Config *cfg, const char *prompt, const Json *
                            starts_with(slug, "gpt-5") || starts_with(slug, "gpt-6")) ? "max_completion_tokens" : "max_tokens";
         j_obj_set_num(body, key, (double)cfg->max_output_tokens);
     }
+    if (!cfg->parallel_tool_calls) j_obj_set_bool(body, "parallel_tool_calls", 0);
     chat_effort_fields(body, cfg->reasoning_effort, host, slug);
     if (cfg->request_extra && cfg->request_extra->type == J_OBJ) {
         for (size_t i = 0; i < cfg->request_extra->u.obj.len; i++) {
@@ -2266,6 +2267,12 @@ static Json *anth_build_body(const Config *cfg, const char *prompt, const Json *
     j_obj_set_str(body, "system", prompt ? prompt : "");
     j_obj_set(body, "messages", anth_messages_from_canonical(items));
     j_obj_set(body, "tools", anth_tools_wire(tools));
+    if (!cfg->parallel_tool_calls) {
+        Json *tc = j_obj();
+        j_obj_set_str(tc, "type", "auto");
+        j_obj_set_bool(tc, "disable_parallel_tool_use", 1);
+        j_obj_set(body, "tool_choice", tc);
+    }
     j_obj_set_bool(body, "stream", streaming);
     return body;
 }

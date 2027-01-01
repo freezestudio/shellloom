@@ -273,8 +273,22 @@ static const PriceEntry *price_by_exact(const char *name) {
     return NULL;
 }
 
+/* 官方别名：DeepSeek 的 deepseek-flash 由 deepseek-v4.1-flash 提供服务；
+ * OpenRouter 等网关使用带点的版本名 claude-opus-5.5，而价格表使用连字符。 */
+static const char *model_price_alias(const char *name) {
+    if (strcmp(name, "deepseek-flash") == 0) return "deepseek-v4.1-flash";
+    if (strcmp(name, "claude-opus-5.5") == 0) return "claude-opus-5-5";
+    return NULL;
+}
+
 static const char *base_model_name(const char *model, char *buf, size_t buflen) {
     char *low = model_slug_lower(model);
+    const char *alias = model_price_alias(low);
+    if (alias) {
+        snprintf(buf, buflen, "%s", alias);
+        free(low);
+        return buf;
+    }
     if (price_by_exact(low)) {
         snprintf(buf, buflen, "%s", low);
         free(low);
@@ -284,7 +298,8 @@ static const char *base_model_name(const char *model, char *buf, size_t buflen) 
     for (int i = 0; families[i]; i++) {
         const char *hit = strstr(low, families[i]);
         if (hit) {
-            snprintf(buf, buflen, "%s", hit);
+            alias = model_price_alias(hit);
+            snprintf(buf, buflen, "%s", alias ? alias : hit);
             free(low);
             return buf;
         }
@@ -405,7 +420,8 @@ static const char *USER_SETTING_KEYS[] = {
     "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
     "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
     "request_user_input", "next_question", "send_reasoning", "image_max_bytes", "context_window",
-    "max_output_tokens", "model_options", "service_tier", "cache_keepalive_s", "cache_keepalive_max", NULL};
+    "max_output_tokens", "model_options", "service_tier", "cache_keepalive_s", "cache_keepalive_max",
+    "parallel_tool_calls", NULL};
 
 static const char *PROVIDER_SETTING_KEYS[] = {
     "model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens",
@@ -483,7 +499,7 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     if (!j_get(settings, "progress_updates") && !interactive) j_obj_set_bool(cfg, "progress_updates", 0);
     j_obj_set_bool(cfg, "stream", 1);
     j_obj_set_bool(cfg, "prompt_cache_key", 1);
-    j_obj_set_bool(cfg, "parallel_tool_calls", 1);
+    if (!j_get(cfg, "parallel_tool_calls")) j_obj_set_bool(cfg, "parallel_tool_calls", 1);
     j_obj_set_bool(cfg, "keep_reasoning_items", 1);
     if (!j_get(cfg, "status_line")) j_obj_set_bool(cfg, "status_line", 1);
     if (!j_get(cfg, "bash_timeout_s")) j_obj_set_num(cfg, "bash_timeout_s", 120);

@@ -238,8 +238,8 @@ src/
   generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置与 _doc、价格/窗口表（生成自上游）
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
-  test_unit.c   90 项单元检查
-  run_tests.sh  353 项端到端检查
+  test_unit.c   102 项单元检查
+  run_tests.sh  367 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -257,18 +257,18 @@ tutorials/
 make test
 ```
 
-当前基线：**90 项单元检查全部通过；353 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 352 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**102 项单元检查全部通过；367 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 366 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
 - 项目信任与 `AGENTS.md` 加载、容器式会话目录（含缺失目录/文件快速失败）、非流式 JSON、`--json` 事件流（会话/回合/文本/工具/重试/用量/结果、错误退出、续跑/分叉、stderr 干净）、UTF-8 安全截断与会话标题、`/model` journal 字段、`login/status/doctor/logout`；
-- DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、纯文本 reasoning 与 `response.reasoning_text.delta` 往返）；
+- DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、流式/非流式纯文本 reasoning 与 `response.reasoning_text.delta` 往返）、`parallel_tool_calls` 跨协议配置、模型别名价格/上下文窗口查询；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。
 
-教程中的两个离线示例也可以通过 `make tutorial-check` 运行；测试分层、假模型服务场景与扩展方法见 [docs/testing.md](docs/testing.md) 与教程第 8 章。
+`.github/workflows/ci.yml` 会在 push / pull request 时运行 `make test` 与 `make tutorial-check`。教程中的两个离线示例也可以通过 `make tutorial-check` 运行；测试分层、假模型服务场景与扩展方法见 [docs/testing.md](docs/testing.md) 与教程第 8 章。
 
 ## 许可证
 

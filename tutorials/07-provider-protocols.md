@@ -82,6 +82,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 - `messages`：`chat_messages_from_canonical()` 生成。系统提示词作为第一条 `system` 消息；`function_call` 规范条目变成助手消息上的 `tool_calls`；`function_call_output` 变成 `role: "tool"` 且带 `tool_call_id`；相邻条目会按需要合并；
 - `tools`：转换成 `{"type":"function","function":{...}}` 形状；
 - `stream`：默认 true；流式时带 `stream_options: {"include_usage": true}`。如果服务返回 400 且错误提到 `stream_options`，会**自动去掉它重试一次**；
+- `parallel_tool_calls`：配置为 `false` 时发送 `parallel_tool_calls: false`（默认 `true` 时省略，避免对不支持该字段的第三方网关造成兼容问题）；
 - effort：`chat_effort_fields()` 按 API 主机与模型 slug 映射到各家字段（如 `reasoning_effort`、`thinking`、`enable_thinking` 等）；
 - `max_tokens` 或 `max_completion_tokens`：按模型族选择（o1/o3/o4/gpt-5/gpt-6 用后者）；
 - `request_extra`：对象里的字段会直接合并进请求体，可用来传厂商特有参数。
@@ -105,6 +106,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 - `system`：展开后的系统提示词；
 - `messages`：规范条目转成用户/助手消息；工具调用变成 `tool_use` 块，工具结果变成 `tool_result` 块，图片变成 Anthropic 的 image block；
 - `tools`：用 `input_schema` 包装参数；
+- `parallel_tool_calls`：配置为 `false` 时发送 `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}`；默认 `true` 时省略；
 - `stream`：默认 true。
 
 > 本实现**不会**把 `reasoning_effort` 发送给 Anthropic，也不会主动发送 `thinking` 配置；它只负责把模型返回的 thinking / redacted_thinking 块保存在规范条目的 `anthropic_thinking` 字段里，并在后续请求中回传。

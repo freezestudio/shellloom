@@ -85,5 +85,6 @@ int provider_image_input_error(const char *body);
 int provider_context_exhausted(const ModelReply *r);
 const char *provider_transcript_image_part(const char *provider);
 int provider_valid_name(const char *name);
+int provider_responses_deepseek_compat(const Config *cfg);
 
 #endif

@@ -11,8 +11,8 @@ make test
 它依次做三件事：
 
 1. 构建 `shellloom`、`tests/fake_server`、`tests/test_unit`；
-2. 运行 `./tests/test_unit`：只链接 `core`、`config`、`provider` 的对象文件，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 90 项检查；
-3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 353 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 352 项）。
+2. 运行 `./tests/test_unit`：只链接 `core`、`config`、`provider` 的对象文件，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 102 项检查；
+3. 运行 `./tests/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 367 项检查（有 `python3` 时包含一项真实 PTY 用例，否则为 366 项）。
 
 单独运行：
 
@@ -82,7 +82,7 @@ make tests/fake_server
 | `non_zero` | 向 stderr 写内容并以退出码 7 结束 |
 | `long_command` | `sleep 30`，用于验证取消 |
 | `reasoning_once` | 第一次返回推理块，第二次最终回复 |
-| `deepseek_reasoning_once` | 第一次返回 DeepSeek 风格纯文本 reasoning（`reasoning_text`）与工具调用，第二次最终回复 |
+| `deepseek_reasoning_once` | 第一次返回 DeepSeek 风格纯文本 reasoning（`reasoning_text`）与工具调用（流式或 `--json` 非流式），第二次最终回复 |
 
 手动调用示例：
 
@@ -178,7 +178,7 @@ make tutorial-check
 
 ## 8. 本章验收与练习
 
-- [ ] `make test` 输出 90 checks / 0 failures 与 `failed: 0`；
+- [ ] `make test` 输出 102 checks / 0 failures 与 `failed: 0`；
 - [ ] 能解释为什么测试里要设置 `SHELLLOOM_HOME` 与 `OPENAI_API_KEY=dummy`；
 - [ ] 完成上面的 `tutorial_custom` 场景并看到检查数增加；
 - [ ] 有 `python3` 时跑一次 `tests/test_pty.py`，看到 `pty ok`。

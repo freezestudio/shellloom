@@ -138,10 +138,19 @@ static void test_pricing(void) {
     CHECK(e && strcmp(e->name, "deepseek-reasoner") == 0, "provider prefix ignored for pricing");
     e = pricing_lookup("my-gateway-claude-opus-5-5");
     CHECK(e && strcmp(e->name, "claude-opus-5-5") == 0, "family suffix recognized without hyphen separator");
+    e = pricing_lookup("deepseek-flash");
+    CHECK(e && strcmp(e->name, "deepseek-v4.1-flash") == 0 && fabs(e->input - 1.5e-7) < 1e-12,
+          "deepseek-flash alias maps to v4.1-flash pricing");
+    e = pricing_lookup("anthropic/claude-opus-5.5");
+    CHECK(e && strcmp(e->name, "claude-opus-5-5") == 0, "dotted claude version maps to hyphenated pricing");
+    e = pricing_lookup("gw-deepseek-flash");
+    CHECK(e && strcmp(e->name, "deepseek-v4.1-flash") == 0, "gateway-prefixed deepseek-flash alias maps to pricing");
     e = pricing_lookup("totally-unknown-model");
     CHECK(e == NULL, "unknown model has no price entry");
     CHECK(context_window_for_model("gpt-6.1-sol") == 500000, "context window gpt-6.1-sol");
     CHECK(context_window_for_model("gw-claude-opus-5-5") == 1000000, "context window base model");
+    CHECK(context_window_for_model("deepseek-flash") == 1048576, "deepseek-flash alias context window");
+    CHECK(context_window_for_model("anthropic/claude-opus-5.5") == 1000000, "dotted claude version context window");
     CHECK(context_window_for_model("unknown") == 0, "unknown context window is 0");
 
     Json *pr = j_parse("{\"input\":0.000001,\"cached_input\":0.0000001,\"output\":0.000004}", strlen("{\"input\":0.000001,\"cached_input\":0.0000001,\"output\":0.000004}"), NULL);
@@ -158,7 +167,7 @@ static void test_config(void) {
     const char *settings_json =
         "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"api_base\":\"https://api.anthropic.com\","
         "\"api_key_env\":\"ANTHROPIC_API_KEY\",\"reasoning_effort\":\"low\",\"bash_timeout_s\":33,"
-        "\"progress_updates\":false,\"request_max_retries\":7}";
+        "\"progress_updates\":false,\"request_max_retries\":7,\"parallel_tool_calls\":false}";
     Json *settings = j_parse(settings_json, strlen(settings_json), NULL);
     Json *ov = j_obj();
     Json *cfg = config_new_session_json("/tmp/work", 0, settings, ov);
@@ -170,6 +179,7 @@ static void test_config(void) {
     CHECK(j_get_num(cfg, "bash_timeout_s", 0) == 33, "settings bash_timeout_s applied");
     CHECK(j_get_bool(cfg, "progress_updates", 1) == 0, "explicit progress_updates false kept for headless");
     CHECK(j_get_num(cfg, "request_max_retries", 0) == 7, "settings retry count applied");
+    CHECK(j_get_bool(cfg, "parallel_tool_calls", 1) == 0, "settings parallel_tool_calls false kept");
     CHECK(j_get_num(cfg, "max_turns", 0) == 1000, "headless keeps default max_turns");
     CHECK(j_get_num(cfg, "context_window", 0) == 1000000, "anthropic context window filled");
     CHECK(strcmp(j_get_str(cfg, "workdir"), "/tmp/work") == 0, "workdir from cwd");
@@ -187,7 +197,8 @@ static void test_config(void) {
     CHECK(strcmp(j_get_str(cfg, "api_base"), "https://openrouter.ai/api/v1") == 0, "api_base override applied");
     CHECK(strcmp(j_get_str(cfg, "api_key_env"), "OPENROUTER_API_KEY") == 0, "api_key_env override applied");
     CHECK(strcmp(j_get_str(cfg, "model"), "anthropic/claude-opus-5.5") == 0, "model override applied");
-    CHECK(j_is_null(j_get(cfg, "context_window")), "unknown model leaves context window null");
+    CHECK(j_get_num(cfg, "context_window", 0) == 1000000, "dotted claude alias fills context window");
+    CHECK(j_get_bool(cfg, "parallel_tool_calls", 1) == 0, "parallel_tool_calls setting follows provider override");
     j_free(cfg);
     j_free(ov2);
 
@@ -209,6 +220,7 @@ static void test_config(void) {
     cfg = config_new_session_json("/tmp/work", 0, empty, ov5);
     CHECK(j_is_null(j_get(cfg, "model")), "openai-chat without model stays null");
     CHECK(strcmp(j_get_str(cfg, "api_base"), "") == 0, "openai-chat default api_base empty");
+    CHECK(j_get_bool(cfg, "parallel_tool_calls", 0) == 1, "parallel_tool_calls defaults to true");
     j_free(cfg);
     j_free(ov5);
     j_free(empty);
@@ -255,6 +267,20 @@ static void test_provider_helpers(void) {
     CHECK(out && strcmp(j_get_str(out, "type"), "function_call_output") == 0 && strcmp(j_get_str(out, "call_id"), "call_1") == 0, "result placed right after the call run");
     CHECK(provider_pair_calls(items, "NO RESULT") == 0, "pair_calls is idempotent");
     CHECK(strcmp(j_get_str(j_arr_get(items, 2), "role"), "user") == 0, "user message comes after inserted result");
+    Config ds;
+    memset(&ds, 0, sizeof(ds));
+    ds.api_base = (char *)"https://api.deepseek.com";
+    ds.model = (char *)"deepseek-flash";
+    CHECK(provider_responses_deepseek_compat(&ds) == 1, "deepseek host enables Responses compatibility");
+    ds.api_base = (char *)"https://sub.deepseek.com/v1";
+    CHECK(provider_responses_deepseek_compat(&ds) == 1, "deepseek subdomain enables Responses compatibility");
+    ds.api_base = (char *)"https://api.openai.com/v1";
+    ds.model = (char *)"deepseek/deepseek-v4-pro";
+    CHECK(provider_responses_deepseek_compat(&ds) == 1, "deepseek model slug enables Responses compatibility");
+    ds.api_base = (char *)"https://notdeepseek.com/v1";
+    ds.model = (char *)"gpt-6.1-sol";
+    CHECK(provider_responses_deepseek_compat(&ds) == 0, "unrelated host and model are not DeepSeek compatible");
+
     Json *ids = j_arr();
     CHECK(provider_open_calls(items, ids) == 0, "no open calls after pairing");
     j_free(ids);

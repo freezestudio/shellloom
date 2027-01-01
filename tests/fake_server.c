@@ -301,6 +301,18 @@ static void responses_reasoning_once(int fd) {
 
 static void responses_deepseek_reasoning_once(int fd) {
     char ev[4096];
+    if (!g_stream) {
+        send_json(fd, 200, NULL,
+                  "{\"id\":\"resp_ds\",\"model\":\"deepseek-flash\",\"status\":\"completed\","
+                  "\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_ds\",\"content\":[{\"type\":\"reasoning_text\","
+                  "\"text\":\"DeepSeek thinking.\"}]},{\"type\":\"message\",\"id\":\"msg_ds\",\"role\":\"assistant\","
+                  "\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Running a command.\","
+                  "\"annotations\":[],\"logprobs\":[]}]},{\"type\":\"function_call\",\"id\":\"fc_ds\",\"call_id\":\"call_ds\","
+                  "\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ds-reasoned > ds.txt\\\"}\"}],"
+                  "\"usage\":{\"input_tokens\":70,\"input_tokens_details\":{\"cached_tokens\":10},\"output_tokens\":12,"
+                  "\"output_tokens_details\":{\"reasoning_tokens\":5}}}");
+        return;
+    }
     sse_start(fd);
     sse_data(fd, "response.output_item.done",
              "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_ds\","
