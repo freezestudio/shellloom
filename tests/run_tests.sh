@@ -556,7 +556,7 @@ check_eq "$GRC" "0" "login exit code"
 check_file_has "$HOME_DIR/config.json" '"gpt-6.1-sol"' "login set default model"
 check_file_has "$HOME_DIR/config.json" '"openai-responses"' "login set default provider"
 check_file_has "$HOME_DIR/auth.json" '"OPENAI_API_KEY": "sk-test-123"' "key saved in auth.json"
-PERM=$(stat -f '%Lp' "$HOME_DIR/auth.json" 2>/dev/null || stat -c '%a' "$HOME_DIR/auth.json" 2>/dev/null)
+PERM=$(stat -c '%a' "$HOME_DIR/auth.json" 2>/dev/null || stat -f '%Lp' "$HOME_DIR/auth.json" 2>/dev/null)
 check_eq "$PERM" "600" "auth.json is private (0600)"
 ( cd "$WORK" && env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY SHELLLOOM_HOME="$HOME_DIR" "$BIN" status > "$CASE/stdout" 2> "$CASE/stderr" )
 RC=$?
