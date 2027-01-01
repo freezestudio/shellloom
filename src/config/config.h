@@ -84,6 +84,10 @@ Json *config_gateway_route(const char *model, const Json *gateway);
 int config_apply_gateway_route(Config *cfg, const char *model);
 /* 同步模型目录（models.dev 兼容 JSON）到 ~/.shellloom/models.json；返回 0 成功。 */
 int config_models_sync(const char *url, int *count_out, char **err_out);
+/* 模型目录是否到了自动同步时间（每天一次，失败后一小时再试；model_catalog_url 为 null 时禁用）。 */
+int config_catalog_due(void);
+/* 如到期，在后台子进程中静默同步模型目录（不阻塞启动；供交互会话调用）。 */
+void config_catalog_sync_later(void);
 
 /* 价格与上下文窗口 */
 const PriceEntry *pricing_lookup(const char *model);
@@ -92,6 +96,8 @@ long long context_window_for_model(const char *model);
 char *config_model_efforts(const Config *cfg, const char *model);
 /* 把 effort 拟合到模型目录公布的级别；未知时保持原值。调用者 free。 */
 char *config_fit_effort(const Config *cfg, const char *model, const char *effort);
+/* 该连接/模型是否支持 Persistent reasoning（Responses + gpt-6.3-astra，无 gateway，API key 认证）。 */
+int config_supports_persistent(const Config *cfg, const char *model);
 /* 切换模型时应用 model_defaults 与 model_options[model]，并拟合 effort。 */
 void config_apply_model_switch(Config *cfg, const char *model);
 
@@ -101,6 +107,11 @@ int settings_write(const Json *settings);
 int settings_trust(const char *cwd);      /* 1 信任，0 不信任，-1 未决定 */
 int settings_set_trust(const char *cwd, int trusted);
 int settings_is_trusted(int trust_value);
+
+/* 校验并展开 api_base 中的 {region}/{resource}/{project} 占位符。
+ * places 可为 NULL；先查 places 对象同名字段，再查环境变量（region/project）。
+ * 成功返回 0 并把结果写入 *out（malloc）；失败返回 -1 并写 err_out（malloc）。 */
+int config_resolve_api_base(const char *api_base, const Json *places, char **out, char **err_out);
 
 /* 命名连接 profiles（保存在全局 settings 的 profiles 对象中） */
 int config_profile_merge_settings(Json *settings, const char *name, char **err_out);

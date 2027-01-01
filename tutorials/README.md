@@ -18,7 +18,7 @@
 
 ```bash
 make              # 构建 ./shellloom
-make test         # 120 项单元检查 + 501 项端到端检查（使用假模型服务）
+make test         # 120 项单元检查 + 848 项端到端检查（使用假模型服务）
 make tutorial-check   # 运行教程里的两个离线示例
 ```
 
@@ -38,6 +38,7 @@ make tutorial-check   # 运行教程里的两个离线示例
 | 进阶 | [08 测试与假模型服务](08-testing-with-fake-server.md) | 测试体系、`fake_server` 场景、如何新增一项端到端测试 |
 | 进阶 | [09 扩展练习](09-extending-shellloom.md) | 新增斜杠命令、调整工具行为、添加协议场景的练习路径 |
 | 参考 | [10 安全边界与排障](10-safety-and-troubleshooting.md) | 无沙箱模型、密钥处理、未实现能力、常见错误排查 |
+| 集成 | [11 Web 界面与集成](11-web-and-integrations.md) | `shellloom web`、MCP、ACP、ChatGPT OAuth / Google ADC、Persistent reasoning 与运行中插话 |
 
 只想先把流程跑通：读第 1 章并运行 `make tutorial-check` 即可。
 
@@ -56,6 +57,7 @@ tutorials/
 ├── 08-testing-with-fake-server.md
 ├── 09-extending-shellloom.md
 ├── 10-safety-and-troubleshooting.md
+├── 11-web-and-integrations.md
 └── examples/
     ├── 01-offline-quickstart.sh   离线完整工具循环演示
     ├── 02-session-tour.sh         会话目录、列表、导出、续跑演示
@@ -74,10 +76,10 @@ tutorials/
 ```
 src/
 ├── cli/         命令行入口与子命令
-├── ui/          交互式终端与行编辑
-├── runtime/     智能体循环与会话
+├── ui/          交互式终端、行编辑与 Web 页面资源
+├── runtime/     智能体循环、会话、快照/worktree、MCP/ACP/Web
 ├── provider/    模型协议适配
-├── config/      配置、凭据与价格表查询
+├── config/      配置、凭据（API key / ChatGPT OAuth / Google ADC）与价格表查询
 ├── core/        工具、JSON、SHA-256、HTTP
 └── generated/   内置提示词、默认配置、模型表
 tests/           单元测试、端到端测试、假模型服务、PTY 测试

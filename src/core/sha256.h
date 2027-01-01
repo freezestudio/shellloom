@@ -5,5 +5,6 @@
 #include <stddef.h>
 
 void sha256_hex(const void *data, size_t len, char out[65]);
+void sha256_raw(const void *data, size_t len, unsigned char out[32]);
 
 #endif

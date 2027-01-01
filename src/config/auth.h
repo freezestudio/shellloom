@@ -12,4 +12,18 @@ Json *auth_saved_key_names(void);
 char *auth_store_path(void);
 char *read_secret_line(const char *prompt);
 
+/* ChatGPT OAuth 登录（PKCE + 本地回调）。token 保存在 auth.json 的 accounts 中。 */
+int auth_chatgpt_login(int port, int open_browser, int new_account, char **err_out);
+int auth_chatgpt_logout(char **err_out);
+int auth_has_chatgpt(void);
+/* 返回有效 access token（临近过期或 force_refresh 时刷新）；失败返回 NULL 并写 err_out。 */
+char *auth_chatgpt_access_token(int force_refresh, char **err_out);
+char *auth_chatgpt_email(void);
+
+/* Google Cloud ADC（authorized_user）访问令牌，供 Vertex AI 使用。 */
+int auth_google_available(void);
+char *auth_google_problem(void);
+char *auth_google_token(int force_refresh, char **err_out);
+char *auth_google_adc_path(void);
+
 #endif

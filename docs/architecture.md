@@ -4,8 +4,8 @@
 
 ## 1. 设计约束
 
-- **纯 C11**：运行时只依赖 libc/POSIX 与 libcurl；JSON、SHA-256、行编辑、SSE 解析都在仓库内实现。
-- **单进程、单线程事件循环**：模型流式输出、工具执行、重试都在同一个线程里完成；取消靠 `SIGINT` 设置全局标志 `sl_cancel`。
+- **纯 C11**：运行时只依赖 libc/POSIX（含 pthread）与 libcurl；JSON、SHA-256、行编辑、SSE 解析、WebSocket/HTTP/JSON-RPC 都在仓库内实现；不引入 Python/Node 运行期依赖。
+- **单进程、主循环单线程**：模型流式输出、工具执行、重试都在主线程里完成；取消靠 `SIGINT` 设置全局标志 `sl_cancel`。真实终端运行中插话使用一个临时 stdin 读取线程把文本排入 `Agent` 的线程安全 `inbox`；`web` 为单端口顺序处理请求；`acp` 同步处理请求。
 - **唯一基础工具 `bash`**：没有文件编辑、搜索等内置工具，所有操作都由模型通过 `bash -lc` 完成；交互式会话可按 `request_user_input` 配置额外提供结构化提问工具。
 - **可编辑的上下文**：`transcript.json` 是唯一的上下文来源，模型或人可以随时改写它，框架在下一次请求前采纳。
 - **会话落盘**：每个会话一个目录，包含配置、提示词、transcript、日志与计量状态，进程崩溃后可恢复。
@@ -15,11 +15,12 @@
 ```
 src/
 ├── cli/          main.c             命令行入口、子命令、会话选择
-├── ui/           repl.c lineedit.c  交互界面与终端行编辑
-├── runtime/      agent.c session.c events.c snapshot.c  智能体循环、工具执行、会话目录与上下文块、JSON 事件流、文件快照与 /undo
+├── ui/           repl.c lineedit.c web_assets.html/web_assets.h  交互界面、终端行编辑、运行中插话、Web 页面资源
+├── runtime/      agent.c session.c events.c snapshot.c worktree.c mcp.c acp.c web.c
+│                                    智能体循环、工具执行、会话目录与上下文块、JSON 事件流、文件快照、worktree、MCP、ACP、Web 服务
 ├── provider/     provider.c         三种模型协议的请求构造、响应解析与格式转换
-├── config/       config.c auth.c    会话/全局配置、价格表查询、API key 存储
-├── core/         util.c json.c sha256.c http.c   通用工具、JSON、哈希、HTTP POST
+├── config/       config.c auth.c    会话/全局配置、价格表查询、profiles、服务预设占位符、API key/ChatGPT OAuth/Google ADC
+├── core/         util.c json.c sha256.c http.c   通用工具、JSON、哈希、HTTP POST（保留响应头）
 └── generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置、价格/窗口表
 ```
 
@@ -36,17 +37,20 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
-| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`（`merge`/`remove`）`/export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面（含用户命令/技能展开）、交互、`-c`/`--resume`/`--fork`、`--worktree[=BRANCH]`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
-| TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、`!command`/`!!command`、用户命令与内联技能展开、Tab 补全、bracketed paste、输入图片路径识别与 `Ctrl-V` 剪贴板图片、流式输出、Ctrl-C；raw-mode 行编辑、补全/粘贴回调与历史 |
-| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、带图片的用户消息提交、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
-| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能）、用户/项目命令与内联技能展开、补全命令名枚举、Markdown/HTML 导出 |
-| 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合检查点索引 `snapshots.json`（记录 transcript 条目数）；`/undo` 恢复最近一回合增/改/删的文件，`/rewind` 同时裁剪 transcript 回退对话（依赖系统 git，`snapshots: false` 可关闭） |
-| Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支（自动或指定分支名）、校验已有分支/无提交仓库、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
-| 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
-| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage、`input_transformations`；错误分类；请求/响应 call trace |
-| 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询、gateway 模型到协议/地址/key 的路由；`models.json` 目录缓存（价格/窗口/effort 元数据）、`model_defaults`/`model_options` 应用与 effort 拟合；命名连接 profiles 的合并/切换/保存 |
-| 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
-| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`/`mcp`/`acp`/`web`/`update`/`export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`/`--fork-session`、`--worktree[=BRANCH]`、`--profile`、`--auth`、`--region/--resource/--project`、容器式 `SHELLLOOM_SESSION` |
+| TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、`!command`/`!!command`、用户命令与内联技能展开、Tab 补全、bracketed paste、输入图片路径识别与 `Ctrl-V` 剪贴板图片、运行中插话线程（steer inbox）、流式输出、Ctrl-C；raw-mode 行编辑、补全/粘贴回调与历史 |
+| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量、Persistent reasoning 处理、`next_question` 建议请求 |
+| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能/MCP 服务器说明）、用户/项目命令与内联技能展开、Markdown/HTML 导出 |
+| 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合前/后检查点、`snapshots.json`（记录 transcript 条目数、`after` 提交）；`/undo` 恢复并检测回合后外部修改冲突（`--force` 覆盖），`/rewind` 同时裁剪 transcript（依赖系统 git，`snapshots: false` 可关闭） |
+| Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支、校验、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
+| MCP | `src/runtime/mcp.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`；`mcp_servers` 列表与上下文注入 |
+| ACP | `src/runtime/acp.c` | stdio 换行 JSON-RPC 的 ACP v1 服务：`initialize`、`session/new`/`load`（历史回放）、`session/prompt` 事件流、`session/cancel` 路由、图片/资源块 |
+| Web | `src/runtime/web.c`、`src/ui/web_assets.*` | 绑定 `127.0.0.1` 的 HTTP 服务与单页 UI：会话列表/新建/详情/删除、SSE 流式提示、`/undo`、profile 保存/切换、模型/effort 切换、`next_question` 建议缓存 |
+| 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`） |
+| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具 schema、调用、推理块、usage、`input_transformations`；Persistent 请求/Vertex Claude 端点；错误分类；call trace |
+| 配置 | `src/config/config.c` | 默认值、settings 与会话配置、信任决定、价格/窗口/effort 查询、gateway 路由、`models.json` 目录缓存与后台自动同步、`model_defaults`/`model_options`、命名 profiles、服务预设占位符 `config_resolve_api_base` |
+| 凭据 | `src/config/auth.c` | API key 存储（`0600`）、ChatGPT OAuth PKCE 登录/本地回调/JWT claims 校验/refresh token 轮换、Google ADC `authorized_user` token 刷新、隐藏输入 |
+| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256（hex/raw）；libcurl 封装的 POST/流式回调/取消与响应头保留 |
 | 生成物 | `src/generated/*` | 内置系统提示词、默认配置及 `_doc`、模型价格与上下文窗口表 |
 
 ## 4. 一次无界面运行的调用链
@@ -127,4 +131,4 @@ main()
 
 ## 10. 已知边界
 
-ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力（ChatGPT OAuth、Web UI/ACP/MCP 等）在本实现中未实现或简化；文件快照、`/undo`/`/rewind` 与 `--worktree` 已实现 CLI 版本，完整对照见根 [README.md](../README.md)。
+ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力在本实现中简化或未包含（WebSocket 实时 steer、Copilot SDK 登录、Electron 桌面应用、Windows 等）；文件快照、`/undo`/`/rewind`、worktree、Web UI、MCP/ACP、ChatGPT OAuth 与 Google ADC 已实现，完整对照见根 [README.md](../README.md)。

@@ -27,10 +27,10 @@
 |---|---|
 | 没有沙箱 | 见上文；自行用容器/虚拟机隔离 |
 | 压缩默认关闭 | 可用 `compaction.enabled` 开启滚动摘要；关闭时在窗口边缘或 overflow 时只做一次兜底摘要，仍不够则以 `context_full` 结束 |
-| 文件快照、撤销与 worktree 为简化实现 | 每回合快照保存在会话私有 `.state/snapshots.git`，`/undo`/`/rewind` 不检测外部并发编辑（覆盖式恢复）；`--worktree` 需要系统 `git`，不提供 Web 分支选择器，合并冲突会自动 abort |
-| 仅 API key 认证 | ChatGPT OAuth、Google Vertex、GitHub Copilot 登录未实现 |
-| 无 Web UI / ACP / MCP 客户端 | 相关子命令会提示未实现 |
-| 仅 HTTP SSE（可关流式用 JSON） | 无 WebSocket 传输 |
+| 文件快照、撤销与 worktree 为简化实现 | 每回合快照保存在会话私有 `.state/snapshots.git`，`/undo`/`/rewind` 检测回合结束后的外部修改并默认拒绝覆盖（`--force` 覆盖，不能做行级三方合并）；`--worktree` 需要系统 `git`，合并冲突会自动 abort，Web UI 没有 Git 分支面板 |
+| 登录方式有限 | 支持 ChatGPT OAuth（浏览器 PKCE）、Google ADC `authorized_user`（Vertex Chat/Claude）、Bedrock/Azure 预设与 API key；GitHub Copilot（官方 SDK 依赖 Python）与 Google `service_account` ADC 未包含 |
+| Web / ACP / MCP 为简化实现 | `web` 仅绑定 `127.0.0.1` 且同步顺序处理请求，Web 会话禁用 `request_user_input`，未渲染 Markdown 图片；MCP 支持 stdio/HTTP 工具调用但不含 OAuth 登录与持久守护进程；ACP 为同步单会话循环，运行中取消不会立即读取 |
+| 仅 HTTP SSE（可关流式用 JSON） | 无 WebSocket 传输；终端运行中插话按队列在下一模型步骤生效，而非 WebSocket 实时 `response.steer` |
 | 交互输入图片依赖路径或系统剪贴板工具 | 输入或粘贴本地图片路径会自动冻结为附件；`Ctrl-V` 需要 macOS 的 `pngpaste`/`osascript` 或 Linux 的 `wl-paste`/`xclip`，也可手工在 transcript 中加入 `input_image` 条目 |
 | 原生 Windows 不支持 | 需要 macOS 或 Linux |
 | transcript 为规范 Responses 格式 | 上游 FreeHand 的会话目录不能直接读取 |

@@ -1,18 +1,22 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
+#include "acp.h"
 #include "agent.h"
 #include "auth.h"
 #include "config.h"
 #include "events.h"
 #include "http.h"
 #include "lineedit.h"
+#include "mcp.h"
 #include "provider.h"
 #include "repl.h"
 #include "session.h"
 #include "sha256.h"
 #include "util.h"
+#include "web.h"
 #include "worktree.h"
 
+#include <ctype.h>
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
@@ -28,29 +32,45 @@ typedef struct {
     const char *label;
     const char *provider;
     const char *env;
-    const char *api_base; /* NULL 表示提供方默认地址 */
+    const char *api_base; /* NULL 表示提供方默认地址；可含 {region}/{resource}/{project} 占位符 */
     const char *model;    /* NULL 表示沿用提供方默认模型 */
+    const char *auth;     /* NULL 表示 auto */
+    int deployment;       /* 模型名/部署名由 --deployment 提供 */
 } Service;
 
 static const Service SERVICES[] = {
-    {"openai", "OpenAI", SL_PROVIDER_RESPONSES, "OPENAI_API_KEY", NULL, NULL},
-    {"anthropic", "Anthropic", SL_PROVIDER_ANTHROPIC, "ANTHROPIC_API_KEY", NULL, NULL},
-    {"openrouter", "OpenRouter", SL_PROVIDER_CHAT, "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5"},
-    {"aimlapi", "AI/ML API", SL_PROVIDER_CHAT, "AIMLAPI_API_KEY", "https://api.aimlapi.com/v1", "anthropic/claude-opus-5.5"},
-    {"gemini", "Google Gemini", SL_PROVIDER_CHAT, "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon"},
-    {"deepseek", "DeepSeek", SL_PROVIDER_RESPONSES, "DEEPSEEK_API_KEY", "https://api.deepseek.com", "deepseek-flash"},
-    {"kimi", "Moonshot Kimi", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.ai/v1", "kimi-k3.1-pro"},
-    {"kimi-cn", "Moonshot Kimi (CN)", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"},
-    {"qwen", "Alibaba Qwen", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max"},
-    {"qwen-cn", "Alibaba Qwen (CN)", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max"},
-    {"zai", "Z.ai GLM", SL_PROVIDER_CHAT, "ZAI_API_KEY", "https://api.z.ai/api/paas/v4", "glm-5.3"},
-    {"zhipu", "Zhipu GLM (CN)", SL_PROVIDER_CHAT, "ZHIPU_API_KEY", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3"},
-    {"minimax", "MiniMax", SL_PROVIDER_CHAT, "MINIMAX_API_KEY", "https://api.minimax.io/v1", "MiniMax-M3"},
-    {"minimax-cn", "MiniMax (CN)", SL_PROVIDER_CHAT, "MINIMAX_API_KEY", "https://api.minimax.cn/v1", "MiniMax-M3"},
-    {"xai", "xAI", SL_PROVIDER_CHAT, "XAI_API_KEY", "https://api.x.ai/v1", "grok-4.7"},
-    {"groq", "Groq", SL_PROVIDER_CHAT, "GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b"},
-    {"mistral", "Mistral", SL_PROVIDER_CHAT, "MISTRAL_API_KEY", "https://api.mistral.ai/v1", "mistral-large-4"},
-    {NULL, NULL, NULL, NULL, NULL, NULL}};
+    {"openai", "OpenAI", SL_PROVIDER_RESPONSES, "OPENAI_API_KEY", NULL, NULL, NULL, 0},
+    {"anthropic", "Anthropic", SL_PROVIDER_ANTHROPIC, "ANTHROPIC_API_KEY", NULL, NULL, NULL, 0},
+    {"openrouter", "OpenRouter", SL_PROVIDER_CHAT, "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5", NULL, 0},
+    {"aimlapi", "AI/ML API", SL_PROVIDER_CHAT, "AIMLAPI_API_KEY", "https://api.aimlapi.com/v1", "anthropic/claude-opus-5.5", NULL, 0},
+    {"gemini", "Google Gemini", SL_PROVIDER_CHAT, "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon", NULL, 0},
+    {"deepseek", "DeepSeek", SL_PROVIDER_RESPONSES, "DEEPSEEK_API_KEY", "https://api.deepseek.com", "deepseek-flash", NULL, 0},
+    {"kimi", "Moonshot Kimi", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", NULL, 0},
+    {"kimi-cn", "Moonshot Kimi (CN)", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", NULL, 0},
+    {"qwen", "Alibaba Qwen", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", NULL, 0},
+    {"qwen-cn", "Alibaba Qwen (CN)", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-max", NULL, 0},
+    {"zai", "Z.ai GLM", SL_PROVIDER_CHAT, "ZAI_API_KEY", "https://api.z.ai/api/paas/v4", "glm-5.3", NULL, 0},
+    {"zhipu", "Zhipu GLM (CN)", SL_PROVIDER_CHAT, "ZHIPU_API_KEY", "https://open.bigmodel.cn/api/paas/v4", "glm-5.3", NULL, 0},
+    {"minimax", "MiniMax", SL_PROVIDER_CHAT, "MINIMAX_API_KEY", "https://api.minimax.io/v1", "MiniMax-M3", NULL, 0},
+    {"minimax-cn", "MiniMax (CN)", SL_PROVIDER_CHAT, "MINIMAX_API_KEY", "https://api.minimax.cn/v1", "MiniMax-M3", NULL, 0},
+    {"xai", "xAI", SL_PROVIDER_CHAT, "XAI_API_KEY", "https://api.x.ai/v1", "grok-4.7", NULL, 0},
+    {"groq", "Groq", SL_PROVIDER_CHAT, "GROQ_API_KEY", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", NULL, 0},
+    {"mistral", "Mistral", SL_PROVIDER_CHAT, "MISTRAL_API_KEY", "https://api.mistral.ai/v1", "mistral-large-4", NULL, 0},
+    {"bedrock", "Amazon Bedrock", SL_PROVIDER_ANTHROPIC, "AWS_BEARER_TOKEN_BEDROCK",
+     "https://bedrock-runtime.{region}.amazonaws.com/anthropic", "global.anthropic.claude-opus-5-5", NULL, 0},
+    {"bedrock-openai", "Bedrock (OpenAI API)", SL_PROVIDER_CHAT, "AWS_BEARER_TOKEN_BEDROCK",
+     "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", "openai.gpt-oss-120b-1:0", NULL, 0},
+    {"azure", "Azure OpenAI", SL_PROVIDER_RESPONSES, "AZURE_OPENAI_API_KEY",
+     "https://{resource}.openai.azure.com/openai/v1", NULL, NULL, 1},
+    {"azure-claude", "Azure Foundry Claude", SL_PROVIDER_ANTHROPIC, "ANTHROPIC_FOUNDRY_API_KEY",
+     "https://{resource}.services.ai.azure.com/anthropic", "claude-opus-5-5", NULL, 1},
+    {"vertex", "Google Vertex AI", SL_PROVIDER_CHAT, NULL,
+     "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
+     "google/gemini-4-neon", "google", 0},
+    {"vertex-claude", "Vertex AI Claude", SL_PROVIDER_ANTHROPIC, NULL,
+     "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global",
+     "claude-opus-5-5", "google", 0},
+    {NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0}};
 
 static const Service *find_service(const char *name) {
     if (!name) return NULL;
@@ -61,9 +81,12 @@ static const Service *find_service(const char *name) {
 }
 
 static void print_services(FILE *f) {
-    fprintf(f, "Available services for API-key sign-in:\n");
+    fprintf(f, "Services:\n");
+    fprintf(f, "  %-12s %-22s (%s)\n", "chatgpt", "ChatGPT sign-in", "browser OAuth");
+    fprintf(f, "  %-12s %-22s (%s)\n", "copilot", "GitHub Copilot", "not included in pure-C build");
     for (int i = 0; SERVICES[i].name; i++) {
-        fprintf(f, "  %-12s %-22s (%s)\n", SERVICES[i].name, SERVICES[i].label, SERVICES[i].env);
+        fprintf(f, "  %-12s %-22s (%s)\n", SERVICES[i].name, SERVICES[i].label,
+                SERVICES[i].env ? SERVICES[i].env : "Google Cloud ADC");
     }
 }
 
@@ -83,19 +106,21 @@ static void print_help(FILE *f) {
         "\n"
         "Options:\n"
         "  --model NAME        model sent to the API\n"
-        "  --effort LEVEL      reasoning effort: none|low|medium|high|xhigh|max\n"
+        "  --effort LEVEL      reasoning effort: none|low|medium|high|xhigh|max|persistent\n"
         "  --provider NAME     openai-responses | anthropic | openai-chat (new sessions only)\n"
         "  --api-base URL      API base address (new sessions only)\n"
         "  --api-key-env VAR   environment variable holding the API key (new sessions only)\n"
         "  --profile NAME      use a named connection profile from ~/.shellloom/config.json\n"
+        "  --region R / --resource R / --project P   fill {region}/{resource}/{project} in api_base\n"
+        "  --auth MODE         auto | chatgpt | api_key | google | none (new sessions only)\n"
         "  --worktree[=BRANCH] new sessions only: create a linked git worktree on a new branch\n"
         "  --json              headless only: emit JSON Lines events on stdout\n"
         "  -h, --help          show this help\n"
         "  --version           show version\n"
         "\n"
         "Commands:\n"
-        "  login [SERVICE] [--default]   save an API key in ~/.shellloom/auth.json\n"
-        "  logout [SERVICE]              remove a saved API key\n"
+        "  login [SERVICE] [--default]   sign in (default: chatgpt) or save an API key\n"
+        "  logout [SERVICE]              sign out of ChatGPT (default) or remove a saved API key\n"
         "  status                        show sign-in and default provider settings\n"
         "  sessions [--all]              list sessions (this folder by default)\n"
         "  sessions show ID              show one session's details and counters\n"
@@ -103,6 +128,14 @@ static void print_help(FILE *f) {
         "  sessions delete ID            move a session to the trash under ~/.shellloom\n"
         "  worktree merge [ID]           merge a session's worktree branch into the main folder\n"
         "  worktree remove [ID] [--force]  remove a session's linked worktree (keeps its branch)\n"
+        "  mcp [list]                    list configured MCP servers\n"
+        "  mcp add NAME -- COMMAND [ARGS...] | --url URL [--env K=V] [--header K=V] [--persistent]\n"
+        "  mcp remove NAME               remove a configured MCP server\n"
+        "  mcp tools SERVER [TOOL] [--json]  list a server's tools or show one tool's schema\n"
+        "  mcp call SERVER TOOL ['{JSON}']   call a tool from bash\n"
+        "  acp                           serve Agent Client Protocol v1 over stdio for editors\n"
+        "  web [--port N] [--no-open] [--json]      browser interface on 127.0.0.1 only\n"
+        "  update                        git pull --ff-only + make in this source checkout\n"
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
         "  trace [ID] [--request N] [-o FILE]      show or dump recorded model requests\n"
         "  trace [ID] --verify                    verify stored request bodies against hashes\n"
@@ -135,6 +168,8 @@ static void override_set(Json *ov, const char *key, const char *val) {
     if (val && *val) j_obj_set_str(ov, key, val);
 }
 
+static int cfgjson_api_base_error(const Json *cfgjson, int json_mode);
+
 static char *join_positionals(char **pos, int n) {
     StrBuf sb;
     sb_init(&sb);
@@ -148,23 +183,74 @@ static char *join_positionals(char **pos, int n) {
 /* ------------------------------------------------------------------ 子命令 */
 
 static int cmd_login(int argc, char **argv) {
-    int make_default = 0;
+    int make_default = 0, new_account = 0, no_browser = 0, oauth_port = 1455;
     const char *service = NULL;
+    const char *region = NULL, *resource = NULL, *project = NULL, *deployment = NULL, *key_env = NULL;
     for (int i = 0; i < argc; i++) {
-        if (strcmp(argv[i], "--default") == 0) make_default = 1;
-        else if (argv[i][0] == '-') {
-            fprintf(stderr, "login: unknown option %s\n", argv[i]);
+        const char *a = argv[i];
+        if (strcmp(a, "--default") == 0) make_default = 1;
+        else if (strcmp(a, "--new-account") == 0) new_account = 1;
+        else if (strcmp(a, "--no-browser") == 0) no_browser = 1;
+        else if (strcmp(a, "--port") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "login: --port needs a value\n"); return 2; }
+            oauth_port = atoi(argv[++i]);
+        } else if (starts_with(a, "--port=")) oauth_port = atoi(a + 7);
+        else if (strcmp(a, "--region") == 0 || strcmp(a, "--resource") == 0 || strcmp(a, "--project") == 0 ||
+                 strcmp(a, "--deployment") == 0 || strcmp(a, "--key-env") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "login: %s needs a value\n", a); return 2; }
+            const char *v = argv[++i];
+            if (strcmp(a, "--region") == 0) region = v;
+            else if (strcmp(a, "--resource") == 0) resource = v;
+            else if (strcmp(a, "--project") == 0) project = v;
+            else if (strcmp(a, "--deployment") == 0) deployment = v;
+            else key_env = v;
+        } else if (starts_with(a, "--region=")) region = a + 9;
+        else if (starts_with(a, "--resource=")) resource = a + 11;
+        else if (starts_with(a, "--project=")) project = a + 10;
+        else if (starts_with(a, "--deployment=")) deployment = a + 13;
+        else if (starts_with(a, "--key-env=")) key_env = a + 10;
+        else if (a[0] == '-') {
+            fprintf(stderr, "login: unknown option %s\n", a);
             return 1;
-        } else if (!service) service = argv[i];
+        } else if (!service) service = a;
         else {
-            fprintf(stderr, "login: unexpected argument %s\n", argv[i]);
+            fprintf(stderr, "login: unexpected argument %s\n", a);
             return 1;
         }
     }
-    if (!service) {
-        printf("Sign in with an API key. (ChatGPT OAuth sign-in is not included in this pure-C build.)\n");
-        printf("Usage: shellloom login SERVICE [--default]\n\n");
-        print_services(stdout);
+    if (!service) service = "chatgpt";
+    if (strcmp(service, "chatgpt") == 0) {
+        char *err = NULL;
+        if (auth_chatgpt_login(oauth_port, !no_browser, new_account, &err) != 0) {
+            fprintf(stderr, "%s\n", err ? err : "ChatGPT sign-in failed.");
+            free(err);
+            return 1;
+        }
+        char *email = auth_chatgpt_email();
+        printf("Signed in with ChatGPT%s%s.\n", email ? " as " : "", email ? email : "");
+        free(email);
+        Json *settings = settings_read();
+        const char *cur = j_get_str(settings, "provider");
+        int make = make_default || !cur || !*cur;
+        if (make) {
+            j_obj_set_str(settings, "provider", SL_PROVIDER_RESPONSES);
+            j_obj_set_str(settings, "api_base", provider_default_api_base(SL_PROVIDER_RESPONSES));
+            j_obj_set_str(settings, "auth", "chatgpt");
+            if (!j_get_str(settings, "model") || !*j_get_str(settings, "model"))
+                j_obj_set_str(settings, "model", provider_default_model(SL_PROVIDER_RESPONSES));
+            settings_write(settings);
+            printf("New sessions use ChatGPT sign-in (openai-responses, model %s).\n",
+                   j_get_str(settings, "model") ? j_get_str(settings, "model") : "(choose with --model)");
+        } else {
+            printf("Use it with `shellloom --auth chatgpt`, or make it the default: "
+                   "`shellloom login chatgpt --default`.\n");
+        }
+        j_free(settings);
+        return 0;
+    }
+    if (strcmp(service, "copilot") == 0) {
+        fprintf(stderr, "GitHub Copilot sign-in uses the official Copilot SDK (Python) and is not included in this "
+                        "pure-C build; use an API-key service instead.\n");
         return 1;
     }
     const Service *svc = find_service(service);
@@ -173,12 +259,83 @@ static int cmd_login(int argc, char **argv) {
         print_services(stderr);
         return 1;
     }
+    if (svc->auth && strcmp(svc->auth, "google") == 0) {
+        char *problem = auth_google_problem();
+        if (problem) {
+            fprintf(stderr, "%s\n", problem);
+            free(problem);
+            return 1;
+        }
+        Json *places = j_obj();
+        if (region) j_obj_set_str(places, "region", region);
+        if (resource) j_obj_set_str(places, "resource", resource);
+        if (project) j_obj_set_str(places, "project", project);
+        char *api_base = NULL, *base_err = NULL;
+        if (config_resolve_api_base(svc->api_base, places, &api_base, &base_err) != 0) {
+            fprintf(stderr, "%s Pass --project (or set GOOGLE_CLOUD_PROJECT).\n",
+                    base_err ? base_err : "Could not resolve the service address.");
+            free(base_err); j_free(places);
+            return 1;
+        }
+        j_free(places);
+        char *model = svc->model ? xstrdup(svc->model) : NULL;
+        Json *settings = settings_read();
+        const char *cur = j_get_str(settings, "provider");
+        int make = make_default || !cur || !*cur;
+        if (make) {
+            j_obj_set_str(settings, "provider", svc->provider);
+            j_obj_set_str(settings, "api_base", api_base);
+            j_obj_set_str(settings, "api_key_env", NULL);
+            j_obj_set_str(settings, "auth", "google");
+            if (model) j_obj_set_str(settings, "model", model);
+            settings_write(settings);
+            printf("New sessions use %s (%s, model %s).\n", svc->label, api_base, model ? model : "(choose with --model)");
+        } else {
+            printf("Use it with `shellloom --provider %s --api-base %s --auth google --model %s`, or make it the "
+                   "default: `shellloom login %s --project %s --default`.\n",
+                   svc->provider, api_base, model ? model : "(model)", service,
+                   project && *project ? project : "<project>");
+        }
+        j_free(settings);
+        free(api_base);
+        free(model);
+        return 0;
+    }
+    Json *places = j_obj();
+    if (region) j_obj_set_str(places, "region", region);
+    if (resource) j_obj_set_str(places, "resource", resource);
+    if (project) j_obj_set_str(places, "project", project);
+    char *api_base = NULL;
+    char *base_err = NULL;
+    if (svc->api_base && strchr(svc->api_base, '{')) {
+        if (config_resolve_api_base(svc->api_base, places, &api_base, &base_err) != 0) {
+            fprintf(stderr, "%s Pass --region, --resource or --project as needed.\n",
+                    base_err ? base_err : "Could not resolve the service address.");
+            free(base_err);
+            j_free(places);
+            return 1;
+        }
+    } else if (svc->api_base) {
+        api_base = xstrdup(svc->api_base);
+    } else {
+        api_base = xstrdup(provider_default_api_base(svc->provider));
+    }
+    j_free(places);
+    char *model = NULL;
+    if (svc->deployment && deployment && *deployment) model = xstrdup(deployment);
+    else if (svc->model) model = xstrdup(svc->model);
+    else {
+        const char *dm = provider_default_model(svc->provider);
+        if (dm && *dm) model = xstrdup(dm);
+    }
+    const char *env = (key_env && *key_env) ? key_env : svc->env;
+    const char *auth = svc->auth ? svc->auth : "auto";
     char *prompt = xasprintf("%s API key (not shown): ", svc->label);
     char *key = read_secret_line(prompt);
     free(prompt);
     if (!key || !*key) {
         fprintf(stderr, "No key given; nothing was saved.\n");
-        free(key);
+        free(key); free(api_base); free(model);
         return 1;
     }
     /* 去掉首尾空白 */
@@ -186,48 +343,71 @@ static int cmd_login(int argc, char **argv) {
     free(key);
     if (!trimmed[0]) {
         fprintf(stderr, "No key given; nothing was saved.\n");
-        free(trimmed);
+        free(trimmed); free(api_base); free(model);
         return 1;
     }
-    if (auth_set_api_key(svc->env, trimmed) != 0) {
+    if (auth_set_api_key(env, trimmed) != 0) {
         fprintf(stderr, "Could not write the key store.\n");
-        free(trimmed);
+        free(trimmed); free(api_base); free(model);
         return 1;
     }
     char *store = auth_store_path();
-    printf("Saved in %s (only your account can read it). It is used when %s is not set in the environment.\n", store, svc->env);
+    printf("Saved in %s (only your account can read it). It is used when %s is not set in the environment.\n", store, env);
     free(store);
     free(trimmed);
     Json *settings = settings_read();
     const char *cur = j_get_str(settings, "provider");
     int make = make_default || !cur || !*cur;
     if (make) {
-        const char *api_base = svc->api_base ? svc->api_base : provider_default_api_base(svc->provider);
-        const char *model = svc->model ? svc->model : provider_default_model(svc->provider);
         j_obj_set_str(settings, "provider", svc->provider);
         j_obj_set_str(settings, "api_base", api_base);
-        j_obj_set_str(settings, "api_key_env", svc->env);
-        if (model) j_obj_set_str(settings, "model", model);
+        j_obj_set_str(settings, "api_key_env", env);
+        j_obj_set_str(settings, "auth", auth);
+        if (model && *model) j_obj_set_str(settings, "model", model);
         settings_write(settings);
-        printf("New sessions use %s (%s, model %s).\n", svc->label, api_base, model ? model : "(choose with --model)");
+        printf("New sessions use %s (%s, model %s).\n", svc->label, api_base, model && *model ? model : "(choose with --model)");
     } else {
-        char *flags = xasprintf("--provider %s --api-base %s --api-key-env %s%s%s", svc->provider,
-                                svc->api_base ? svc->api_base : provider_default_api_base(svc->provider), svc->env,
-                                svc->model ? " --model " : "", svc->model ? svc->model : "");
+        StrBuf fb;
+        sb_init(&fb);
+        sb_addf(&fb, "--provider %s --api-base %s --api-key-env %s", svc->provider, api_base, env);
+        if (strcmp(auth, "auto") != 0) sb_addf(&fb, " --auth %s", auth);
+        if (model && *model) sb_addf(&fb, " --model %s", model);
+        char *flags = sb_detach(&fb);
         printf("Use it with `shellloom %s`, or make it the default: `shellloom login %s --default`.\n", flags, service);
         free(flags);
     }
     j_free(settings);
+    free(api_base);
+    free(model);
     return 0;
 }
 
 static int cmd_logout(int argc, char **argv) {
-    const char *service = argc > 0 ? argv[0] : NULL;
-    if (service) {
-        const Service *svc = find_service(service);
-        if (!svc) {
-            fprintf(stderr, "Unknown service %s.\n", service);
+    const char *service = argc > 0 ? argv[0] : "chatgpt";
+    if (strcmp(service, "chatgpt") == 0) {
+        char *err = NULL;
+        if (auth_chatgpt_logout(&err) != 0) {
+            fprintf(stderr, "%s\n", err ? err : "Could not sign out.");
+            free(err);
             return 1;
+        }
+        free(err);
+        printf("Signed out of ChatGPT.\n");
+        return 0;
+    }
+    if (strcmp(service, "copilot") == 0) {
+        fprintf(stderr, "GitHub Copilot sign-in is not included in this pure-C build.\n");
+        return 1;
+    }
+    const Service *svc = find_service(service);
+    if (svc) {
+        if (svc->auth && strcmp(svc->auth, "google") == 0) {
+            printf("Google sign-in is managed by gcloud; nothing was removed.\n");
+            return 0;
+        }
+        if (!svc->env) {
+            printf("No saved key for %s.\n", svc->label);
+            return 0;
         }
         int removed = 0;
         auth_remove_api_key(svc->env, &removed);
@@ -235,11 +415,16 @@ static int cmd_logout(int argc, char **argv) {
         else printf("No saved key for %s.\n", svc->label);
         return 0;
     }
+    if (argc > 0) {
+        fprintf(stderr, "Unknown service %s.\n", service);
+        return 1;
+    }
     int any = 0;
     for (int i = 0; SERVICES[i].name; i++) {
+        if (!SERVICES[i].env) continue;
         /* 同一个环境变量只删一次 */
         int seen = 0;
-        for (int k = 0; k < i; k++) if (strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
+        for (int k = 0; k < i; k++) if (SERVICES[k].env && strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
         if (seen) continue;
         int removed = 0;
         auth_remove_api_key(SERVICES[i].env, &removed);
@@ -262,10 +447,29 @@ static int cmd_status(void) {
     const char *base = j_get_str(settings, "api_base");
     if (!base) base = provider_default_api_base(provider);
     printf("default:  %s · %s · %s\n", provider, model ? model : "(no model)", base);
+    if (auth_has_chatgpt()) {
+        char *email = auth_chatgpt_email();
+        printf("ChatGPT sign-in: signed in%s%s\n", email ? " as " : "", email ? email : "");
+        free(email);
+    } else {
+        printf("ChatGPT sign-in: not signed in\n");
+    }
+    {
+        char *gp = auth_google_problem();
+        if (!gp) {
+            char *adc = auth_google_adc_path();
+            printf("Google Cloud sign-in: available (%s)\n", adc ? adc : "ADC");
+            free(adc);
+        } else {
+            printf("Google Cloud sign-in: unavailable\n");
+        }
+        free(gp);
+    }
     printf("API keys:\n");
     for (int i = 0; SERVICES[i].name; i++) {
+        if (!SERVICES[i].env) continue;
         int seen = 0;
-        for (int k = 0; k < i; k++) if (strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
+        for (int k = 0; k < i; k++) if (SERVICES[k].env && strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
         if (seen) continue;
         const char *envv = getenv(SERVICES[i].env);
         char *store_key = auth_api_key(SERVICES[i].env);
@@ -377,6 +581,340 @@ static int cmd_worktree(int argc, char **argv) {
     session_info_free(&info);
     free(dir);
     return rc == 0 ? 0 : 1;
+}
+
+static int mcp_name_valid(const char *s) {
+    if (!s || !*s) return 0;
+    if (!isalnum((unsigned char)s[0])) return 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '.' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static int mcp_add_pair(Json *obj, const char *pair, int header) {
+    const char *eq = strchr(pair, '=');
+    if (!eq || eq == pair) {
+        fprintf(stderr, "mcp: %s is not NAME=VALUE.\n", pair);
+        return -1;
+    }
+    char *key = xstrndup(pair, (size_t)(eq - pair));
+    const char *val = eq + 1;
+    if (header) {
+        for (const char *p = key; *p; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || strchr("!#$%&'*+.^_`|~-", c))) {
+                fprintf(stderr, "mcp: invalid HTTP header name %s.\n", key);
+                free(key);
+                return -1;
+            }
+        }
+        if (strchr(val, '\r') || strchr(val, '\n')) {
+            fprintf(stderr, "mcp: HTTP header values must be a single line.\n");
+            free(key);
+            return -1;
+        }
+    } else if (strchr(key, '=')) {
+        fprintf(stderr, "mcp: invalid environment name %s.\n", key);
+        free(key);
+        return -1;
+    }
+    j_obj_set_str(obj, key, val);
+    free(key);
+    return 0;
+}
+
+static int cmd_mcp(int argc, char **argv) {
+    const char *action = (argc > 0 && argv[0][0] != '-') ? argv[0] : "list";
+    int argi = (argc > 0 && argv[0][0] != '-') ? 1 : 0;
+    Json *settings = settings_read();
+    if (strcmp(action, "list") == 0 && argi >= argc) {
+        int n = 0;
+        char **names = mcp_server_names(settings, &n);
+        for (int i = 0; i < n; i++) {
+            const Json *spec = mcp_server_spec(settings, names[i]);
+            char *desc = mcp_describe_spec(spec);
+            int persistent = spec && spec->type == J_OBJ && j_get_bool(spec, "persistent", 0);
+            printf("%s  %s%s\n", names[i], desc, persistent ? " (persistent)" : "");
+            free(desc);
+        }
+        if (n == 0)
+            printf("No MCP servers. Add one with `shellloom mcp add NAME -- COMMAND [ARGS...]` or "
+                   "`shellloom mcp add NAME --url URL`.\n");
+        mcp_server_names_free(names, n);
+        j_free(settings);
+        return 0;
+    }
+    if (strcmp(action, "add") == 0) {
+        const char *name = NULL, *url = NULL;
+        int persistent = 0;
+        int cmd_start = -1;
+        Json *env = j_obj();
+        Json *headers = j_obj();
+        int rc = 0;
+        for (int i = argi; i < argc && rc == 0; i++) {
+            const char *a = argv[i];
+            if (strcmp(a, "--") == 0) { cmd_start = i + 1; break; }
+            if (strcmp(a, "--persistent") == 0) { persistent = 1; continue; }
+            if (strcmp(a, "--url") == 0 || strcmp(a, "--env") == 0 || strcmp(a, "--header") == 0) {
+                if (i + 1 >= argc) { fprintf(stderr, "mcp add: %s needs a value\n", a); rc = 2; break; }
+                const char *v = argv[++i];
+                if (strcmp(a, "--url") == 0) url = v;
+                else if (mcp_add_pair(strcmp(a, "--env") == 0 ? env : headers, v,
+                                      strcmp(a, "--header") == 0) != 0) rc = 2;
+                continue;
+            }
+            if (starts_with(a, "--url=")) { url = a + 6; continue; }
+            if (starts_with(a, "--env=")) {
+                if (mcp_add_pair(env, a + 6, 0) != 0) rc = 2;
+                continue;
+            }
+            if (starts_with(a, "--header=")) {
+                if (mcp_add_pair(headers, a + 9, 1) != 0) rc = 2;
+                continue;
+            }
+            if (a[0] == '-') { fprintf(stderr, "mcp add: unknown option %s\n", a); rc = 2; break; }
+            if (!name) name = a;
+            else { fprintf(stderr, "mcp add: unexpected argument %s (put command args after `--`)\n", a); rc = 2; break; }
+        }
+        if (rc == 0 && !mcp_name_valid(name)) {
+            fprintf(stderr, "A server's name is letters, digits, `_`, `.` and `-`.\n");
+            rc = 2;
+        }
+        int has_cmd = cmd_start >= 0 && cmd_start < argc;
+        if (rc == 0 && ((url != NULL) == has_cmd)) {
+            fprintf(stderr, "Give either --url URL or, after `--`, the command that starts the server.\n");
+            rc = 2;
+        }
+        if (rc == 0) {
+            Json *spec = j_obj();
+            if (url) {
+                j_obj_set_str(spec, "url", url);
+                if (j_len(headers) > 0) j_obj_set(spec, "headers", j_dup(headers));
+            } else {
+                j_obj_set_str(spec, "command", argv[cmd_start]);
+                Json *args = j_arr();
+                for (int i = cmd_start + 1; i < argc; i++) j_arr_push(args, j_str(argv[i]));
+                j_obj_set(spec, "args", args);
+                if (j_len(env) > 0) j_obj_set(spec, "env", j_dup(env));
+                if (persistent) j_obj_set_bool(spec, "persistent", 1);
+            }
+            Json *servers = j_get(settings, "mcp_servers");
+            if (!servers || servers->type != J_OBJ) {
+                servers = j_obj();
+                j_obj_set(settings, "mcp_servers", servers);
+            }
+            j_obj_set(servers, name, spec);
+            if (settings_write(settings) != 0) {
+                fprintf(stderr, "Could not write ~/.shellloom/config.json.\n");
+                rc = 1;
+            } else {
+                char *desc = mcp_describe_spec(mcp_server_spec(settings, name));
+                printf("Added %s: %s\nNew sessions are told about it; `shellloom mcp tools %s` checks that it answers.\n",
+                       name, desc, name);
+                free(desc);
+            }
+        }
+        j_free(env);
+        j_free(headers);
+        j_free(settings);
+        return rc;
+    }
+    if (strcmp(action, "remove") == 0) {
+        if (argi >= argc) {
+            fprintf(stderr, "Usage: shellloom mcp remove NAME\n");
+            j_free(settings);
+            return 1;
+        }
+        const char *name = argv[argi];
+        Json *servers = j_get(settings, "mcp_servers");
+        if (!servers || servers->type != J_OBJ || !j_get(servers, name)) {
+            fprintf(stderr, "No MCP server is called %s.\n", name);
+            j_free(settings);
+            return 1;
+        }
+        j_obj_del(servers, name);
+        int wrc = settings_write(settings);
+        j_free(settings);
+        if (wrc != 0) {
+            fprintf(stderr, "Could not write ~/.shellloom/config.json.\n");
+            return 1;
+        }
+        printf("Removed %s.\n", name);
+        return 0;
+    }
+    if (strcmp(action, "login") == 0 || strcmp(action, "logout") == 0) {
+        fprintf(stderr, "MCP OAuth sign-in is not included in this pure-C build; use server headers or env for tokens.\n");
+        j_free(settings);
+        return 1;
+    }
+    if (strcmp(action, "tools") != 0 && strcmp(action, "call") != 0) {
+        fprintf(stderr, "Usage: shellloom mcp [list|add|remove|tools|call] ...\n");
+        j_free(settings);
+        return 1;
+    }
+    int call = strcmp(action, "call") == 0;
+    const char *server = NULL, *tool = NULL, *args_text = NULL;
+    int json_out = 0;
+    double timeout = 120.0;
+    for (int i = argi; i < argc; i++) {
+        const char *a = argv[i];
+        if (!call && strcmp(a, "--json") == 0) { json_out = 1; continue; }
+        if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
+            timeout = atof(argv[++i]);
+            if (timeout <= 0) timeout = 120.0;
+            continue;
+        }
+        if (!server) server = a;
+        else if (!call && !tool) tool = a;
+        else if (call && !tool) tool = a;
+        else if (call && !args_text) args_text = a;
+        else {
+            fprintf(stderr, "mcp %s: unexpected argument %s\n", action, a);
+            j_free(settings);
+            return 1;
+        }
+    }
+    if (!server || (call && !tool) || (!call && argi >= argc)) {
+        fprintf(stderr, call ? "Usage: shellloom mcp call SERVER TOOL ['{JSON}']\n"
+                             : "Usage: shellloom mcp tools SERVER [TOOL] [--json]\n");
+        j_free(settings);
+        return 1;
+    }
+    const Json *spec = mcp_server_spec(settings, server);
+    if (!spec) {
+        int n = 0;
+        char **names = mcp_server_names(settings, &n);
+        fprintf(stderr, "No MCP server is called %s", server);
+        if (n > 0) {
+            fprintf(stderr, "; there are: ");
+            for (int i = 0; i < n; i++) fprintf(stderr, "%s%s", i ? ", " : "", names[i]);
+        } else {
+            fprintf(stderr, "; none is set up (`shellloom mcp add`)");
+        }
+        fprintf(stderr, ".\n");
+        mcp_server_names_free(names, n);
+        j_free(settings);
+        return 2;
+    }
+    if (call) {
+        Json *arguments = NULL;
+        char *raw_args = NULL;
+        const char *text = args_text ? args_text : "{}";
+        if (strcmp(text, "-") == 0) {
+            raw_args = read_all_stdin();
+            text = raw_args;
+        }
+        if (!*text) text = "{}";
+        char *perr = NULL;
+        arguments = j_parse(text, strlen(text), &perr);
+        free(raw_args);
+        if (!arguments || arguments->type != J_OBJ) {
+            fprintf(stderr, "The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'%s%s%s.\n",
+                    perr ? " (" : "", perr ? perr : "", perr ? ")" : "");
+            free(perr);
+            j_free(arguments);
+            j_free(settings);
+            return 2;
+        }
+        free(perr);
+        char *err = NULL;
+        McpClient *client = mcp_client_open(server, spec, timeout, &err);
+        if (!client) {
+            fprintf(stderr, "%s: %s\n", server, err ? err : "could not start");
+            free(err);
+            j_free(arguments);
+            j_free(settings);
+            return 1;
+        }
+        Json *result = mcp_client_call(client, tool, arguments, &err);
+        mcp_client_close(client);
+        j_free(arguments);
+        j_free(settings);
+        if (!result) {
+            fprintf(stderr, "%s: %s\n", server, err ? err : "call failed");
+            free(err);
+            return 1;
+        }
+        char *out = mcp_result_text(result);
+        if (out && *out) printf("%s%s", out, out[strlen(out) - 1] == '\n' ? "" : "\n");
+        free(out);
+        int is_err = j_get_bool(result, "isError", 0);
+        j_free(result);
+        return is_err ? 1 : 0;
+    }
+    char *err = NULL;
+    McpClient *client = mcp_client_open(server, spec, timeout, &err);
+    if (!client) {
+        fprintf(stderr, "%s: %s\n", server, err ? err : "could not start");
+        free(err);
+        j_free(settings);
+        return 1;
+    }
+    Json *tools = mcp_client_tools(client, &err);
+    mcp_client_close(client);
+    j_free(settings);
+    if (!tools) {
+        fprintf(stderr, "%s: %s\n", server, err ? err : "could not list tools");
+        free(err);
+        return 1;
+    }
+    if (json_out) {
+        char *text = j_stringify(tools, 1, NULL);
+        if (text) printf("%s\n", text);
+        free(text);
+    } else if (tool) {
+        Json *t = NULL;
+        for (size_t i = 0; i < j_len(tools); i++) {
+            Json *it = j_arr_get(tools, i);
+            if (it && it->type == J_OBJ) {
+                const char *nm = j_get_str(it, "name");
+                if (nm && strcmp(nm, tool) == 0) { t = it; break; }
+            }
+        }
+        if (!t) {
+            fprintf(stderr, "%s has no tool %s; it has: ", server, tool);
+            for (size_t i = 0; i < j_len(tools); i++) {
+                Json *it = j_arr_get(tools, i);
+                const char *nm = it && it->type == J_OBJ ? j_get_str(it, "name") : NULL;
+                if (nm) fprintf(stderr, "%s%s", i ? ", " : "", nm);
+            }
+            fprintf(stderr, ".\n");
+            j_free(tools);
+            return 1;
+        }
+        printf("%s\n", j_get_str(t, "name"));
+        const char *desc = j_get_str(t, "description");
+        if (desc) {
+            char *trimmed = trim_dup(desc);
+            if (*trimmed) printf("%s\n", trimmed);
+            free(trimmed);
+        }
+        printf("\nInput schema:\n");
+        Json *schema = j_get(t, "inputSchema");
+        char *stext = j_stringify(schema ? schema : j_obj(), 1, NULL);
+        if (stext) printf("%s\n", stext);
+        free(stext);
+    } else {
+        for (size_t i = 0; i < j_len(tools); i++) {
+            Json *it = j_arr_get(tools, i);
+            if (!it || it->type != J_OBJ) continue;
+            const char *nm = j_get_str(it, "name");
+            const char *desc = j_get_str(it, "description");
+            char *first = desc ? xstrdup(desc) : xstrdup("");
+            char *nl = strchr(first, '\n');
+            if (nl) *nl = '\0';
+            char *trimmed = trim_dup(first);
+            free(first);
+            if (strlen(trimmed) > 160) trimmed[160] = '\0';
+            printf("%s  %s\n", nm ? nm : "", trimmed ? trimmed : "");
+            free(trimmed);
+        }
+        if (j_len(tools) == 0) printf("%s offers no tools.\n", server);
+    }
+    j_free(tools);
+    return 0;
 }
 
 static int cmd_sessions(int argc, char **argv) {
@@ -547,23 +1085,73 @@ static int cmd_doctor(void) {
     printf("[ok] libcurl: %s\n", curl_version());
     int n = 0;
     Json *saved = auth_saved_key_names();
+    if (auth_has_chatgpt()) {
+        char *email = auth_chatgpt_email();
+        if (email) printf("[ok] credential: ChatGPT sign-in (%s)\n", email);
+        else printf("[ok] credential: ChatGPT sign-in\n");
+        free(email);
+        n++;
+    }
     for (int i = 0; SERVICES[i].name; i++) {
+        if (!SERVICES[i].env) continue;
         int seen = 0;
-        for (int k = 0; k < i; k++) if (strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
+        for (int k = 0; k < i; k++) if (SERVICES[k].env && strcmp(SERVICES[k].env, SERVICES[i].env) == 0) seen = 1;
         if (seen) continue;
         char *key = auth_api_key(SERVICES[i].env);
         if (key) { printf("[ok] credential: %s\n", SERVICES[i].env); n++; }
         free(key);
     }
-    if (n == 0) printf("[info] no API key configured yet; run `shellloom login openai` or `shellloom login anthropic`\n");
+    if (n == 0) printf("[info] no credentials configured yet; run `shellloom login chatgpt`, `shellloom login openai` or `shellloom login anthropic`\n");
     j_free(saved);
     free(home);
     return problems ? 1 : 0;
 }
 
-static int cmd_unavailable(const char *what) {
-    fprintf(stderr, "`shellloom %s` is not implemented in this pure-C build. See README.md (parity table) for what is covered.\n", what);
-    return 1;
+static int cmd_update(int argc, char **argv) {
+    for (int i = 0; i < argc; i++) {
+        fprintf(stderr, "update: unknown option %s\n", argv[i]);
+        return 2;
+    }
+    const char *root = getenv("SHELLLOOM_SOURCE_DIR");
+    char cwdbuf[PATH_MAX];
+    char resolved[PATH_MAX];
+    const char *cwd = getcwd(cwdbuf, sizeof(cwdbuf)) ? (realpath(cwdbuf, resolved) ? resolved : cwdbuf) : NULL;
+    if (!root || !*root) root = cwd;
+    if (!root || !*root) {
+        fprintf(stderr, "ShellLoom is a source build; update by pulling the repository and running `make` "
+                        "(set SHELLLOOM_SOURCE_DIR to the checkout).\n");
+        return 1;
+    }
+    char *mk = path_join(root, "Makefile");
+    char *src = path_join(root, "src/cli/main.c");
+    int is_source = file_exists(mk) && file_exists(src);
+    free(mk);
+    free(src);
+    if (!is_source) {
+        fprintf(stderr, "ShellLoom is a source build; update by pulling the repository and running `make` "
+                        "(set SHELLLOOM_SOURCE_DIR to the checkout).\n");
+        return 1;
+    }
+    char *pull[] = {(char *)"git", (char *)"-C", (char *)root, (char *)"pull", (char *)"--ff-only", NULL};
+    char *out = NULL;
+    int rc = run_capture_merged(pull, NULL, &out, NULL);
+    if (out && *out) fputs(out, rc == 0 ? stdout : stderr);
+    free(out);
+    if (rc != 0) {
+        fprintf(stderr, "Could not update the source checkout at %s.\n", root);
+        return 1;
+    }
+    char *make_args[] = {(char *)"make", (char *)"-C", (char *)root, NULL};
+    out = NULL;
+    rc = run_capture_merged(make_args, NULL, &out, NULL);
+    if (out && *out) fputs(out, rc == 0 ? stdout : stderr);
+    free(out);
+    if (rc != 0) {
+        fprintf(stderr, "Pull succeeded but the build failed in %s.\n", root);
+        return 1;
+    }
+    printf("Updated ShellLoom in %s. Start a new session to use the new build.\n", root);
+    return 0;
 }
 
 
@@ -966,18 +1554,29 @@ static int cmd_models(int argc, char **argv) {
         else { fprintf(stderr, "models: unknown option %s\n", argv[i]); return 1; }
     }
     if (sync) {
+        Json *sync_settings = settings_read();
+        Json *u = j_get(sync_settings, "model_catalog_url");
+        if (!catalog_url && u && (u->type == J_NULL || (u->type == J_BOOL && !u->u.b) ||
+                                  (u->type == J_STR && (!u->u.str || !*u->u.str)))) {
+            fprintf(stderr, "Model catalog sync is disabled by model_catalog_url.\n");
+            j_free(sync_settings);
+            return 1;
+        }
+        if (!catalog_url && u && u->type == J_STR && u->u.str && *u->u.str) catalog_url = u->u.str;
         int count = 0;
         char *err = NULL;
         int rc = config_models_sync(catalog_url, &count, &err);
         if (rc != 0) {
             fprintf(stderr, "Could not sync model catalog: %s\n", err ? err : "error");
             free(err);
+            j_free(sync_settings);
             return 1;
         }
         char *home = sl_home();
         char *path = path_join(home, "models.json");
         printf("Synced %d model entries into %s.\n", count, path);
         free(path); free(home);
+        j_free(sync_settings);
         return 0;
     }
     Json *settings = settings_read();
@@ -1026,6 +1625,7 @@ static int cmd_models(int argc, char **argv) {
 
 static int cmd_check(int argc, char **argv) {
     const char *service = NULL, *prov_arg = NULL, *base_arg = NULL, *env_arg = NULL, *model_arg = NULL;
+    const char *auth_arg = NULL, *project_arg = NULL, *region_arg = NULL, *resource_arg = NULL;
     const char *effort_arg = "low";
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--provider") == 0 && i + 1 < argc) prov_arg = argv[++i];
@@ -1038,6 +1638,14 @@ static int cmd_check(int argc, char **argv) {
         else if (starts_with(argv[i], "--model=")) model_arg = argv[i] + 8;
         else if (strcmp(argv[i], "--effort") == 0 && i + 1 < argc) effort_arg = argv[++i];
         else if (starts_with(argv[i], "--effort=")) effort_arg = argv[i] + 9;
+        else if (strcmp(argv[i], "--auth") == 0 && i + 1 < argc) auth_arg = argv[++i];
+        else if (starts_with(argv[i], "--auth=")) auth_arg = argv[i] + 7;
+        else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) project_arg = argv[++i];
+        else if (starts_with(argv[i], "--project=")) project_arg = argv[i] + 10;
+        else if (strcmp(argv[i], "--region") == 0 && i + 1 < argc) region_arg = argv[++i];
+        else if (starts_with(argv[i], "--region=")) region_arg = argv[i] + 9;
+        else if (strcmp(argv[i], "--resource") == 0 && i + 1 < argc) resource_arg = argv[++i];
+        else if (starts_with(argv[i], "--resource=")) resource_arg = argv[i] + 11;
         else if (argv[i][0] == '-') { fprintf(stderr, "check: unknown option %s\n", argv[i]); return 2; }
         else if (!service) service = argv[i];
         else { fprintf(stderr, "check: unexpected argument %s\n", argv[i]); return 2; }
@@ -1070,6 +1678,11 @@ static int cmd_check(int argc, char **argv) {
     if (env && *env) override_set(ov, "api_key_env", env);
     override_set(ov, "model", model);
     override_set(ov, "effort", effort_arg);
+    if (auth_arg && *auth_arg) override_set(ov, "auth", auth_arg);
+    else if (svc && svc->auth) override_set(ov, "auth", svc->auth);
+    if (project_arg) override_set(ov, "project", project_arg);
+    if (region_arg) override_set(ov, "region", region_arg);
+    if (resource_arg) override_set(ov, "resource", resource_arg);
     char tmpl[] = "/tmp/shellloom-check-XXXXXX";
     if (!mkdtemp(tmpl)) { fprintf(stderr, "check: could not create temporary directory\n"); j_free(ov); j_free(settings); return 1; }
     char *td = xstrdup(tmpl);
@@ -1078,6 +1691,10 @@ static int cmd_check(int argc, char **argv) {
     mkdir_p(sdir, 0700);
     mkdir_p(work, 0755);
     Json *cfg = config_new_session_json(work, 0, settings, ov);
+    if (cfgjson_api_base_error(cfg, 0)) {
+        j_free(cfg); j_free(ov); j_free(settings); free(td); free(sdir); free(work);
+        return 1;
+    }
     j_obj_set_num(cfg, "max_turns", 6);
     j_obj_set_bool(cfg, "status_line", 0);
     char *cpath = path_join(sdir, "config.json");
@@ -1180,15 +1797,24 @@ static void apply_overrides_agent(Agent *a, const Json *ov) {
         if (!same) config_apply_model_switch(&a->cfg, m);
         changed = 1;
     }
+    const char *au = j_get_str(ov, "auth");
+    if (au && *au) {
+        free(a->cfg.auth);
+        a->cfg.auth = xstrdup(au);
+        changed = 1;
+    }
     const char *e = j_get_str(ov, "effort");
     if (e && *e) {
-        const char *wanted = strcmp(e, "persistent") == 0 ? "high" : e;
         free(a->cfg.reasoning_effort);
-        a->cfg.reasoning_effort = xstrdup(wanted);
-        char *fitted = config_fit_effort(&a->cfg, a->cfg.model, wanted);
-        if (fitted) {
-            free(a->cfg.reasoning_effort);
-            a->cfg.reasoning_effort = fitted;
+        if (strcmp(e, "persistent") == 0) {
+            a->cfg.reasoning_effort = xstrdup("persistent");
+        } else {
+            a->cfg.reasoning_effort = xstrdup(e);
+            char *fitted = config_fit_effort(&a->cfg, a->cfg.model, e);
+            if (fitted) {
+                free(a->cfg.reasoning_effort);
+                a->cfg.reasoning_effort = fitted;
+            }
         }
         changed = 1;
     }
@@ -1244,11 +1870,20 @@ static int session_apply_worktree(Json *cfgjson, const char *session_dir, const 
     return 0;
 }
 
+static int cfgjson_api_base_error(const Json *cfgjson, int json_mode) {
+    const char *err = j_get_str(cfgjson, "api_base_error");
+    if (!err || !*err) return 0;
+    if (json_mode) events_result_error(err, "api_base");
+    else fprintf(stderr, "%s\n", err);
+    return 1;
+}
+
 static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, int json_mode,
                             const char *worktree_req) {
     if (!task || !*task) {
         return headless_fail_code(json_mode, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.", 1, "empty_task");
     }
+    if (cfgjson_api_base_error(cfgjson, json_mode)) return 1;
     char *dir = session_create(cwd, 0, cfgjson);
     if (!dir) {
         return headless_fail_code(json_mode, "Could not create a session directory.", 1, "session_create");
@@ -1352,7 +1987,19 @@ static int run_interactive(const char *cwd, const char *session_dir, Json *cfgjs
                 while (ol > 0 && own[ol - 1] == '/') ol--;
                 official = bl == ol && strncmp(base, own, ol) == 0;
             }
-            if (official && prov && strcmp(prov, SL_PROVIDER_CHAT) != 0) {
+            const char *authmode = j_get_str(cfgjson, "auth");
+            if (!authmode || !*authmode) authmode = "auto";
+            if (strcmp(authmode, "google") == 0) {
+                char *gp = auth_google_problem();
+                if (gp) problem = gp;
+            } else if (strcmp(authmode, "chatgpt") == 0) {
+                if (!auth_has_chatgpt())
+                    problem = xstrdup("Not signed in with ChatGPT. Run `shellloom login chatgpt`.");
+            } else if (official && strcmp(authmode, "auto") == 0 && prov &&
+                       strcmp(prov, SL_PROVIDER_RESPONSES) == 0 && auth_has_chatgpt()) {
+                official = 0; /* 已登录 ChatGPT，会使用 ChatGPT token 而不是 API key */
+            }
+            if (official && prov && strcmp(prov, SL_PROVIDER_CHAT) != 0 && !problem) {
                 char *key = auth_api_key(env);
                 if (key) free(key);
                 else {
@@ -1361,7 +2008,8 @@ static int run_interactive(const char *cwd, const char *session_dir, Json *cfgjs
                         problem = xasprintf("No Anthropic API key. Save one with `shellloom login anthropic`, or set %s.",
                                             use_env);
                     } else {
-                        problem = xasprintf("Not signed in. Save an API key with `shellloom login openai` (or set %s).", use_env);
+                        problem = xasprintf("Not signed in. Run `shellloom login chatgpt` or save an API key with "
+                                            "`shellloom login openai` (or set %s).", use_env);
                     }
                 }
             }
@@ -1402,6 +2050,56 @@ int main(int argc, char **argv) {
     agent_install_signal_handlers();
     http_global_init();
 
+    /* 允许把全局选项放在 `acp` 子命令之前：shellloom --provider ... --model ... acp */
+    for (int ai = 2; ai < argc; ai++) {
+        if (strcmp(argv[ai], "acp") != 0) continue;
+        Json *acp_ov = overrides_new();
+        int bad = 0;
+        for (int k = 1; k < ai && !bad; k++) {
+            const char *a = argv[k];
+            const char *val = NULL;
+            if (strcmp(a, "--model") == 0 || strcmp(a, "--effort") == 0 || strcmp(a, "--provider") == 0 ||
+                strcmp(a, "--api-base") == 0 || strcmp(a, "--api-key-env") == 0 || strcmp(a, "--profile") == 0 ||
+                strcmp(a, "--region") == 0 || strcmp(a, "--resource") == 0 || strcmp(a, "--project") == 0 ||
+                strcmp(a, "--auth") == 0) {
+                if (k + 1 >= ai) { fprintf(stderr, "%s needs a value\n", a); bad = 1; break; }
+                val = argv[++k];
+                if (strcmp(a, "--model") == 0) override_set(acp_ov, "model", val);
+                else if (strcmp(a, "--effort") == 0) override_set(acp_ov, "effort", val);
+                else if (strcmp(a, "--provider") == 0) override_set(acp_ov, "provider", val);
+                else if (strcmp(a, "--api-base") == 0) override_set(acp_ov, "api_base", val);
+                else if (strcmp(a, "--api-key-env") == 0) override_set(acp_ov, "api_key_env", val);
+                else if (strcmp(a, "--profile") == 0) override_set(acp_ov, "profile", val);
+                else if (strcmp(a, "--region") == 0) override_set(acp_ov, "region", val);
+                else if (strcmp(a, "--resource") == 0) override_set(acp_ov, "resource", val);
+                else if (strcmp(a, "--project") == 0) override_set(acp_ov, "project", val);
+                else override_set(acp_ov, "auth", val);
+            } else if (starts_with(a, "--model=")) override_set(acp_ov, "model", a + 8);
+            else if (starts_with(a, "--effort=")) override_set(acp_ov, "effort", a + 9);
+            else if (starts_with(a, "--provider=")) override_set(acp_ov, "provider", a + 11);
+            else if (starts_with(a, "--api-base=")) override_set(acp_ov, "api_base", a + 11);
+            else if (starts_with(a, "--api-key-env=")) override_set(acp_ov, "api_key_env", a + 14);
+            else if (starts_with(a, "--profile=")) override_set(acp_ov, "profile", a + 10);
+            else if (starts_with(a, "--region=")) override_set(acp_ov, "region", a + 9);
+            else if (starts_with(a, "--resource=")) override_set(acp_ov, "resource", a + 11);
+            else if (starts_with(a, "--project=")) override_set(acp_ov, "project", a + 10);
+            else if (starts_with(a, "--auth=")) override_set(acp_ov, "auth", a + 7);
+            else { fprintf(stderr, "Unknown option %s before acp\n", a); bad = 1; }
+        }
+        const char *prov_ov = j_get_str(acp_ov, "provider");
+        if (!bad && prov_ov && !provider_valid_name(prov_ov)) {
+            fprintf(stderr, "Unknown provider %s; choose openai-responses, anthropic or openai-chat.\n", prov_ov);
+            bad = 1;
+        }
+        if (bad) {
+            j_free(acp_ov);
+            return 2;
+        }
+        int rc = acp_run(acp_ov);
+        j_free(acp_ov);
+        return rc;
+    }
+
     if (argc >= 2) {
         const char *cmd = argv[1];
         if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
@@ -1417,6 +2115,15 @@ int main(int argc, char **argv) {
         if (strcmp(cmd, "status") == 0) return cmd_status();
         if (strcmp(cmd, "sessions") == 0) return cmd_sessions(argc - 2, argv + 2);
         if (strcmp(cmd, "worktree") == 0) return cmd_worktree(argc - 2, argv + 2);
+        if (strcmp(cmd, "mcp") == 0) return cmd_mcp(argc - 2, argv + 2);
+        if (strcmp(cmd, "acp") == 0) {
+            Json *ov = j_obj();
+            int rc = acp_run(ov);
+            j_free(ov);
+            return rc;
+        }
+        if (strcmp(cmd, "web") == 0) return web_run(argc - 2, argv + 2);
+        if (strcmp(cmd, "update") == 0) return cmd_update(argc - 2, argv + 2);
         if (strcmp(cmd, "export") == 0) {
             char **nargv = xmalloc((size_t)(argc + 2) * sizeof(char *));
             nargv[0] = (char *)"export";
@@ -1432,10 +2139,6 @@ int main(int argc, char **argv) {
         if (strcmp(cmd, "gc") == 0) return cmd_gc(argc - 2, argv + 2);
         if (strcmp(cmd, "models") == 0) return cmd_models(argc - 2, argv + 2);
         if (strcmp(cmd, "check") == 0) return cmd_check(argc - 2, argv + 2);
-        if (strcmp(cmd, "web") == 0 || strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 ||
-            strcmp(cmd, "update") == 0) {
-            return cmd_unavailable(cmd);
-        }
     }
 
     int start = 1;
@@ -1469,7 +2172,7 @@ int main(int argc, char **argv) {
             if (i + 1 >= argc) { fprintf(stderr, "--session needs an ID\n"); return 2; }
             has_resume = 1;
             resume_id = argv[++i];
-        } else if (strcmp(arg, "--fork") == 0) {
+        } else if (strcmp(arg, "--fork") == 0 || strcmp(arg, "--fork-session") == 0) {
             fork_flag = 1;
         } else if (strcmp(arg, "--json") == 0) {
             json_mode = 1;
@@ -1488,19 +2191,29 @@ int main(int argc, char **argv) {
                 return 2;
             }
         } else if (strcmp(arg, "--model") == 0 || strcmp(arg, "--effort") == 0 || strcmp(arg, "--provider") == 0 ||
-                   strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0) {
+                   strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0 ||
+                   strcmp(arg, "--region") == 0 || strcmp(arg, "--resource") == 0 ||
+                   strcmp(arg, "--project") == 0 || strcmp(arg, "--auth") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); return 2; }
             const char *val = argv[++i];
             if (strcmp(arg, "--model") == 0) override_set(ov, "model", val);
             else if (strcmp(arg, "--effort") == 0) override_set(ov, "effort", val);
             else if (strcmp(arg, "--provider") == 0) override_set(ov, "provider", val);
             else if (strcmp(arg, "--api-base") == 0) override_set(ov, "api_base", val);
-            else override_set(ov, "api_key_env", val);
+            else if (strcmp(arg, "--api-key-env") == 0) override_set(ov, "api_key_env", val);
+            else if (strcmp(arg, "--region") == 0) override_set(ov, "region", val);
+            else if (strcmp(arg, "--resource") == 0) override_set(ov, "resource", val);
+            else if (strcmp(arg, "--project") == 0) override_set(ov, "project", val);
+            else override_set(ov, "auth", val);
         } else if (starts_with(arg, "--model=")) override_set(ov, "model", arg + 8);
         else if (starts_with(arg, "--effort=")) override_set(ov, "effort", arg + 9);
         else if (starts_with(arg, "--provider=")) override_set(ov, "provider", arg + 11);
         else if (starts_with(arg, "--api-base=")) override_set(ov, "api_base", arg + 11);
         else if (starts_with(arg, "--api-key-env=")) override_set(ov, "api_key_env", arg + 14);
+        else if (starts_with(arg, "--region=")) override_set(ov, "region", arg + 9);
+        else if (starts_with(arg, "--resource=")) override_set(ov, "resource", arg + 11);
+        else if (starts_with(arg, "--project=")) override_set(ov, "project", arg + 10);
+        else if (starts_with(arg, "--auth=")) override_set(ov, "auth", arg + 7);
         else if (arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "Unknown option %s (see `shellloom --help`).\n", arg);
             return 2;
@@ -1693,6 +2406,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     Json *cfgjson = config_new_session_json(cwd, 1, settings, ov);
+    if (cfgjson_api_base_error(cfgjson, 0)) {
+        j_free(cfgjson); j_free(settings); free(initial); free(cwd); j_free(ov); free(pos);
+        return 1;
+    }
     if (!j_get_str(cfgjson, "model")) {
         fprintf(stderr, "A chat-completions session needs a model: pass --model NAME (for example "
                         "`shellloom --provider openai-chat --api-base URL --api-key-env VAR --model MODEL`).\n");

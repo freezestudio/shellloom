@@ -2,13 +2,18 @@
 #define _DARWIN_C_SOURCE
 #include "repl.h"
 #include "auth.h"
+#include "config.h"
 #include "lineedit.h"
 #include "session.h"
 #include "util.h"
 #include "worktree.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -599,9 +604,17 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
             int ok = 0;
             for (int i = 0; levels[i]; i++) if (strcmp(rest, levels[i]) == 0) ok = 1;
             if (strcmp(rest, "persistent") == 0) {
-                fprintf(stderr, "reasoning_effort=persistent is not supported by this pure-C build; choose low..max or none.\n");
+                if (!config_supports_persistent(&a->cfg, a->cfg.model)) {
+                    fprintf(stderr, "reasoning_effort=persistent requires model gpt-6.3-astra on openai-responses "
+                                    "with an API key and no gateway.\n");
+                } else {
+                    free(a->cfg.reasoning_effort);
+                    a->cfg.reasoning_effort = xstrdup("persistent");
+                    agent_save_config(a);
+                    printf("reasoning effort set to persistent\n");
+                }
             } else if (!ok) {
-                fprintf(stderr, "Unknown effort %s. Choose none, low, medium, high, xhigh or max.\n", rest);
+                fprintf(stderr, "Unknown effort %s. Choose none, low, medium, high, xhigh, max or persistent.\n", rest);
             } else {
                 char *fitted = config_fit_effort(&a->cfg, a->cfg.model, rest);
                 free(a->cfg.reasoning_effort);
@@ -623,8 +636,17 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
         else printf("Edits to transcript.json will be adopted before the next model call.\n");
         free(sh); free(tp);
     } else if (strcmp(cmd, "/undo") == 0) {
+        char *arg = trim_dup(rest);
+        int force = 0;
+        if (strcmp(arg, "--force") == 0) force = 1;
+        else if (*arg) {
+            fprintf(stderr, "Usage: /undo [--force]\n");
+            free(arg);
+            goto command_done;
+        }
+        free(arg);
         char *summary = NULL;
-        int urc = agent_undo_files(a, &summary);
+        int urc = agent_undo_files(a, force, &summary);
         if (urc == 0) {
             printf("%s\n", summary ? summary : "Undone.");
         } else if (urc == 1) {
@@ -634,8 +656,17 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
         }
         free(summary);
     } else if (strcmp(cmd, "/rewind") == 0) {
+        char *arg = trim_dup(rest);
+        int force = 0;
+        if (strcmp(arg, "--force") == 0) force = 1;
+        else if (*arg) {
+            fprintf(stderr, "Usage: /rewind [--force]\n");
+            free(arg);
+            goto command_done;
+        }
+        free(arg);
         char *summary = NULL;
-        int rrc = agent_rewind_files(a, &summary);
+        int rrc = agent_rewind_files(a, force, &summary);
         if (rrc == 0) {
             printf("%s\n", summary ? summary : "Rewound.");
         } else if (rrc == 1) {
@@ -704,10 +735,73 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
     } else {
         fprintf(stderr, "Unknown command %s. Type /help for the list.\n", cmd);
     }
+command_done:
     (void)ui;
     free(copy);
     free(rest);
     return cont;
+}
+
+/* ------------------------------------------------------------------ 运行中插话（steer，仅真实终端） */
+
+typedef struct {
+    Agent *a;
+    atomic_int stop;
+    pthread_t thread;
+    int active;
+} SteerReader;
+
+static void *steer_reader_main(void *ud) {
+    SteerReader *sr = ud;
+    StrBuf line;
+    sb_init(&line);
+    char buf[512];
+    while (!atomic_load(&sr->stop)) {
+        struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+        int pr = poll(&pfd, 1, 50);
+        if (pr <= 0) continue;
+        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n' || c == '\r') {
+                if (line.len > 0) {
+                    char *trimmed = trim_dup(line.data ? line.data : "");
+                    if (*trimmed) {
+                        agent_queue_user_text(sr->a, trimmed);
+                        fprintf(stderr, "\r\n[steer] queued for the next step: %s\r\n", trimmed);
+                        fflush(stderr);
+                    }
+                    free(trimmed);
+                    sb_reset(&line);
+                }
+            } else {
+                sb_addch(&line, c);
+            }
+        }
+    }
+    sb_free(&line);
+    return NULL;
+}
+
+static void steer_start(SteerReader *sr, Agent *a) {
+    memset(sr, 0, sizeof(*sr));
+    sr->a = a;
+    atomic_init(&sr->stop, 0);
+    if (!a || !a->interactive) return;
+    if (!is_tty(stdin) || !is_tty(stdout)) return;
+    if (pthread_create(&sr->thread, NULL, steer_reader_main, sr) == 0) sr->active = 1;
+}
+
+static void steer_stop(SteerReader *sr) {
+    if (!sr->active) return;
+    atomic_store(&sr->stop, 1);
+    pthread_join(sr->thread, NULL);
+    sr->active = 0;
 }
 
 static void repl_banner(Agent *a) {
@@ -734,6 +828,7 @@ int repl_run(Agent *a, const char *initial_message) {
     a->cb.ud = &ui;
     le_set_completer(repl_completer, a);
     le_set_paste_provider(repl_clipboard_image, a);
+    config_catalog_sync_later();
     repl_banner(a);
     char *pending = initial_message && *initial_message ? xstrdup(initial_message) : NULL;
     int exit_code = 0;
@@ -811,7 +906,10 @@ int repl_run(Agent *a, const char *initial_message) {
             submit_text = xstrdup(trimmed);
         }
         char *status = NULL, *summary = NULL;
+        SteerReader steer;
+        steer_start(&steer, a);
         agent_submit_with_images(a, submit_text, images, nimages, 1, &status, &summary);
+        steer_stop(&steer);
         for (int i = 0; i < nimages; i++) free(images[i]);
         free(images);
         free(submit_text);

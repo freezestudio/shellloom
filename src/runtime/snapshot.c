@@ -153,6 +153,39 @@ static char *snap_resolve_workdir(const char *workdir, char *buf) {
     return (char *)workdir;
 }
 
+/* 把工作目录当前状态提交到影子仓库并返回 commit 哈希（malloc）；失败返回 NULL。 */
+static char *snap_commit_state(const char *gdir, const char *wdir, const char *message) {
+    char *add_args[] = {(char *)"add", (char *)"-A", NULL};
+    if (!git_ok(gdir, wdir, 1, add_args)) return NULL;
+    char *msg = xstrdup(message ? message : "snapshot");
+    for (char *p = msg; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    char *commit_args[] = {
+        (char *)"-c", (char *)"user.name=shellloom",
+        (char *)"-c", (char *)"user.email=shellloom@localhost",
+        (char *)"-c", (char *)"commit.gpgsign=false",
+        (char *)"commit", (char *)"--allow-empty", (char *)"-q", (char *)"-m", msg, NULL
+    };
+    if (!git_ok(gdir, wdir, 1, commit_args)) {
+        free(msg);
+        return NULL;
+    }
+    free(msg);
+    char *rev_args[] = {(char *)"rev-parse", (char *)"HEAD", NULL};
+    char *revout = NULL;
+    size_t revlen = 0;
+    if (git_run(gdir, wdir, 1, rev_args, &revout, &revlen) != 0 || !revout) {
+        free(revout);
+        return NULL;
+    }
+    char *commit = trim_dup(revout);
+    free(revout);
+    if (!snap_commit_valid(commit)) {
+        free(commit);
+        return NULL;
+    }
+    return commit;
+}
+
 char *snapshot_checkpoint(const char *session_dir, const char *workdir, const char *label, long items) {
     if (!session_dir || !*session_dir || !workdir || !*workdir) return NULL;
     char wbuf[PATH_MAX];
@@ -164,37 +197,10 @@ char *snapshot_checkpoint(const char *session_dir, const char *workdir, const ch
         free(gdir);
         return NULL;
     }
-    char *add_args[] = {(char *)"add", (char *)"-A", NULL};
-    if (!git_ok(gdir, wdir, 1, add_args)) {
-        free(gdir);
-        return NULL;
-    }
     char *msg = xasprintf("before: %.200s", (label && *label) ? label : "turn");
-    for (char *p = msg; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
-    char *commit_args[] = {
-        (char *)"-c", (char *)"user.name=shellloom",
-        (char *)"-c", (char *)"user.email=shellloom@localhost",
-        (char *)"-c", (char *)"commit.gpgsign=false",
-        (char *)"commit", (char *)"--allow-empty", (char *)"-q", (char *)"-m", msg, NULL
-    };
-    if (!git_ok(gdir, wdir, 1, commit_args)) {
-        free(msg);
-        free(gdir);
-        return NULL;
-    }
+    char *commit = snap_commit_state(gdir, wdir, msg);
     free(msg);
-    char *rev_args[] = {(char *)"rev-parse", (char *)"HEAD", NULL};
-    char *revout = NULL;
-    size_t revlen = 0;
-    if (git_run(gdir, wdir, 1, rev_args, &revout, &revlen) != 0 || !revout) {
-        free(revout);
-        free(gdir);
-        return NULL;
-    }
-    char *commit = trim_dup(revout);
-    free(revout);
-    if (!snap_commit_valid(commit)) {
-        free(commit);
+    if (!commit) {
         free(gdir);
         return NULL;
     }
@@ -216,6 +222,49 @@ char *snapshot_checkpoint(const char *session_dir, const char *workdir, const ch
     j_free(entries);
     free(gdir);
     return commit;
+}
+
+void snapshot_finish_turn(const char *session_dir, const char *workdir) {
+    if (!session_dir || !*session_dir || !workdir || !*workdir) return;
+    char *disabled = snap_disabled_path(session_dir);
+    int is_disabled = file_exists(disabled);
+    free(disabled);
+    if (is_disabled) return;
+    Json *entries = snap_load_entries(session_dir);
+    if (j_len(entries) == 0) {
+        j_free(entries);
+        return;
+    }
+    Json *last = j_arr_get(entries, j_len(entries) - 1);
+    if (!last || last->type != J_OBJ) {
+        j_free(entries);
+        return;
+    }
+    Json *prev_after = j_get(last, "after");
+    if (prev_after && prev_after->type == J_STR && snap_commit_valid(prev_after->u.str)) {
+        j_free(entries);
+        return;
+    }
+    char wbuf[PATH_MAX];
+    char *wdir = snap_resolve_workdir(workdir, wbuf);
+    if (!wdir || !is_dir(wdir) || strcmp(wdir, "/") == 0) {
+        j_free(entries);
+        return;
+    }
+    char *gdir = snap_git_dir(session_dir);
+    if (snap_ensure_repo(session_dir, gdir, wdir) != 0) {
+        free(gdir);
+        j_free(entries);
+        return;
+    }
+    char *commit = snap_commit_state(gdir, wdir, "after turn");
+    if (commit) {
+        j_obj_set_str(last, "after", commit);
+        snap_save_entries(session_dir, entries);
+    }
+    free(commit);
+    free(gdir);
+    j_free(entries);
 }
 
 typedef struct {
@@ -267,7 +316,7 @@ static void snap_drop_last(Json *entries) {
     entries->u.arr.len--;
 }
 
-int snapshot_undo(const char *session_dir, const char *workdir, long *items_out, char **label_out,
+int snapshot_undo(const char *session_dir, const char *workdir, int force, long *items_out, char **label_out,
                   char **summary_out, int *had_entry) {
     if (summary_out) *summary_out = NULL;
     if (label_out) *label_out = NULL;
@@ -294,6 +343,7 @@ int snapshot_undo(const char *session_dir, const char *workdir, long *items_out,
     Json *last = j_arr_get(entries, j_len(entries) - 1);
     const char *commit = last && last->type == J_OBJ ? j_get_str(last, "commit") : NULL;
     const char *label = last && last->type == J_OBJ ? j_get_str(last, "label") : "";
+    const char *after = last && last->type == J_OBJ ? j_get_str(last, "after") : NULL;
     Json *iv = last && last->type == J_OBJ ? j_get(last, "items") : NULL;
     long stored_items = (iv && iv->type == J_NUM && iv->u.num >= 0) ? (long)iv->u.num : -1;
     if (!snap_commit_valid(commit)) {
@@ -321,6 +371,46 @@ int snapshot_undo(const char *session_dir, const char *workdir, long *items_out,
         j_free(entries);
         free(gdir);
         return -1;
+    }
+    /* 回合结束后若文件被外部修改，默认拒绝覆盖，避免丢失其他人的改动。 */
+    if (!force && snap_commit_valid(after)) {
+        char *after_args[] = {(char *)"cat-file", (char *)"-e", (char *)after, NULL};
+        if (git_ok(gdir, wdir, 0, after_args)) {
+            char *adiff_args[] = {(char *)"diff", (char *)"--cached", (char *)"--name-status",
+                                  (char *)"--no-renames", (char *)"-z", (char *)after, NULL};
+            char *adiff = NULL;
+            size_t adlen = 0;
+            if (git_run(gdir, wdir, 1, adiff_args, &adiff, &adlen) == 0) {
+                SnapChange *achanges = NULL;
+                int nach = 0;
+                parse_name_status(adiff ? adiff : "", adlen, &achanges, &nach);
+                free(adiff);
+                if (nach > 0) {
+                    StrBuf sb;
+                    sb_init(&sb);
+                    sb_addf(&sb, "Undo refused: %d file(s) changed after the turn ended (", nach);
+                    int shown = 0;
+                    for (int i = 0; i < nach && shown < 8; i++) {
+                        if (shown) sb_add(&sb, ", ");
+                        sb_add(&sb, achanges[i].path);
+                        shown++;
+                    }
+                    if (nach > shown) sb_addf(&sb, ", …(+%d more)", nach - shown);
+                    sb_add(&sb, "). Nothing was restored; use /undo --force to overwrite them, or Git to restore manually.");
+                    char *reset_args[] = {(char *)"reset", (char *)"-q", NULL};
+                    git_ok(gdir, wdir, 1, reset_args);
+                    if (summary_out) *summary_out = sb_detach(&sb);
+                    else sb_free(&sb);
+                    snap_changes_free(achanges, nach);
+                    j_free(entries);
+                    free(gdir);
+                    return 2;
+                }
+                snap_changes_free(achanges, nach);
+            } else {
+                free(adiff);
+            }
+        }
     }
     char *diff_args[] = {(char *)"diff", (char *)"--cached", (char *)"--name-status",
                          (char *)"--no-renames", (char *)"-z", (char *)commit, NULL};

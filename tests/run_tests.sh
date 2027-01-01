@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # ShellLoom 集成测试：使用 tests/fake_server 回放 Responses / Chat / Anthropic 协议。
 set -u
+# 默认关闭后台模型目录同步，避免测试访问外网；catalog_auto 用例会显式取消该变量。
+export SHELLLOOM_NO_CATALOG_SYNC=1
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/shellloom"
@@ -876,6 +878,333 @@ check_file_has "$HOME_DIR/auth.json" '"DEEPSEEK_API_KEY": "sk-ds-123"' "deepseek
 check_eq "$?" "0" "deepseek status exit code"
 check_has "$(cat "$CASE/stdout")" "openai-responses · deepseek-flash · https://api.deepseek.com" "deepseek status shows Responses defaults"
 
+new_bare_case bedrock_preset
+GRC=0
+printf 'sk-br-123\n' | env SHELLLOOM_HOME="$HOME_DIR" "$BIN" login bedrock --region us-west-2 --default > "$CASE/stdout" 2> "$CASE/stderr" || GRC=$?
+check_eq "$GRC" "0" "bedrock login exit code"
+check_file_has "$HOME_DIR/config.json" '"anthropic"' "bedrock preset provider"
+check_file_has "$HOME_DIR/config.json" '"https://bedrock-runtime.us-west-2.amazonaws.com/anthropic"' "bedrock region expanded"
+check_file_has "$HOME_DIR/config.json" '"AWS_BEARER_TOKEN_BEDROCK"' "bedrock key variable"
+check_file_has "$HOME_DIR/config.json" '"global.anthropic.claude-opus-5-5"' "bedrock preset model"
+check_file_has "$HOME_DIR/auth.json" '"AWS_BEARER_TOKEN_BEDROCK": "sk-br-123"' "bedrock key saved"
+
+new_bare_case azure_preset
+GRC=0
+printf 'sk-az-123\n' | env SHELLLOOM_HOME="$HOME_DIR" "$BIN" login azure --resource my-resource --deployment dep-1 --default > "$CASE/stdout" 2> "$CASE/stderr" || GRC=$?
+check_eq "$GRC" "0" "azure login exit code"
+check_file_has "$HOME_DIR/config.json" '"https://my-resource.openai.azure.com/openai/v1"' "azure resource expanded"
+check_file_has "$HOME_DIR/config.json" '"dep-1"' "azure deployment used as model"
+check_file_has "$HOME_DIR/config.json" '"AZURE_OPENAI_API_KEY"' "azure key variable"
+GRC=0
+printf '' | env SHELLLOOM_HOME="$HOME_DIR" "$BIN" login azure --default > "$CASE/stdout" 2> "$CASE/stderr" || GRC=$?
+check_ne "$GRC" "0" "azure login without resource fails"
+check_has "$(cat "$CASE/stderr")" "Enter a resource name like my-resource." "azure missing resource message"
+GRC=0
+printf '' | env SHELLLOOM_HOME="$HOME_DIR" "$BIN" login bedrock --region bad --default > "$CASE/stdout" 2> "$CASE/stderr" || GRC=$?
+check_ne "$GRC" "0" "bedrock invalid region fails"
+check_has "$(cat "$CASE/stderr")" '"bad" is not a region name like us-east-1.' "bedrock invalid region message"
+
+new_case service_placeholders final_only
+cat > "$HOME_DIR/config.json" <<EOF
+{"profiles":{
+  "placed":{"provider":"openai-responses","model":"fake-model","api_base":"http://127.0.0.1:$PORT/{resource}","resource":"v1","api_key_env":"OPENAI_API_KEY"},
+  "missing":{"provider":"openai-responses","model":"fake-model","api_base":"https://{resource}.example/v1","api_key_env":"OPENAI_API_KEY"}
+}}
+EOF
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --profile placed -p "profile placeholder task" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "profile placeholder exit code"
+check_file_eq "$CASE/stdout" "Responses reply." "profile placeholder stdout"
+SD="$(sd)"
+check_file_has "$SD/config.json" "\"api_base\": \"http://127.0.0.1:$PORT/v1\"" "profile placeholder expanded in session"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy \
+    "$BIN" --profile missing -p "missing resource" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_ne "$?" "0" "profile missing placeholder fails"
+check_has "$(cat "$CASE/stderr")" "Enter a resource name like my-resource." "profile missing placeholder message"
+stop_server
+
+# ------------------------------------------------------------------ 22e. ChatGPT OAuth 登录与刷新
+new_case chatgpt_oauth final_only
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_AUTH_BASE="http://127.0.0.1:$PORT" \
+    SHELLLOOM_NO_CATALOG_SYNC=1 "$BIN" login chatgpt --no-browser --port 0 --default \
+    > "$CASE/login.out" 2> "$CASE/login.err" ) &
+LOGIN_PID=$!
+i=0
+while [ "$i" -lt 100 ]; do grep -q '/api/accounts/authorize' "$CASE/login.out" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+AUTH_URL="$(grep '^http' "$CASE/login.out" | head -1)"
+check_has "$AUTH_URL" "code_challenge_method=S256" "chatgpt login prints PKCE authorize URL"
+check_has "$AUTH_URL" "agent_name_hint=ShellLoom" "chatgpt login authorizes ShellLoom"
+curl -sL "$AUTH_URL" > /dev/null 2>&1
+wait "$LOGIN_PID"
+check_eq "$?" "0" "chatgpt login exit code"
+check_has "$(cat "$CASE/login.out")" "Signed in with ChatGPT as test@example.com" "chatgpt login reports account"
+check_file_has "$HOME_DIR/auth.json" '"chatgpt-access-1"' "chatgpt access token saved"
+check_file_has "$HOME_DIR/auth.json" '"chatgpt-refresh-1"' "chatgpt refresh token saved"
+check_file_has "$HOME_DIR/auth.json" '"active": "chatgpt-user-1"' "chatgpt active subject saved"
+check_file_has "$HOME_DIR/config.json" '"auth": "chatgpt"' "chatgpt login sets default auth"
+check_has "$(cat "$REQLOG")" 'GET /api/accounts/authorize' "chatgpt authorize endpoint called"
+check_has "$(cat "$REQLOG")" 'POST /api/accounts/oauth/token' "chatgpt token endpoint called"
+client status
+check_has "$(cat "$CASE/stdout")" "ChatGPT sign-in: signed in as test@example.com" "status shows chatgpt sign-in"
+run_resp "chatgpt task"
+check_eq "$RC" "0" "chatgpt session exit code"
+check_file_eq "$CASE/stdout" "Responses reply." "chatgpt session stdout"
+REQ="$(req_chunk "$(req_count "$REQLOG")" "$REQLOG")"
+check_has "$REQ" 'Authorization: Bearer chatgpt-access-1' "chatgpt access token sent"
+SD="$(sd)"
+check_file_has "$SD/.state/meta.json" '"auth": "chatgpt"' "chatgpt auth mode recorded"
+# 使 token 过期以验证刷新
+perl -pi -e 's/"expires_at": [0-9][^,]*/"expires_at": 1/' "$HOME_DIR/auth.json"
+run_resp "chatgpt refresh task"
+check_eq "$RC" "0" "chatgpt refresh exit code"
+REQ="$(req_chunk "$(req_count "$REQLOG")" "$REQLOG")"
+check_has "$REQ" 'Authorization: Bearer chatgpt-access-2' "chatgpt refreshed access token sent"
+check_file_has "$HOME_DIR/auth.json" '"chatgpt-access-2"' "refreshed token saved"
+client logout chatgpt
+check_eq "$RC" "0" "chatgpt logout exit code"
+check_file_not_has "$HOME_DIR/auth.json" '"chatgpt-access-2"' "chatgpt logout clears access token"
+check_file_not_has "$HOME_DIR/auth.json" '"chatgpt-refresh-2"' "chatgpt logout clears refresh token"
+client status
+check_has "$(cat "$CASE/stdout")" "ChatGPT sign-in: not signed in" "status shows signed out"
+stop_server
+
+# ------------------------------------------------------------------ 22e2. Google ADC / Vertex 登录
+new_case google_vertex final_only
+cat > "$CASE/adc.json" <<'EOF'
+{"type":"authorized_user","client_id":"cid","client_secret":"csecret","refresh_token":"grefresh"}
+EOF
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 \
+    GOOGLE_APPLICATION_CREDENTIALS="$CASE/adc.json" \
+    SHELLLOOM_GOOGLE_TOKEN_URL="http://127.0.0.1:$PORT/google/token" \
+    "$BIN" login vertex --project my-project --default > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "vertex login exit code"
+check_has "$(cat "$CASE/stdout")" "New sessions use Google Vertex AI" "vertex login message"
+check_file_has "$HOME_DIR/config.json" '"openai-chat"' "vertex preset provider"
+check_file_has "$HOME_DIR/config.json" '"https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/endpoints/openapi"' "vertex project expanded"
+check_file_has "$HOME_DIR/config.json" '"auth": "google"' "vertex auth mode"
+check_file_has "$HOME_DIR/config.json" '"google/gemini-4-neon"' "vertex preset model"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" GOOGLE_APPLICATION_CREDENTIALS="$CASE/adc.json" \
+    "$BIN" status > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "google status exit code"
+check_has "$(cat "$CASE/stdout")" "Google Cloud sign-in: available" "status shows google adc"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy \
+    GOOGLE_APPLICATION_CREDENTIALS="$CASE/adc.json" \
+    SHELLLOOM_GOOGLE_TOKEN_URL="http://127.0.0.1:$PORT/google/token" SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --provider openai-chat --model fake-chat --api-base "http://127.0.0.1:$PORT/v1" \
+    --api-key-env OPENAI_API_KEY -p "vertex task" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "vertex chat exit code"
+check_file_eq "$CASE/stdout" "Chat reply." "vertex chat stdout"
+REQ="$(req_chunk "$(req_count "$REQLOG")" "$REQLOG")"
+check_has "$REQ" 'Authorization: Bearer google-access-1' "google access token sent"
+SD="$(sd)"
+check_file_has "$SD/.state/meta.json" '"auth": "google"' "google auth mode recorded"
+check_has "$(cat "$REQLOG")" 'POST /google/token' "google token endpoint called"
+GRC=0
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" GOOGLE_APPLICATION_CREDENTIALS="$CASE/missing.json" \
+    "$BIN" login vertex --project my-project --default > "$CASE/stdout" 2> "$CASE/stderr" ) || GRC=$?
+check_ne "$GRC" "0" "vertex login without adc fails"
+check_has "$(cat "$CASE/stderr")" "No Google Cloud application default credentials" "vertex missing adc message"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 \
+    GOOGLE_APPLICATION_CREDENTIALS="$CASE/adc.json" \
+    SHELLLOOM_GOOGLE_TOKEN_URL="http://127.0.0.1:$PORT/google/token" \
+    "$BIN" login vertex-claude --project my-project --default > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "vertex claude login exit code"
+check_file_has "$HOME_DIR/config.json" '"anthropic"' "vertex claude provider"
+check_file_has "$HOME_DIR/config.json" '"https://aiplatform.googleapis.com/v1/projects/my-project/locations/global"' "vertex claude base"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 ANTHROPIC_API_KEY=dummy \
+    GOOGLE_APPLICATION_CREDENTIALS="$CASE/adc.json" \
+    SHELLLOOM_GOOGLE_TOKEN_URL="http://127.0.0.1:$PORT/google/token" SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --provider anthropic --model fake-claude --api-base "http://127.0.0.1:$PORT" \
+    --api-key-env ANTHROPIC_API_KEY -p "vertex claude task" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "vertex claude exit code"
+check_file_eq "$CASE/stdout" "Anthropic reply." "vertex claude stdout"
+REQ="$(req_chunk "$(req_count "$REQLOG")" "$REQLOG")"
+check_has "$REQ" 'POST /publishers/anthropic/models/fake-claude:streamRawPredict' "vertex claude endpoint path"
+check_has "$REQ" 'Authorization: Bearer google-access-1' "vertex claude bearer token"
+check_has "$REQ" '"anthropic_version":"vertex-2023-10-16"' "vertex claude body version"
+check_not_has "$REQ" '"model":' "vertex claude omits model from body"
+stop_server
+
+# ------------------------------------------------------------------ 22f. MCP 客户端（stdio 与 HTTP）
+new_case mcp_cmd final_only
+client mcp list
+check_eq "$RC" "0" "mcp list empty exit code"
+check_has "$(cat "$CASE/stdout")" "No MCP servers" "mcp list reports none"
+client mcp add echo --env MCP_GREETING=hi -- "$ROOT/tests/mcp_stub.sh"
+check_eq "$RC" "0" "mcp add stdio exit code"
+check_has "$(cat "$CASE/stdout")" "Added echo:" "mcp add stdio output"
+check_file_has "$HOME_DIR/config.json" '"MCP_GREETING": "hi"' "mcp add stores env"
+check_file_has "$HOME_DIR/config.json" '"command":' "mcp add stores command"
+client mcp list
+check_has "$(cat "$CASE/stdout")" "echo" "mcp list shows stdio server"
+client mcp tools echo
+check_eq "$RC" "0" "mcp tools exit code"
+check_has "$(cat "$CASE/stdout")" "Echo text back (hi)" "mcp tools passes expanded env"
+client mcp tools echo echo --json
+check_eq "$RC" "0" "mcp tools json exit code"
+check_has "$(cat "$CASE/stdout")" '"name": "echo"' "mcp tools json has tool"
+check_has "$(cat "$CASE/stdout")" '"inputSchema"' "mcp tools json has schema"
+client mcp tools echo echo
+check_has "$(cat "$CASE/stdout")" "Input schema:" "mcp tools shows schema"
+check_has "$(cat "$CASE/stdout")" '"text"' "mcp tools schema lists property"
+client mcp call echo echo '{"text":"hello"}'
+check_eq "$RC" "0" "mcp call exit code"
+check_file_eq "$CASE/stdout" "echo:hello" "mcp call prints result text"
+client mcp call echo fail '{}'
+check_ne "$RC" "0" "mcp call isError exits nonzero"
+check_file_eq "$CASE/stdout" "failed" "mcp call prints error text"
+client mcp call echo missing '{}'
+check_ne "$RC" "0" "mcp call unknown tool fails"
+client mcp add docs --url "http://127.0.0.1:$PORT/mcp"
+check_eq "$RC" "0" "mcp add http exit code"
+client mcp tools docs
+check_eq "$RC" "0" "mcp http tools exit code"
+check_has "$(cat "$CASE/stdout")" "http_tool  HTTP tool" "mcp http tools lists tool"
+client mcp call docs http_tool '{}'
+check_eq "$RC" "0" "mcp http call exit code"
+check_file_eq "$CASE/stdout" "http-ok" "mcp http call result"
+client mcp remove echo
+check_eq "$RC" "0" "mcp remove exit code"
+check_file_not_has "$HOME_DIR/config.json" '"echo"' "mcp remove deletes server"
+run_resp "use mcp"
+check_eq "$RC" "0" "mcp context run exit code"
+REQ="$(req_chunk "$(req_count "$REQLOG")" "$REQLOG")"
+check_has "$REQ" '<mcp_servers>' "mcp servers injected into context"
+check_has "$REQ" '- docs' "mcp context lists configured server"
+check_not_has "$REQ" '- echo' "removed mcp server absent from context"
+stop_server
+
+# ------------------------------------------------------------------ 22g. ACP v1（stdio JSON-RPC）
+new_case acp_basic basic
+ACP_IN="$CASE/acp.in"
+mkfifo "$ACP_IN"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY \
+    acp < "$ACP_IN" > "$CASE/stdout" 2> "$CASE/stderr" ) &
+ACP_PID=$!
+exec 3> "$ACP_IN"
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":1' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+check_has "$(cat "$CASE/stdout")" '"protocolVersion":1' "acp initialize protocolVersion"
+check_has "$(cat "$CASE/stdout")" '"name":"shellloom"' "acp initialize agentInfo"
+check_has "$(cat "$CASE/stdout")" '"loadSession":true' "acp initialize capabilities"
+WORK_REAL="$(cd "$WORK" && pwd -P)"
+printf '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"%s","mcpServers":[]}}\n' "$WORK_REAL" >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":2' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+SID="$(sed -n 's/.*"id":2,"result":{"sessionId":"\([^"]*\)".*/\1/p' "$CASE/stdout" | tail -1)"
+if [ -n "$SID" ]; then t_ok; else t_fail "acp session/new returned sessionId"; fi
+check_has "$(cat "$CASE/stdout")" '"sessionId":"' "acp session/new response"
+printf '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"%s","prompt":[{"type":"text","text":"Create proof.txt"}]}}\n' "$SID" >&3
+i=0
+while [ "$i" -lt 150 ]; do grep -qF '"id":3' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+ACP_OUT="$(cat "$CASE/stdout")"
+check_has "$ACP_OUT" '"sessionUpdate":"agent_message_chunk"' "acp streams assistant text"
+check_has "$ACP_OUT" '"sessionUpdate":"tool_call"' "acp streams tool call start"
+check_has "$ACP_OUT" '"kind":"execute"' "acp tool call kind"
+check_has "$ACP_OUT" '"sessionUpdate":"tool_call_update"' "acp streams tool call end"
+check_has "$ACP_OUT" '"status":"completed"' "acp tool call completed"
+check_has "$ACP_OUT" '"id":3,"result":{"stopReason":"end_turn"}' "acp prompt stop reason"
+check_file_eq "$WORK/proof.txt" "hello" "acp prompt ran bash tool"
+printf '{"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"%s","cwd":"%s","mcpServers":[]}}\n' "$SID" "$WORK_REAL" >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":4' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+ACP_OUT="$(cat "$CASE/stdout")"
+check_has "$ACP_OUT" '"id":4,"result":{}' "acp session/load response"
+check_has "$ACP_OUT" '"sessionUpdate":"user_message_chunk"' "acp session/load replays user message"
+exec 3>&-
+wait "$ACP_PID"
+check_eq "$?" "0" "acp exit code"
+check_file_eq "$CASE/stderr" "" "acp keeps stderr clean"
+stop_server
+
+# ------------------------------------------------------------------ 22h. Web UI（仅本机 HTTP + SSE）
+new_case web_ui basic
+printf '{"model":"fake-model","api_base":"http://127.0.0.1:%s/v1","api_key_env":"OPENAI_API_KEY"}\n' "$PORT" > "$HOME_DIR/config.json"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" web --no-open --json > "$CASE/web.out" 2> "$CASE/web.err" ) &
+WEB_PID=$!
+i=0
+while [ "$i" -lt 100 ]; do grep -q '"url"' "$CASE/web.out" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+WEB_URL="$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$CASE/web.out")"
+check_has "$WEB_URL" "http://127.0.0.1:" "web prints local URL"
+curl -sS "$WEB_URL" > "$CASE/page.html" 2>/dev/null
+check_has "$(cat "$CASE/page.html")" "<title>ShellLoom</title>" "web serves HTML interface"
+curl -sS "${WEB_URL}api/state" > "$CASE/state.json" 2>/dev/null
+check_has "$(cat "$CASE/state.json")" '"model":"fake-model"' "web state shows default model"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' "${WEB_URL}api/sessions" > "$CASE/created.json" 2>/dev/null
+WEB_SID="$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$CASE/created.json")"
+if [ -n "$WEB_SID" ]; then t_ok; else t_fail "web creates a session"; fi
+curl -sS -N -X POST -H 'Content-Type: application/json' -d '{"text":"Create proof.txt"}' \
+    "${WEB_URL}api/sessions/$WEB_SID/prompt" > "$CASE/sse.txt" 2>/dev/null
+SSE="$(cat "$CASE/sse.txt")"
+check_has "$SSE" '"type":"delta"' "web SSE streams assistant text"
+check_has "$SSE" '"type":"tool_start"' "web SSE streams tool start"
+check_has "$SSE" '"type":"tool_end"' "web SSE streams tool end"
+check_has "$SSE" '"type":"done"' "web SSE emits done"
+check_has "$SSE" 'All done. Created proof.txt.' "web SSE final reply"
+check_file_eq "$WORK/proof.txt" "hello" "web prompt ran bash tool"
+curl -sS "${WEB_URL}api/sessions/$WEB_SID" > "$CASE/detail.json" 2>/dev/null
+check_has "$(cat "$CASE/detail.json")" '"role":"user"' "web session detail has user message"
+check_has "$(cat "$CASE/detail.json")" '"role":"tool"' "web session detail has tool message"
+check_has "$(cat "$CASE/detail.json")" "All done. Created proof.txt." "web session detail has final reply"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{"save":"webprofile"}' \
+    "${WEB_URL}api/sessions/$WEB_SID/profile" > "$CASE/profile.json" 2>/dev/null
+check_file_has "$HOME_DIR/config.json" '"webprofile"' "web saves connection profile"
+curl -sS "${WEB_URL}api/sessions?all=1" > "$CASE/list.json" 2>/dev/null
+check_has "$(cat "$CASE/list.json")" "$WEB_SID" "web lists sessions"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' \
+    "${WEB_URL}api/sessions/$WEB_SID/undo" > "$CASE/undo.json" 2>/dev/null
+check_has "$(cat "$CASE/undo.json")" '"ok":true' "web undo endpoint works"
+if [ ! -e "$WORK/proof.txt" ]; then t_ok; else t_fail "web undo removed created file"; fi
+curl -sS -X DELETE "${WEB_URL}api/sessions/$WEB_SID" > "$CASE/delete.json" 2>/dev/null
+check_has "$(cat "$CASE/delete.json")" '"ok":true' "web delete endpoint works"
+if [ ! -d "$HOME_DIR/sessions/$WEB_SID" ]; then t_ok; else t_fail "web delete trashed session"; fi
+kill "$WEB_PID" 2>/dev/null
+wait "$WEB_PID" 2>/dev/null
+check_file_eq "$CASE/web.err" "" "web keeps stderr clean"
+stop_server
+
+# ------------------------------------------------------------------ 22h1. Web UI 后续问题建议（next_question）
+new_case web_suggestion suggest_once
+printf '{"model":"fake-model","api_base":"http://127.0.0.1:%s/v1","api_key_env":"OPENAI_API_KEY","next_question":true}\n' "$PORT" > "$HOME_DIR/config.json"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" web --no-open --json > "$CASE/web.out" 2> "$CASE/web.err" ) &
+WEB_PID=$!
+i=0
+while [ "$i" -lt 100 ]; do grep -q '"url"' "$CASE/web.out" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+WEB_URL="$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$CASE/web.out")"
+curl -sS "${WEB_URL}api/state" > "$CASE/state.json" 2>/dev/null
+check_has "$(cat "$CASE/state.json")" '"next_question":true' "web state exposes next_question"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' "${WEB_URL}api/sessions" > "$CASE/created.json" 2>/dev/null
+WEB_SID="$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$CASE/created.json")"
+curl -sS -N -X POST -H 'Content-Type: application/json' -d '{"text":"hello"}' \
+    "${WEB_URL}api/sessions/$WEB_SID/prompt" > "$CASE/sse.txt" 2>/dev/null
+check_has "$(cat "$CASE/sse.txt")" 'First reply.' "web suggestion main reply"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' \
+    "${WEB_URL}api/sessions/$WEB_SID/suggestion" > "$CASE/suggestion.json" 2>/dev/null
+SUG_OUT="$(cat "$CASE/suggestion.json")"
+check_has "$SUG_OUT" '"suggestion":"Follow up?"' "web suggestion endpoint returns text"
+check_eq "$(req_count "$REQLOG")" "2" "suggestion makes one extra request"
+REQ="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ" 'Predict the person' "suggestion prompt sent"
+check_has "$REQ" '"tools":[]' "suggestion has no tools"
+check_file_has "$HOME_DIR/sessions/$WEB_SID/.state/suggestion.json" '"text": "Follow up?"' "suggestion cached in session state"
+curl -sS -X POST -H 'Content-Type: application/json' -d '{}' \
+    "${WEB_URL}api/sessions/$WEB_SID/suggestion" > "$CASE/suggestion2.json" 2>/dev/null
+check_has "$(cat "$CASE/suggestion2.json")" '"cached":true' "second suggestion cached"
+check_eq "$(req_count "$REQLOG")" "2" "cached suggestion makes no request"
+kill "$WEB_PID" 2>/dev/null
+wait "$WEB_PID" 2>/dev/null
+stop_server
+
+# ------------------------------------------------------------------ 22i. 更新命令（源码构建说明）
+new_bare_case update_cmd
+client update
+check_eq "$RC" "1" "update outside source checkout fails"
+check_has "$(cat "$CASE/stderr")" "source" "update explains source build"
+
 # ------------------------------------------------------------------ 23. 交互式（管道输入）
 new_case repl basic
 run_pipe "/help\n/status\nplease create proof.txt\n/export out.md\n/export out.html\n/cost\n/quit\n" \
@@ -1084,6 +1413,7 @@ check_eq "$RC" "0" "models sync exit code"
 check_has "$(cat "$CASE/stdout")" "Synced 1 model entries" "models sync count"
 check_file_has "$HOME_DIR/models.json" '"new-catalog-model"' "models sync writes catalog cache"
 check_file_has "$HOME_DIR/models.json" '"context_window": 777000' "models sync stores context window"
+check_file_has "$HOME_DIR/models.json" '"catalog_synced"' "models sync records sync time"
 printf '{"model":"new-catalog-model"}\n' > "$HOME_DIR/config.json"
 ( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
     "$BIN" --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY -p "catalog model" \
@@ -1095,6 +1425,34 @@ check_file_has "$SD/config.json" '"context_window": 777000' "catalog model fills
 check_file_has "$SD/.state/meta.json" '"cost_known": true' "catalog model pricing known"
 client models
 check_has "$(cat "$CASE/stdout")" "Catalog cache: 1 model(s)" "models listing shows catalog cache"
+stop_server
+
+new_case catalog_auto final_only
+printf '{"model_catalog_url":"http://127.0.0.1:%s/catalog"}\n' "$PORT" > "$HOME_DIR/config.json"
+( cd "$WORK" && printf '/quit\n' | env -u SHELLLOOM_NO_CATALOG_SYNC SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY \
+    > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "catalog auto interactive exit code"
+i=0
+while [ "$i" -lt 80 ]; do
+    if grep -q catalog_synced "$HOME_DIR/models.json" 2>/dev/null; then break; fi
+    sleep 0.05
+    i=$((i + 1))
+done
+check_file_has "$HOME_DIR/models.json" '"new-catalog-model"' "catalog auto sync fetches models in background"
+check_file_has "$HOME_DIR/models.json" '"catalog_synced"' "catalog auto sync records time"
+check_has "$(cat "$REQLOG")" 'GET /catalog' "catalog auto sync requested configured URL"
+stop_server
+
+new_case catalog_disabled final_only
+printf '{"model_catalog_url":null}\n' > "$HOME_DIR/config.json"
+( cd "$WORK" && printf '/quit\n' | env -u SHELLLOOM_NO_CATALOG_SYNC SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY \
+    > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "catalog disabled exit code"
+sleep 0.2
+if [ ! -e "$HOME_DIR/models.json" ]; then t_ok; else t_fail "disabled catalog sync writes nothing"; fi
+check_eq "$(req_count "$REQLOG")" "0" "disabled catalog sync makes no request"
 stop_server
 
 new_case model_options final_only
@@ -1218,6 +1576,47 @@ check_file_not_has "$SD/transcript.json" 'enc_1' "removed reasoning pruned from 
 check_file_not_has "$SD/transcript.json" '"id": "rs_1"' "removed reasoning id pruned from transcript"
 check_file_has "$SD/log/journal.jsonl" '"kind":"input_transformations"' "input_transformations journal event"
 check_file_has "$SD/log/journal.jsonl" '"id":"rs_1"' "journal records removed reasoning id"
+stop_server
+
+new_case persistent_once persistent_once
+run_resp "verify persistent" --model gpt-6.3-astra --effort persistent
+check_eq "$RC" "0" "persistent exit code"
+check_file_eq "$CASE/stdout" "Persistent done." "persistent final reply"
+REQ="$(req_chunk 1 "$REQLOG")"
+check_has "$REQ" '"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}' "persistent reasoning body"
+check_has "$REQ" '"type":"clock"' "persistent adds clock tool"
+check_not_has "$REQ" '"type":"reasoning_deadline"' "timing items absent before first response"
+REQ="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ" '"type":"reasoning_deadline"' "reasoning_deadline replayed in next input"
+check_has "$REQ" '"deadline":"24h"' "persistent mode persists across tool calls"
+check_has "$REQ" '"type":"clock"' "clock tool remains in later calls"
+check_file_eq "$WORK/persistent.txt" "persistent" "persistent tool call ran"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"type": "reasoning_deadline"' "reasoning_deadline stored in transcript"
+stop_server
+
+new_case persistent_unsupported final_only
+run_resp "task" --effort persistent
+check_ne "$RC" "0" "persistent on unsupported model fails"
+check_has "$(cat "$CASE/stderr")" "Persistent requires a supported model" "persistent unsupported message"
+check_eq "$(req_count "$REQLOG")" "0" "persistent unsupported sends no request"
+stop_server
+
+new_case persistent_expired persistent_expired
+run_resp "task" --model gpt-6.3-astra --effort persistent
+check_ne "$RC" "0" "persistent deadline expiry fails"
+check_has "$(cat "$CASE/stderr")" "Persistent reasoning deadline expired" "persistent expiry message"
+check_eq "$(req_count "$REQLOG")" "1" "persistent deadline expiry does not retry"
+SD="$(sd)"
+check_file_has "$SD/.state/meta.json" '"tool_calls": 0' "persistent expiry runs no tools"
+stop_server
+
+new_case effort_persistent final_only
+run_pipe "/effort persistent\n/quit\n" \
+    --model gpt-6.3-astra --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "interactive persistent effort exit code"
+check_has "$(cat "$CASE/stdout")" "reasoning effort set to persistent" "interactive persistent effort message"
+check_file_has "$(sd)/config.json" '"reasoning_effort": "persistent"' "interactive persistent effort saved"
 stop_server
 
 new_bare_case stats_weird
@@ -1366,6 +1765,42 @@ if command -v git >/dev/null 2>&1; then
     check_file_not_has "$SD/transcript.json" 'edit files' "rewind removes the user message from transcript"
     check_file_has "$SD/log/journal.jsonl" '"kind":"rewind"' "rewind journal event"
     check_file_eq "$SD/.state/snapshots.json" "[]" "rewind drops snapshot checkpoint"
+    stop_server
+
+    new_case undo_conflict edit_once
+    printf 'original\n' > "$WORK/existing.txt"
+    printf 'keep\n' > "$WORK/doomed.txt"
+    run_pipe "edit files\n!!echo external > existing.txt\n/undo\n/quit\n" \
+        --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+    check_eq "$RC" "0" "undo conflict exit code"
+    check_has "$(cat "$CASE/stderr")" "Undo refused: 1 file(s) changed after the turn ended" "undo refuses external edits"
+    check_file_eq "$WORK/existing.txt" "external" "refused undo keeps external edit"
+    if [ ! -e "$WORK/doomed.txt" ] && [ -e "$WORK/added.txt" ]; then t_ok; else t_fail "refused undo leaves other files as the turn left them"; fi
+    SD="$(sd)"
+    check_file_has "$SD/log/journal.jsonl" '"kind":"snapshot_undo_conflict"' "undo conflict journal event"
+    stop_server
+
+    new_case undo_conflict_force edit_once
+    printf 'original\n' > "$WORK/existing.txt"
+    printf 'keep\n' > "$WORK/doomed.txt"
+    run_pipe "edit files\n!!echo external > existing.txt\n/undo --force\n/quit\n" \
+        --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+    check_eq "$RC" "0" "forced undo exit code"
+    check_file_eq "$WORK/existing.txt" "original" "forced undo overwrites external edit"
+    check_file_eq "$WORK/doomed.txt" "keep" "forced undo restores deleted file"
+    if [ ! -e "$WORK/added.txt" ]; then t_ok; else t_fail "forced undo removes added file"; fi
+    stop_server
+
+    new_case rewind_conflict edit_once
+    printf 'original\n' > "$WORK/existing.txt"
+    printf 'keep\n' > "$WORK/doomed.txt"
+    run_pipe "edit files\n!!echo external > existing.txt\n/rewind\n/quit\n" \
+        --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+    check_eq "$RC" "0" "rewind conflict exit code"
+    check_has "$(cat "$CASE/stderr")" "changed after the turn ended" "rewind refuses external edits"
+    SD="$(sd)"
+    check_file_has "$SD/transcript.json" 'edit files' "refused rewind keeps transcript"
+    check_file_eq "$WORK/existing.txt" "external" "refused rewind keeps external edit"
     stop_server
 fi
 

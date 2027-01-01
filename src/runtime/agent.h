@@ -7,6 +7,7 @@
 #include "provider.h"
 #include "util.h"
 
+#include <pthread.h>
 #include <signal.h>
 
 typedef struct Agent Agent;
@@ -53,6 +54,8 @@ struct Agent {
     int lock_fd;
     double last_retry_waited;
     int got_text_delta;
+    pthread_mutex_t inbox_lock;
+    Json *inbox;               /* 运行中排队的用户文本（steer），在下一模型步骤前插入 */
 };
 
 /* 全局取消状态与信号处理 */
@@ -78,6 +81,10 @@ int agent_submit(Agent *a, const char *text, int interactive, char **status, cha
 /* 提交一条用户消息并可附带本地图片路径（交互式文件识别/粘贴路径使用）。 */
 int agent_submit_with_images(Agent *a, const char *text, char **images, int nimages, int interactive,
                              char **status, char **summary);
+/* 线程安全地把一条用户消息排进当前回合（steer），在下一个模型步骤前作为用户消息插入上下文。 */
+void agent_queue_user_text(Agent *a, const char *text);
+/* 当前排队中的消息数（线程安全）。 */
+int agent_queued_count(Agent *a);
 /* 当前回合被中断后的收尾（关闭未完成的工具调用）。 */
 void agent_interrupted(Agent *a);
 /* transcript.json 编辑采纳；when 为 "before the call" / "mid-turn" / "between turns" */
@@ -92,16 +99,20 @@ char *agent_credentials_problem(const Config *cfg);
 /* 交互命令使用：保存修改后的配置到会话目录。 */
 int agent_save_config(Agent *a);
 void agent_journal(Agent *a, const char *kind, Json *fields);
+/* 生成一条不写入 transcript/计费统计的后续问题建议（next_question）。
+ * 返回 malloc 文本（可能为空字符串表示无自然后续）；失败返回 NULL 并写 err_out。 */
+char *agent_suggest_next_question(Agent *a, char **err_out);
 /* 在下一次模型调用前追加一条 developer 提示（立即进入 transcript）。 */
 void agent_add_note(Agent *a, const char *text);
 /* 交互时回合之间由用户直接分享的上下文（如 `!command` 的输出）；成功返回 0，会话被占用返回 -1。 */
 int agent_add_user_context(Agent *a, const char *text);
 /* 记录当前工作目录的文件快照（`snapshots: false` 可关闭）；label 用于 /undo 提示。 */
 void agent_snapshot_turn(Agent *a, const char *label);
-/* 撤销最近一回合的文件改动；返回 0 已恢复、1 无可撤销、-1 错误；summary 为 malloc 文案。 */
-int agent_undo_files(Agent *a, char **summary);
-/* 同时把文件与 transcript 回退到上一条用户消息之前；返回 0 已回退、1 无可回退、-1 错误。 */
-int agent_rewind_files(Agent *a, char **summary);
+/* 撤销最近一回合的文件改动；返回 0 已恢复、1 无可撤销、2 外部修改冲突未恢复、-1 错误；
+ * force 忽略外部修改冲突直接覆盖；summary 为 malloc 文案。 */
+int agent_undo_files(Agent *a, int force, char **summary);
+/* 同时把文件与 transcript 回退到上一条用户消息之前；返回 0 已回退、1 无可回退、2 外部修改冲突未恢复、-1 错误。 */
+int agent_rewind_files(Agent *a, int force, char **summary);
 void agent_log(Agent *a, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* 切换后重新加载 prompt.md */
 void agent_reload_prompt(Agent *a);

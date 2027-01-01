@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include "session.h"
 #include "config.h"
+#include "mcp.h"
 #include "prompt_text.h"
 #include "util.h"
 
@@ -721,6 +722,13 @@ char *session_context_block(const char *cwd, int include_project) {
     char *skills = skills_block(cwd, include_project);
     if (skills && *skills) sb_addf(&sb, "\n%s", skills);
     free(skills);
+    {
+        Json *settings = settings_read();
+        char *note = mcp_context_note(settings);
+        if (note) sb_addf(&sb, "\n%s", note);
+        free(note);
+        j_free(settings);
+    }
     sb_add(&sb, "\n</context>\n\n");
     return sb_detach(&sb);
 }

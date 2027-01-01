@@ -1,15 +1,21 @@
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 #include "config.h"
+#include "auth.h"
 #include "tables.h"
 #include "default_config_json.h"
 #include "http.h"
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static char *dup_or_null(const char *s) { return s ? xstrdup(s) : NULL; }
 
@@ -631,8 +637,32 @@ static char *fit_effort_for_api(const char *api_base, const char *model, const c
     return fitted;
 }
 
+int config_supports_persistent(const Config *cfg, const char *model) {
+    if (!cfg) return 0;
+    const char *prov = cfg->provider ? cfg->provider : SL_PROVIDER_RESPONSES;
+    if (strcmp(prov, SL_PROVIDER_RESPONSES) != 0) return 0;
+    const char *m = (model && *model) ? model : (cfg->model ? cfg->model : "");
+    const char *slash = strrchr(m, '/');
+    if (slash) m = slash + 1;
+    if (strcmp(m, "gpt-6.3-astra") != 0) return 0;
+    if (cfg->gateway && cfg->gateway->type == J_OBJ) return 0;
+    const char *auth = (cfg->auth && *cfg->auth) ? cfg->auth : "auto";
+    if (strcmp(auth, "auto") != 0 && strcmp(auth, "api_key") != 0) return 0;
+    if (strcmp(auth, "auto") == 0 && auth_has_chatgpt()) {
+        const char *own = provider_default_api_base(SL_PROVIDER_RESPONSES);
+        const char *base = (cfg->api_base && *cfg->api_base) ? cfg->api_base : own;
+        size_t bl = strlen(base), ol = strlen(own);
+        while (bl > 0 && base[bl - 1] == '/') bl--;
+        while (ol > 0 && own[ol - 1] == '/') ol--;
+        if (bl == ol && strncmp(base, own, ol) == 0) return 0;
+    }
+    return 1;
+}
+
 char *config_fit_effort(const Config *cfg, const char *model, const char *effort) {
     const char *m = (model && *model) ? model : (cfg ? cfg->model : NULL);
+    if (effort && strcmp(effort, "persistent") == 0)
+        return xstrdup(config_supports_persistent(cfg, m) ? "persistent" : "high");
     return fit_effort_for_api(cfg ? cfg->api_base : NULL, m, effort);
 }
 
@@ -680,7 +710,7 @@ void config_apply_model_switch(Config *cfg, const char *model) {
         long long w = context_window_for_model(model);
         if (w > 0) cfg->context_window = (long)w;
     }
-    if (!cfg->reasoning_effort || strcmp(cfg->reasoning_effort, "persistent") == 0) {
+    if (!cfg->reasoning_effort) {
         free(cfg->reasoning_effort);
         cfg->reasoning_effort = xstrdup("high");
     }
@@ -774,8 +804,10 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
         free(service);
     }
     j_free(root);
+    double now = now_ts();
     Json *cache = j_obj();
-    j_obj_set_num(cache, "fetched", now_ts());
+    j_obj_set_num(cache, "fetched", now);
+    j_obj_set_num(cache, "catalog_synced", now);
     j_obj_set_str(cache, "source", u);
     j_obj_set(cache, "models", models);
     char *home = sl_home();
@@ -802,6 +834,87 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
     }
     if (count_out) *count_out = count;
     return 0;
+}
+
+static char *catalog_url_from_settings(const Json *settings, int *disabled) {
+    if (disabled) *disabled = 0;
+    Json *v = settings && settings->type == J_OBJ ? j_get(settings, "model_catalog_url") : NULL;
+    if (v) {
+        if (v->type == J_NULL) { if (disabled) *disabled = 1; return NULL; }
+        if (v->type == J_BOOL && !v->u.b) { if (disabled) *disabled = 1; return NULL; }
+        if (v->type == J_STR && v->u.str && *v->u.str) return xstrdup(v->u.str);
+        if (v->type == J_STR && (!v->u.str || !*v->u.str)) { if (disabled) *disabled = 1; return NULL; }
+    }
+    return xstrdup("https://models.dev/api.json");
+}
+
+int config_catalog_due(void) {
+    Json *settings = settings_read();
+    int disabled = 0;
+    char *url = catalog_url_from_settings(settings, &disabled);
+    j_free(settings);
+    free(url);
+    if (disabled) return 0;
+    char *home = sl_home();
+    char *path = path_join(home, "models.json");
+    Json *cache = config_read_json(path);
+    free(path);
+    free(home);
+    double now = now_ts();
+    double synced = cache ? j_get_num(cache, "catalog_synced", 0) : 0;
+    double tried = cache ? j_get_num(cache, "catalog_tried", 0) : 0;
+    j_free(cache);
+    return (now - synced > 24.0 * 3600.0) && (now - tried > 3600.0);
+}
+
+static void catalog_mark_tried(void) {
+    char *home = sl_home();
+    char *path = path_join(home, "models.json");
+    Json *cache = config_read_json(path);
+    if (!cache || cache->type != J_OBJ) {
+        j_free(cache);
+        cache = j_obj();
+    }
+    j_obj_set_num(cache, "catalog_tried", now_ts());
+    config_write_json(path, cache);
+    j_free(cache);
+    free(path);
+    free(home);
+}
+
+void config_catalog_sync_later(void) {
+    const char *off = getenv("SHELLLOOM_NO_CATALOG_SYNC");
+    if (off && *off) return;
+    if (!config_catalog_due()) return;
+    /* 双 fork 让同步在后台独立运行，父进程无需等待网络。 */
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        pid_t pid2 = fork();
+        if (pid2 != 0) _exit(0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        Json *settings = settings_read();
+        int disabled = 0;
+        char *target = catalog_url_from_settings(settings, &disabled);
+        j_free(settings);
+        if (!disabled && target) {
+            int count = 0;
+            char *err = NULL;
+            int rc = config_models_sync(target, &count, &err);
+            free(err);
+            if (rc != 0) catalog_mark_tried();
+        }
+        free(target);
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
 /* ------------------------------------------------------------------ 全局设置 */
@@ -853,6 +966,116 @@ static int profile_name_valid(const char *name) {
     return 1;
 }
 
+typedef struct {
+    const char *name;
+    const char *pattern;
+    const char *what;
+    const char *env1;
+    const char *env2;
+    const char *env3;
+} PlaceSpec;
+
+static const PlaceSpec PLACE_SPECS[] = {
+    {"region", "^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$", "a region name like us-east-1",
+     "AWS_REGION", "AWS_DEFAULT_REGION", NULL},
+    {"resource", "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$", "a resource name like my-resource",
+     NULL, NULL, NULL},
+    {"project", "^[a-z][a-z0-9-]{4,28}[a-z0-9]$", "a Google Cloud project ID like my-project",
+     "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT"},
+    {NULL, NULL, NULL, NULL, NULL, NULL}
+};
+
+static const PlaceSpec *place_spec(const char *name) {
+    for (int i = 0; PLACE_SPECS[i].name; i++)
+        if (strcmp(PLACE_SPECS[i].name, name) == 0) return &PLACE_SPECS[i];
+    return NULL;
+}
+
+static int place_value_ok(const PlaceSpec *spec, const char *value) {
+    if (!value || !*value) return 0;
+    regex_t re;
+    if (regcomp(&re, spec->pattern, REG_EXTENDED | REG_NOSUB) != 0) return 0;
+    int ok = regexec(&re, value, 0, NULL, 0) == 0;
+    regfree(&re);
+    return ok;
+}
+
+static char *place_lookup(const PlaceSpec *spec, const Json *places) {
+    char *v = NULL;
+    if (places && places->type == J_OBJ) {
+        const char *s = j_get_str(places, spec->name);
+        if (s && *s) v = trim_dup(s);
+    }
+    if (!v || !*v) {
+        free(v);
+        v = NULL;
+        const char *envs[] = {spec->env1, spec->env2, spec->env3, NULL};
+        for (int i = 0; envs[i]; i++) {
+            const char *e = getenv(envs[i]);
+            if (!e || !*e) continue;
+            char *t = trim_dup(e);
+            if (place_value_ok(spec, t)) { v = t; break; }
+            free(t);
+        }
+    }
+    return v;
+}
+
+int config_resolve_api_base(const char *api_base, const Json *places, char **out, char **err_out) {
+    if (out) *out = NULL;
+    if (err_out) *err_out = NULL;
+    if (!api_base) return -1;
+    if (!strchr(api_base, '{')) {
+        if (out) *out = xstrdup(api_base);
+        return 0;
+    }
+    StrBuf sb;
+    sb_init(&sb);
+    const char *p = api_base;
+    while (*p) {
+        const char *open = strchr(p, '{');
+        if (!open) {
+            sb_add(&sb, p);
+            break;
+        }
+        sb_addn(&sb, p, (size_t)(open - p));
+        const char *close = strchr(open + 1, '}');
+        if (!close) {
+            if (err_out) *err_out = xasprintf("Invalid placeholder in api_base: %.200s", api_base);
+            sb_free(&sb);
+            return -1;
+        }
+        char *name = xstrndup(open + 1, (size_t)(close - open - 1));
+        const PlaceSpec *spec = place_spec(name);
+        if (!spec) {
+            if (err_out) *err_out = xasprintf("Unknown placeholder {%s} in api_base.", name);
+            free(name);
+            sb_free(&sb);
+            return -1;
+        }
+        char *value = place_lookup(spec, places);
+        if (!value || !*value) {
+            if (err_out) *err_out = xasprintf("Enter %s.", spec->what);
+            free(value); free(name);
+            sb_free(&sb);
+            return -1;
+        }
+        if (!place_value_ok(spec, value)) {
+            if (err_out) *err_out = xasprintf("\"%s\" is not %s.", value, spec->what);
+            free(value); free(name);
+            sb_free(&sb);
+            return -1;
+        }
+        sb_add(&sb, value);
+        free(value);
+        free(name);
+        p = close + 1;
+    }
+    if (out) *out = sb_detach(&sb);
+    else sb_free(&sb);
+    return 0;
+}
+
 static Json *profile_find(const Json *settings, const char *name) {
     if (!settings || settings->type != J_OBJ || !name || !*name) return NULL;
     Json *profiles = j_get(settings, "profiles");
@@ -876,13 +1099,27 @@ int config_profile_merge_settings(Json *settings, const char *name, char **err_o
         if (err_out) *err_out = profile_not_found_msg(name);
         return -1;
     }
+    char *resolved_base = NULL;
+    const char *raw_base = j_get_str(prof, "api_base");
+    if (raw_base && strchr(raw_base, '{')) {
+        char *rerr = NULL;
+        if (config_resolve_api_base(raw_base, prof, &resolved_base, &rerr) != 0) {
+            if (err_out) *err_out = rerr;
+            else free(rerr);
+            return -1;
+        }
+    }
     for (int i = 0; PROFILE_CONNECTION_KEYS[i]; i++) j_obj_del(settings, PROFILE_CONNECTION_KEYS[i]);
     for (size_t i = 0; i < prof->u.obj.len; i++) {
         const char *k = prof->u.obj.mem[i].key;
         if (!k || !*k) continue;
         if (strcmp(k, "profiles") == 0 || strcmp(k, "active_profile") == 0 || strcmp(k, "_doc") == 0) continue;
-        j_obj_set(settings, k, j_dup(prof->u.obj.mem[i].val));
+        if (strcmp(k, "api_base") == 0 && resolved_base)
+            j_obj_set_str(settings, k, resolved_base);
+        else
+            j_obj_set(settings, k, j_dup(prof->u.obj.mem[i].val));
     }
+    free(resolved_base);
     return 0;
 }
 
@@ -966,6 +1203,17 @@ int config_apply_profile(Config *cfg, const char *name, char **err_out) {
         j_free(settings);
         return -1;
     }
+    char *resolved_base = NULL;
+    const char *raw_base = j_get_str(prof, "api_base");
+    if (raw_base && strchr(raw_base, '{')) {
+        char *rerr = NULL;
+        if (config_resolve_api_base(raw_base, prof, &resolved_base, &rerr) != 0) {
+            if (err_out) *err_out = rerr;
+            else free(rerr);
+            j_free(settings);
+            return -1;
+        }
+    }
     char *saved_workdir = cfg->workdir ? xstrdup(cfg->workdir) : NULL;
     /* 连接字段先复位到默认值，再叠加 profile 中显式给出的字段。 */
     set_str(&cfg->provider, SL_PROVIDER_RESPONSES);
@@ -1009,6 +1257,11 @@ int config_apply_profile(Config *cfg, const char *name, char **err_out) {
     j_free(cfg->shell_environment_policy);
     cfg->shell_environment_policy = NULL;
     apply_json(cfg, prof);
+    if (resolved_base) {
+        set_str(&cfg->api_base, resolved_base);
+        free(resolved_base);
+        resolved_base = NULL;
+    }
     /* workdir 等会话级字段不从 profile 改变 */
     if (saved_workdir) {
         set_str(&cfg->workdir, saved_workdir);
@@ -1313,14 +1566,40 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     if (!api_base && gw_route) api_base = j_get_str(gw_route, "api_base");
     if (!api_base && same_provider) api_base = j_get_str(settings, "api_base");
     if (!api_base || !*api_base) api_base = provider_default_api_base(prov);
+    char *resolved_base = NULL;
+    Json *places = j_obj();
+    {
+        const char *pkeys[] = {"region", "resource", "project", NULL};
+        for (int i = 0; pkeys[i]; i++) {
+            Json *v = j_get(overrides, pkeys[i]);
+            if (!v) v = j_get(settings, pkeys[i]);
+            if (v && v->type == J_STR) j_obj_set(places, pkeys[i], j_dup(v));
+        }
+        Json *sp = j_get(settings, "service_places");
+        if (sp && sp->type == J_OBJ) {
+            for (size_t i = 0; i < sp->u.obj.len; i++) {
+                if (!j_get(places, sp->u.obj.mem[i].key))
+                    j_obj_set(places, sp->u.obj.mem[i].key, j_dup(sp->u.obj.mem[i].val));
+            }
+        }
+    }
+    if (api_base && strchr(api_base, '{')) {
+        char *base_err = NULL;
+        if (config_resolve_api_base(api_base, places, &resolved_base, &base_err) == 0) {
+            api_base = resolved_base;
+        } else {
+            j_obj_set_str(cfg, "api_base_error", base_err ? base_err : "Invalid api_base placeholder.");
+            free(base_err);
+        }
+    }
     if (api_base && *api_base) j_obj_set_str(cfg, "api_base", api_base);
     else j_obj_set_str(cfg, "api_base", "");
+    free(resolved_base);
+    j_free(places);
     if (!j_get_str(cfg, "reasoning_effort")) j_obj_set_str(cfg, "reasoning_effort", "high");
-    if (j_get_str(cfg, "reasoning_effort") && strcmp(j_get_str(cfg, "reasoning_effort"), "persistent") == 0) {
-        j_obj_set_str(cfg, "reasoning_effort", "high");
-    }
     j_obj_set_str(cfg, "workdir", cwd);
-    if (gw_route && j_get_str(gw_route, "auth")) j_obj_set_str(cfg, "auth", j_get_str(gw_route, "auth"));
+    if (j_get_str(overrides, "auth")) j_obj_set_str(cfg, "auth", j_get_str(overrides, "auth"));
+    else if (gw_route && j_get_str(gw_route, "auth")) j_obj_set_str(cfg, "auth", j_get_str(gw_route, "auth"));
     else if (!j_get_str(cfg, "auth")) j_obj_set_str(cfg, "auth", "auto");
     j_obj_set_null(cfg, "retry_budget_s");
     if (gw) {
@@ -1386,14 +1665,17 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
         else j_obj_set_null(cfg, "context_window");
     }
     const char *eff_final = j_get_str(cfg, "reasoning_effort");
-    if (!eff_final || strcmp(eff_final, "persistent") == 0) {
+    if (!eff_final) {
         j_obj_set_str(cfg, "reasoning_effort", "high");
         eff_final = "high";
     }
-    char *fitted_eff = fit_effort_for_api(j_get_str(cfg, "api_base"), model, eff_final);
-    if (fitted_eff) {
-        j_obj_set_str(cfg, "reasoning_effort", fitted_eff);
-        free(fitted_eff);
+    /* 显式 persistent 保持原值（不支持的连接会在回合开始时给出明确错误）；其余 effort 按目录拟合。 */
+    if (strcmp(eff_final, "persistent") != 0) {
+        char *fitted_eff = fit_effort_for_api(j_get_str(cfg, "api_base"), model, eff_final);
+        if (fitted_eff) {
+            j_obj_set_str(cfg, "reasoning_effort", fitted_eff);
+            free(fitted_eff);
+        }
     }
     /* api_key_env：显式覆盖 > 网关配置 > 设置里的同名提供方 > 官方地址的默认变量 */
     const char *key_env = j_get_str(overrides, "api_key_env");

@@ -46,10 +46,10 @@ worktree 会话的 `session.json` 会记录 `project`（原项目目录）与 `w
 | `/model [NAME]` | 不带参数显示当前模型与上下文窗口；带参数切换模型并保存到会话 |
 | `/profile [NAME\|list\|save NAME]` | 列出、切换或保存 `~/.shellloom/config.json` 中的命名连接 profile；切换会更新当前会话并设为 active profile |
 | `/provider [NAME] [API_BASE]` | 不带参数显示当前协议与地址；带参数切换 `openai-responses`/`anthropic`/`openai-chat` |
-| `/effort [LEVEL]` | 显示或设置 `none`/`low`/`medium`/`high`/`xhigh`/`max` |
+| `/effort [LEVEL]` | 显示或设置 `none`/`low`/`medium`/`high`/`xhigh`/`max`/`persistent`（`persistent` 仅支持 `gpt-6.3-astra` 且无 gateway 的 Responses 连接） |
 | `/context` | 用 `$EDITOR` 打开 `transcript.json`，你的修改在下一次模型调用前生效 |
-| `/undo` | 用会话私有 git 快照把工作目录恢复到上一条消息之前（新增文件删除、修改/删除文件还原）；可连续 `/undo` 继续往前回退，需要系统 `git` |
-| `/rewind` | 在 `/undo` 恢复文件的同时，把 transcript 也回退到上一条用户消息之前（移除该消息及其回合产生的条目） |
+| `/undo [--force]` | 用会话私有 git 快照把工作目录恢复到上一条消息之前（新增文件删除、修改/删除文件还原）；可连续 `/undo` 继续往前回退；若回合结束后文件又被外部修改会拒绝覆盖并提示，`--force` 强制覆盖；需要系统 `git` |
+| `/rewind [--force]` | 在 `/undo` 恢复文件的同时，把 transcript 也回退到上一条用户消息之前（移除该消息及其回合产生的条目）；外部修改冲突规则同 `/undo` |
 | `/worktree [merge]` | 显示本会话的链接工作树路径、项目目录、分支与基础提交；`merge` 把已提交的分支合并回主目录当前分支 |
 | `/export [FILE]` | 导出会话为 Markdown；`FILE` 以 `.html`/`.htm` 结尾（或写 `/export html`）时导出 HTML；默认 `shellloom-session.md` |
 | `/cost` | 显示当前状态行与模型/工具调用计数 |
@@ -66,6 +66,8 @@ worktree 会话的 `session.json` 会记录 `project`（原项目目录）与 `w
 - 消息中直接写（或粘贴/拖入）存在的本地图片路径（`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`，含空格时用引号）会自动冻结到会话 `image-blobs/` 并作为图片附件发送。
 - 多行粘贴通过 bracketed paste 合并为单行；`Ctrl-V` 会尝试读取系统剪贴板图片（macOS `pngpaste`/`osascript`，Linux `wl-paste`/`xclip`），并把保存后的路径插入输入框。
 - `/undo` 只恢复文件，不改写对话；它会在 transcript 中追加说明让模型知道文件被回退。`/rewind` 则同时回退文件与对话到上一条用户消息之前。快照保存在会话 `.state/snapshots.git`，在会话配置中设置 `"snapshots": false` 可关闭。
+- 回合运行期间在真实终端输入的文本不会丢：它们在下一个模型步骤前作为用户消息插入当前对话（终端显示 `[steer] queued for the next step: ...`）；`Ctrl-C` 仍可中断整个回合。管道/脚本输入的下一行不会被当作插话，仍按顺序作为下一条命令处理。
+- `next_question` 是 Web 界面设置；终端会话不受影响。第 11 章介绍 `shellloom web`、`mcp`、`acp` 与 ChatGPT OAuth / Google ADC 登录。
 - 连接 profiles 也可在命令行用 `--profile NAME` 指定（覆盖 `active_profile`；续跑会话同样生效），例如在 `~/.shellloom/config.json` 中定义 `profiles.deepseek` 后运行 `shellloom --profile deepseek`。
 - worktree 会话中的 `!command`、bash 工具、文件快照都在链接工作树目录内执行；`/worktree merge` 只合并已提交的提交，因此请先在会话里提交改动（例如 `!git add -A && git commit -m "..."`）。
 - `/status` 里的 `api key:` 显示的是**变量名**（如 `OPENAI_API_KEY`），不会显示密钥本身。

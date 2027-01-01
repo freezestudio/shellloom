@@ -87,12 +87,16 @@ static void sha256_final(Sha256 *ctx, unsigned char out[32]) {
     }
 }
 
-void sha256_hex(const void *data, size_t len, char out[65]) {
+void sha256_raw(const void *data, size_t len, unsigned char out[32]) {
     Sha256 ctx;
     sha256_init(&ctx);
     sha256_update(&ctx, (const unsigned char *)data, len);
+    sha256_final(&ctx, out);
+}
+
+void sha256_hex(const void *data, size_t len, char out[65]) {
     unsigned char digest[32];
-    sha256_final(&ctx, digest);
+    sha256_raw(data, len, digest);
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out[i * 2] = hex[digest[i] >> 4];

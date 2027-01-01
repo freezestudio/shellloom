@@ -50,6 +50,16 @@ static size_t header_cb(char *buffer, size_t size, size_t nitems, void *ud) {
     line[n] = '\0';
     /* 去掉行尾 */
     while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n')) line[--n] = '\0';
+    {
+        char *nh = realloc(res->headers, res->headers_len + n + 2);
+        if (nh) {
+            res->headers = nh;
+            memcpy(nh + res->headers_len, line, n);
+            nh[res->headers_len + n] = '\n';
+            res->headers_len += n + 1;
+            nh[res->headers_len] = '\0';
+        }
+    }
     if (strncasecmp(line, "HTTP/", 5) == 0) {
         const char *sp = strchr(line, ' ');
         if (sp) res->status = atoi(sp + 1);
@@ -92,6 +102,9 @@ void http_result_free(HttpResult *res) {
     free(res->body);
     res->body = NULL;
     res->body_len = 0;
+    free(res->headers);
+    res->headers = NULL;
+    res->headers_len = 0;
 }
 
 int http_post(const char *url, const char *const *headers, const char *body, size_t body_len,

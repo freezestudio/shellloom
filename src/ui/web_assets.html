@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShellLoom</title>
+<style>
+:root { color-scheme: light dark; --bg:#f6f7f9; --panel:#fff; --border:#dfe3e8; --text:#1c2430; --muted:#667085; --accent:#2563eb; --user:#e8f0fe; --tool:#f1f5f9; --err:#b42318; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0f1216; --panel:#171c22; --border:#2a323c; --text:#e6edf3; --muted:#9aa7b4; --accent:#60a5fa; --user:#1e3a5f; --tool:#1d242d; --err:#f97066; } }
+* { box-sizing: border-box; }
+body { margin:0; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; }
+aside { width:260px; flex:0 0 260px; border-right:1px solid var(--border); background:var(--panel); display:flex; flex-direction:column; }
+.brand { padding:16px 16px 12px; font-weight:700; font-size:16px; letter-spacing:-.01em; }
+.brand small { display:block; font-weight:400; color:var(--muted); font-size:12px; margin-top:2px; }
+.side { padding:0 12px 12px; }
+button, select, input, textarea { font:inherit; color:inherit; }
+button { border:1px solid var(--border); background:var(--panel); border-radius:8px; padding:7px 11px; cursor:pointer; }
+button:hover { border-color:var(--accent); }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+button.primary:hover { filter:brightness(1.05); }
+button:disabled { opacity:.55; cursor:default; }
+button.wide { width:100%; }
+.sessions { flex:1; overflow:auto; padding:0 8px 8px; }
+.session { padding:8px 10px; border-radius:8px; cursor:pointer; margin-bottom:2px; }
+.session:hover { background:var(--bg); }
+.session.active { background:var(--user); }
+.session .t { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.session .m { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+main { flex:1; min-width:0; display:flex; flex-direction:column; }
+header { padding:10px 16px; border-bottom:1px solid var(--border); background:var(--panel); display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+header .meta { flex:1; min-width:160px; }
+header .title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+header .sub { font-size:12px; color:var(--muted); }
+header select { max-width:180px; padding:5px 7px; border-radius:8px; border:1px solid var(--border); background:var(--panel); }
+#messages { flex:1; overflow:auto; padding:20px 16px; display:flex; flex-direction:column; gap:14px; }
+.msg { max-width:860px; width:100%; margin:0 auto; }
+.msg .role { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin-bottom:4px; }
+.msg.user { align-self:flex-end; }
+.msg.user .body { background:var(--user); border-radius:12px; padding:10px 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.msg.assistant .body { white-space:pre-wrap; overflow-wrap:anywhere; }
+.thought { color:var(--muted); font-size:12px; white-space:pre-wrap; margin:4px 0 8px; border-left:2px solid var(--border); padding-left:10px; }
+details.tool { background:var(--tool); border:1px solid var(--border); border-radius:8px; margin:8px 0; }
+details.tool summary { cursor:pointer; padding:7px 10px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
+details.tool pre { margin:0; padding:8px 10px; border-top:1px solid var(--border); white-space:pre-wrap; overflow-wrap:anywhere; max-height:300px; overflow:auto; font-size:12px; }
+.note { color:var(--muted); font-size:12px; }
+.err { color:var(--err); }
+.composer { border-top:1px solid var(--border); background:var(--panel); padding:12px 16px; }
+.composer .inner { max-width:860px; margin:0 auto; display:flex; gap:8px; align-items:flex-end; }
+.suggestion-row { max-width:860px; margin:0 auto 8px; display:flex; gap:8px; align-items:center; }
+.suggestion-row[hidden] { display:none; }
+#suggestion { border-style:dashed; color:var(--muted); font-size:12px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#suggestion:hover { color:var(--text); }
+textarea { flex:1; resize:none; min-height:44px; max-height:200px; padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--bg); }
+.hint { text-align:center; color:var(--muted); font-size:11px; margin-top:6px; }
+.empty { color:var(--muted); text-align:center; margin-top:12vh; }
+@media (max-width:720px) { aside { width:180px; flex-basis:180px; } header select { max-width:130px; } }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">ShellLoom<small id="server-cwd">local agent harness</small></div>
+  <div class="side"><button class="wide primary" id="new-session">New session</button></div>
+  <div class="sessions" id="sessions"></div>
+</aside>
+<main>
+  <header>
+    <div class="meta"><div class="title" id="session-title">No session</div><div class="sub" id="session-sub"></div></div>
+    <select id="profile" title="Connection profile"></select>
+    <button id="save-profile" title="Save current connection as a profile">Save profile</button>
+    <button id="undo" title="Restore files to before your last message">Undo files</button>
+    <button id="delete-session" title="Move this session to the trash">Delete</button>
+  </header>
+  <div id="messages"><div class="empty">Pick a session or start a new one.</div></div>
+  <div class="composer">
+    <div class="suggestion-row" id="suggestion-row" hidden><button id="suggestion" type="button"></button><span class="note">Tab/click to use</span></div>
+    <div class="inner">
+      <textarea id="input" rows="1" placeholder="Message ShellLoom…"></textarea>
+      <button class="primary" id="send">Send</button>
+    </div>
+    <div class="hint">Enter sends · Shift+Enter newline · Ctrl/Cmd+Enter also sends</div>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let state = null, cur = null, busy = false;
+let sessions = [];
+const esc = s => String(s == null ? '' : s);
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = { error: text }; }
+  if (!res.ok) throw new Error((data && (data.error || data.message)) || ('HTTP ' + res.status));
+  return data;
+}
+
+function fitTextarea() {
+  const t = $('input');
+  t.style.height = 'auto';
+  t.style.height = Math.min(t.scrollHeight, 200) + 'px';
+}
+
+function renderSessions() {
+  const box = $('sessions');
+  box.innerHTML = '';
+  if (!sessions.length) { box.innerHTML = '<div class="note" style="padding:8px 10px">No sessions yet.</div>'; return; }
+  for (const s of sessions) {
+    const d = document.createElement('div');
+    d.className = 'session' + (cur && cur.id === s.id ? ' active' : '');
+    const t = document.createElement('div'); t.className = 't'; t.textContent = s.title || s.id;
+    const m = document.createElement('div'); m.className = 'm';
+    m.textContent = [s.mode, s.model || '', s.status || ''].filter(Boolean).join(' · ');
+    d.append(t, m);
+    d.onclick = () => openSession(s.id);
+    box.append(d);
+  }
+}
+
+function renderProfiles() {
+  const sel = $('profile');
+  sel.innerHTML = '';
+  const none = document.createElement('option'); none.value = ''; none.textContent = state.active_profile ? 'Profiles…' : 'No profile';
+  sel.append(none);
+  for (const p of state.profiles || []) {
+    const o = document.createElement('option'); o.value = p; o.textContent = p;
+    if (cur && cur.profile === p) o.selected = true;
+    else if (!cur && state.active_profile === p) o.selected = true;
+    sel.append(o);
+  }
+}
+
+function clearMessages(text) {
+  const box = $('messages'); box.innerHTML = '';
+  if (text) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = text; box.append(e); }
+}
+
+function addMessage(role, text) {
+  const box = $('messages');
+  const empty = box.querySelector('.empty'); if (empty) empty.remove();
+  const wrap = document.createElement('div'); wrap.className = 'msg ' + role;
+  const r = document.createElement('div'); r.className = 'role'; r.textContent = role;
+  const body = document.createElement('div'); body.className = 'body'; body.textContent = text || '';
+  wrap.append(r, body); box.append(wrap); box.scrollTop = box.scrollHeight;
+  return wrap;
+}
+
+function addThought(parent) {
+  const c = parent.querySelector('.body');
+  const th = document.createElement('div'); th.className = 'thought';
+  c.append(th); return th;
+}
+
+function addTool(parent, title, command, output) {
+  const c = parent.querySelector('.body');
+  const det = document.createElement('details'); det.className = 'tool';
+  if (!output) det.open = false;
+  const sum = document.createElement('summary'); sum.textContent = title || 'tool';
+  const pre = document.createElement('pre'); pre.textContent = output || ('$ ' + (command || ''));
+  det.append(sum, pre); c.append(det);
+  return det;
+}
+
+function hideSuggestion() {
+  const row = $('suggestion-row'); if (row) row.hidden = true;
+  const btn = $('suggestion'); if (btn) { btn.textContent = ''; btn.onclick = null; }
+}
+
+async function loadSuggestion(id) {
+  hideSuggestion();
+  if (!state || !state.next_question || !id) return;
+  try {
+    const r = await api('/api/sessions/' + encodeURIComponent(id) + '/suggestion', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+    if (!r || !r.suggestion) return;
+    const btn = $('suggestion');
+    btn.textContent = r.suggestion;
+    btn.onclick = () => { $('input').value = r.suggestion; hideSuggestion(); fitTextarea(); $('input').focus(); };
+    $('suggestion-row').hidden = false;
+  } catch (e) {}
+}
+
+function renderSession(s) {
+  cur = s;
+  hideSuggestion();
+  $('session-title').textContent = s.title || s.id;
+  $('session-sub').textContent = [s.id, s.provider, s.model, s.effort].filter(Boolean).join(' · ');
+  renderProfiles();
+  clearMessages('');
+  const box = $('messages');
+  if (!s.messages || !s.messages.length) {
+    clearMessages('No messages yet. Send the first one below.');
+    return;
+  }
+  for (const m of s.messages) {
+    if (m.role === 'user') addMessage('user', m.text);
+    else if (m.role === 'assistant') addMessage('assistant', m.text);
+    else if (m.role === 'tool') {
+      const w = addMessage('assistant', '');
+      addTool(w, m.title || m.name || 'tool', m.command || '', m.output || ('$ ' + (m.command || '')));
+    }
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadState() {
+  state = await api('/api/state');
+  $('server-cwd').textContent = state.cwd || '';
+  renderProfiles();
+}
+
+async function loadSessions() {
+  const data = await api('/api/sessions');
+  sessions = data.sessions || [];
+  renderSessions();
+}
+
+async function openSession(id) {
+  if (busy) return;
+  const s = await api('/api/sessions/' + encodeURIComponent(id));
+  renderSession(s);
+  await loadSessions();
+}
+
+async function newSession() {
+  if (busy) return;
+  const s = await api('/api/sessions', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+  await loadState();
+  await openSession(s.sessionId);
+}
+
+async function undoFiles() {
+  if (!cur || busy) return;
+  try {
+    const r = await api('/api/sessions/' + encodeURIComponent(cur.id) + '/undo', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+    const note = addMessage('assistant', r.summary || (r.ok ? 'Undone.' : 'Nothing to undo.'));
+    note.querySelector('.body').classList.add('note');
+  } catch (e) { alert(e.message); }
+}
+
+async function deleteSession() {
+  if (!cur || busy) return;
+  if (!confirm('Move this session to the trash?')) return;
+  await fetch('/api/sessions/' + encodeURIComponent(cur.id), { method:'DELETE' });
+  cur = null; $('session-title').textContent = 'No session'; $('session-sub').textContent = '';
+  clearMessages('Session deleted.'); await loadSessions();
+}
+
+async function saveProfile() {
+  if (!cur) { alert('Open a session first.'); return; }
+  const name = prompt('Profile name:');
+  if (!name) return;
+  try {
+    await api('/api/sessions/' + encodeURIComponent(cur.id) + '/profile', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ save: name })
+    });
+    await loadState(); renderProfiles(); alert('Saved profile ' + name);
+  } catch (e) { alert(e.message); }
+}
+
+async function switchProfile() {
+  const name = $('profile').value; if (!name) return;
+  try {
+    if (cur) {
+      const s = await api('/api/sessions/' + encodeURIComponent(cur.id) + '/profile', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name })
+      });
+      renderSession(s);
+    } else {
+      await api('/api/profile', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name }) });
+    }
+    await loadState(); await loadSessions();
+  } catch (e) { alert(e.message); }
+}
+
+function handleEvent(ev, w, st) {
+  if (ev.type === 'delta') {
+    if (ev.kind === 'reasoning') {
+      if (!st.thought) st.thought = addThought(w);
+      st.thought.textContent += ev.text || '';
+    } else {
+      const body = w.querySelector('.body');
+      body.textContent += ev.text || '';
+    }
+    const box = $('messages'); box.scrollTop = box.scrollHeight;
+  } else if (ev.type === 'tool_start') {
+    st.tool = addTool(w, ev.title || ev.name || 'tool', ev.command || '', '');
+  } else if (ev.type === 'tool_end') {
+    if (st.tool) { st.tool.querySelector('pre').textContent = ev.result || ''; }
+    st.tool = null;
+  } else if (ev.type === 'retry') {
+    const body = w.querySelector('.body');
+    body.textContent += '\n[retry ' + ev.attempt + '/' + ev.max + ' in ' + ev.wait_s + 's: ' + (ev.reason || '') + ']\n';
+  } else if (ev.type === 'done') {
+    if (ev.status && ev.status !== 'replied' && ev.status !== 'done') {
+      const e = document.createElement('div'); e.className = 'note err'; e.textContent = '[' + ev.status + '] ' + (ev.summary || '');
+      w.querySelector('.body').append(e);
+    }
+  }
+}
+
+async function sendPrompt() {
+  const input = $('input');
+  const text = input.value.trim();
+  if (!text || busy) return;
+  if (!cur) await newSession();
+  if (!cur) return;
+  busy = true; $('send').disabled = true;
+  hideSuggestion();
+  input.value = ''; fitTextarea();
+  addMessage('user', text);
+  const w = addMessage('assistant', '');
+  const st = { thought: null, tool: null };
+  try {
+    const res = await fetch('/api/sessions/' + encodeURIComponent(cur.id) + '/prompt', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ text })
+    });
+    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const frame = buf.slice(0, i); buf = buf.slice(i + 2);
+        const data = frame.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
+        if (!data) continue;
+        try { handleEvent(JSON.parse(data), w, st); } catch (e) {}
+      }
+    }
+  } catch (e) {
+    const body = w.querySelector('.body');
+    body.textContent += '\n[error] ' + e.message;
+  } finally {
+    busy = false; $('send').disabled = false;
+    try {
+      const s = await api('/api/sessions/' + encodeURIComponent(cur.id));
+      cur = s; renderSession(s); await loadSessions();
+      loadSuggestion(cur.id);
+    } catch (e) {}
+  }
+}
+
+$('new-session').onclick = () => newSession().catch(e => alert(e.message));
+$('send').onclick = () => sendPrompt();
+$('undo').onclick = () => undoFiles();
+$('delete-session').onclick = () => deleteSession().catch(e => alert(e.message));
+$('save-profile').onclick = () => saveProfile();
+$('profile').onchange = () => switchProfile();
+$('input').addEventListener('input', fitTextarea);
+$('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+});
+(async () => {
+  try {
+    await loadState(); await loadSessions();
+    if (sessions.length) await openSession(sessions[0].id);
+  } catch (e) { console.error(e); }
+})();
+</script>
+</body>
+</html>

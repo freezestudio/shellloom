@@ -8,6 +8,8 @@ typedef struct {
     int status;                 /* HTTP 状态码；0 表示没有收到 HTTP 响应 */
     char *body;                 /* 非流式调用的完整响应体；流式调用为 NULL */
     size_t body_len;
+    char *headers;              /* 原始响应头（含换行），供 MCP 会话等读取；可为 NULL */
+    size_t headers_len;
     double retry_after;         /* 秒；未提供为 -1 */
     int curl_code;              /* CURLE_*；0 表示传输完成 */
     char error[512];            /* curl 错误或取消说明 */

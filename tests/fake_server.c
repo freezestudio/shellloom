@@ -10,12 +10,80 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *g_scenario = "basic";
 static const char *g_log = NULL;
 static int g_count = 0;
 static int g_stream = 1;
+static char g_oauth_nonce[256];
+static char g_oauth_state[256];
+static char g_oauth_redirect[1024];
+static char g_oauth_client[128];
+static char g_host[256] = "127.0.0.1";
+
+static void url_decode_into(const char *s, char *out, size_t n) {
+    size_t o = 0;
+    for (size_t i = 0; s && s[i] && o + 1 < n; i++) {
+        char c = s[i];
+        if (c == '+') out[o++] = ' ';
+        else if (c == '%' && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            char h[3] = {s[i + 1], s[i + 2], 0};
+            out[o++] = (char)strtol(h, NULL, 16);
+            i += 2;
+        } else out[o++] = c;
+    }
+    out[o] = '\0';
+}
+
+static void query_get(const char *path, const char *name, char *out, size_t n) {
+    out[0] = '\0';
+    const char *q = strchr(path, '?');
+    if (!q) return;
+    size_t nl = strlen(name);
+    const char *p = q + 1;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        if (len > nl && strncmp(p, name, nl) == 0 && p[nl] == '=') {
+            char raw[1024];
+            size_t rl = len - nl - 1;
+            if (rl >= sizeof(raw)) rl = sizeof(raw) - 1;
+            memcpy(raw, p + nl + 1, rl);
+            raw[rl] = '\0';
+            url_decode_into(raw, out, n);
+            return;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+}
+
+static void b64url_enc(const char *data, char *out, size_t out_sz) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t len = strlen(data), o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int v = (unsigned char)data[i] << 16;
+        int rem = (int)(len - i);
+        if (i + 1 < len) v |= (unsigned char)data[i + 1] << 8;
+        if (i + 2 < len) v |= (unsigned char)data[i + 2];
+        if (o + 1 < out_sz) out[o++] = tbl[(v >> 18) & 63];
+        if (o + 1 < out_sz) out[o++] = tbl[(v >> 12) & 63];
+        if (rem > 1 && o + 1 < out_sz) out[o++] = tbl[(v >> 6) & 63];
+        if (rem > 2 && o + 1 < out_sz) out[o++] = tbl[v & 63];
+    }
+    out[o < out_sz ? o : out_sz - 1] = '\0';
+}
+
+static void send_all(int fd, const char *s);
+
+static void send_redirect(int fd, const char *location) {
+    char hdr[2048];
+    snprintf(hdr, sizeof(hdr),
+             "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location);
+    send_all(fd, hdr);
+}
 
 static void log_request(const char *buf, size_t len) {
     if (!g_log) return;
@@ -81,6 +149,66 @@ static void responses_final(int fd, const char *text) {
              "\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg_final\",\"content\":[{\"type\":\"output_text\","
              "\"text\":\"%s\"}]}],\"usage\":{\"input_tokens\":150,\"input_tokens_details\":{\"cached_tokens\":30},"
              "\"output_tokens\":20}}}", text);
+    sse_data(fd, NULL, ev);
+}
+
+static void responses_persistent_turn(int fd) {
+    const char *deadline = "{\"type\":\"reasoning_deadline\",\"id\":\"rd_1\",\"deadline\":\"2026-12-08T14:00:00Z\",\"reason\":\"activated\"}";
+    const char *msg = "{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg_p1\","
+                      "\"content\":[{\"type\":\"output_text\",\"text\":\"Checking\"}]}";
+    const char *call = "{\"type\":\"function_call\",\"id\":\"fc_p1\",\"call_id\":\"call_p1\",\"name\":\"bash\","
+                       "\"arguments\":\"{\\\"command\\\":\\\"echo persistent > persistent.txt\\\"}\"}";
+    if (!g_stream) {
+        char body[4096];
+        snprintf(body, sizeof(body),
+                 "{\"id\":\"resp_p1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"output\":[%s,%s,%s],"
+                 "\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}", deadline, msg, call);
+        send_json(fd, 200, NULL, body);
+        return;
+    }
+    sse_start(fd);
+    char ev[4096];
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":%s}", deadline);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":%s}", msg);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":%s}", call);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_p1\",\"model\":\"gpt-6.3-astra\","
+             "\"status\":\"completed\",\"output\":[%s,%s,%s],\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}",
+             deadline, msg, call);
+    sse_data(fd, NULL, ev);
+}
+
+static void responses_persistent_incomplete(int fd) {
+    const char *deadline = "{\"type\":\"reasoning_deadline\",\"id\":\"rd_x\",\"deadline\":\"2026-12-08T14:00:00Z\",\"reason\":\"activated\"}";
+    const char *msg = "{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg_x\","
+                      "\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}";
+    if (!g_stream) {
+        char body[4096];
+        snprintf(body, sizeof(body),
+                 "{\"id\":\"resp_x\",\"model\":\"gpt-6.3-astra\",\"status\":\"incomplete\","
+                 "\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"},"
+                 "\"output\":[%s,%s],\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}", deadline, msg);
+        send_json(fd, 200, NULL, body);
+        return;
+    }
+    sse_start(fd);
+    char ev[4096];
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":%s}", deadline);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":%s}", msg);
+    sse_data(fd, NULL, ev);
+    snprintf(ev, sizeof(ev),
+             "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_x\",\"model\":\"gpt-6.3-astra\","
+             "\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"},"
+             "\"output\":[%s,%s],\"usage\":{\"input_tokens\":50,\"output_tokens\":5}}}", deadline, msg);
     sse_data(fd, NULL, ev);
 }
 
@@ -334,7 +462,9 @@ static void anth_tool_once(int fd) {
     sse_data(fd, "message_stop", "{\"type\":\"message_stop\"}");
 }
 
-static int is_anth(const char *path) { return strstr(path, "/v1/messages") != NULL; }
+static int is_anth(const char *path) {
+    return strstr(path, "/v1/messages") != NULL || strstr(path, "/publishers/anthropic/models/") != NULL;
+}
 static int is_chat(const char *path) { return strstr(path, "/chat/completions") != NULL; }
 
 static void responses_single_call(int fd, const char *name, const char *args_escaped) {
@@ -434,12 +564,94 @@ static void handle(int fd, const char *req, size_t reqlen) {
     body = body ? body + 4 : req + reqlen;
     g_count++;
     log_request(req, reqlen);
+    {
+        const char *hp = strstr(req, "\r\nHost: ");
+        if (hp) {
+            hp += 8;
+            size_t i = 0;
+            while (hp[i] && hp[i] != '\r' && hp[i] != '\n' && i + 1 < sizeof(g_host)) {
+                g_host[i] = hp[i];
+                i++;
+            }
+            g_host[i] = '\0';
+        }
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/api/accounts/authorize") != NULL) {
+        query_get(path, "nonce", g_oauth_nonce, sizeof(g_oauth_nonce));
+        query_get(path, "state", g_oauth_state, sizeof(g_oauth_state));
+        query_get(path, "redirect_uri", g_oauth_redirect, sizeof(g_oauth_redirect));
+        query_get(path, "client_id", g_oauth_client, sizeof(g_oauth_client));
+        if (strcmp(g_oauth_client, "dynamic_agent_client") == 0) {
+            snprintf(g_oauth_client, sizeof(g_oauth_client), "issued-client-1");
+        }
+        char loc[2048];
+        snprintf(loc, sizeof(loc), "%s?code=test-code&state=%s&client_id=%s",
+                 g_oauth_redirect, g_oauth_state, g_oauth_client);
+        send_redirect(fd, loc);
+        return;
+    }
+    if (strcmp(method, "POST") == 0 && strstr(path, "/api/accounts/oauth/token") != NULL) {
+        if (strstr(body, "grant_type=authorization_code")) {
+            char payload[2048];
+            snprintf(payload, sizeof(payload),
+                     "{\"iss\":\"http://%s\",\"aud\":\"%s\",\"exp\":%ld,\"nonce\":\"%s\","
+                     "\"sub\":\"chatgpt-user-1\",\"email\":\"test@example.com\"}",
+                     g_host, g_oauth_client[0] ? g_oauth_client : "dynamic_agent_client",
+                     (long)time(NULL) + 3600, g_oauth_nonce);
+            char enc[4096];
+            b64url_enc(payload, enc, sizeof(enc));
+            char resp[8192];
+            snprintf(resp, sizeof(resp),
+                     "{\"access_token\":\"chatgpt-access-1\",\"refresh_token\":\"chatgpt-refresh-1\","
+                     "\"expires_in\":3600,\"token_type\":\"Bearer\","
+                     "\"id_token\":\"eyJhbGciOiJub25lIn0.%s.sig\"}", enc);
+            send_json(fd, 200, NULL, resp);
+        } else {
+            send_json(fd, 200, NULL,
+                      "{\"access_token\":\"chatgpt-access-2\",\"refresh_token\":\"chatgpt-refresh-2\","
+                      "\"expires_in\":3600,\"token_type\":\"Bearer\"}");
+        }
+        return;
+    }
+    if (strcmp(method, "POST") == 0 && strstr(path, "/google/token") != NULL) {
+        send_json(fd, 200, NULL,
+                  "{\"access_token\":\"google-access-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}");
+        return;
+    }
     if (strcmp(method, "GET") == 0) {
         send_json(fd, 200, NULL,
                   "{\"testprov\":{\"api\":\"http://127.0.0.1/v1\",\"models\":{\"new-catalog-model\":{"
                   "\"cost\":{\"input\":1.5,\"output\":6,\"cache_read\":0.3},"
                   "\"limit\":{\"context\":777000,\"output\":8000},"
                   "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"high\"]}]}}}}");
+        return;
+    }
+    if (strstr(path, "/mcp") != NULL) {
+        int rid = 0;
+        const char *idp = body ? strstr(body, "\"id\":") : NULL;
+        if (idp) sscanf(idp, "\"id\":%d", &rid);
+        char resp[4096];
+        if (body && strstr(body, "initialize")) {
+            snprintf(resp, sizeof(resp),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"protocolVersion\":\"2025-06-18\","
+                     "\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"http-stub\",\"version\":\"1\"}}}", rid);
+            send_json(fd, 200, "Mcp-Session-Id: sess-1\r\n", resp);
+        } else if (body && strstr(body, "notifications/initialized")) {
+            send_json(fd, 200, "Mcp-Session-Id: sess-1\r\n", "{}");
+        } else if (body && strstr(body, "tools/list")) {
+            snprintf(resp, sizeof(resp),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"tools\":[{\"name\":\"http_tool\","
+                     "\"description\":\"HTTP tool\",\"inputSchema\":{\"type\":\"object\"}}]}}", rid);
+            send_json(fd, 200, "Mcp-Session-Id: sess-1\r\n", resp);
+        } else if (body && strstr(body, "tools/call")) {
+            snprintf(resp, sizeof(resp),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http-ok\"}]}}", rid);
+            send_json(fd, 200, "Mcp-Session-Id: sess-1\r\n", resp);
+        } else {
+            snprintf(resp, sizeof(resp),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32601,\"message\":\"unknown\"}}", rid);
+            send_json(fd, 200, "Mcp-Session-Id: sess-1\r\n", resp);
+        }
         return;
     }
     if (body && strstr(body, "\"max_tokens\":0")) {
@@ -530,6 +742,17 @@ static void handle(int fd, const char *req, size_t reqlen) {
     } else if (strcmp(g_scenario, "anth_slow") == 0) {
         if (g_count == 1) anth_slow_tool_once(fd);
         else anth_final(fd, "Keepalive done.");
+    } else if (strcmp(g_scenario, "suggest_once") == 0) {
+        if (g_count == 1) responses_final(fd, "First reply.");
+        else responses_final(fd, "Follow up?");
+    } else if (strcmp(g_scenario, "slow_tool") == 0) {
+        if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"sleep 1.2\\\"}");
+        else responses_final(fd, "Steered done.");
+    } else if (strcmp(g_scenario, "persistent_once") == 0) {
+        if (g_count == 1) responses_persistent_turn(fd);
+        else responses_final(fd, "Persistent done.");
+    } else if (strcmp(g_scenario, "persistent_expired") == 0) {
+        responses_persistent_incomplete(fd);
     } else if (strcmp(g_scenario, "ask_once") == 0) {
         if (g_count == 1) responses_single_call(fd, "request_user_input", "{\\\"questions\\\":[{\\\"title\\\":\\\"Pick one?\\\",\\\"options\\\":[\\\"alpha\\\",\\\"beta\\\"]}]}");
         else responses_final(fd, "Question answered.");

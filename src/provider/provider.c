@@ -863,12 +863,18 @@ static Json *deepseek_message_content(const Json *content) {
     return out;
 }
 
-static Json *responses_wire_items(const Json *items, int deepseek) {
+static int item_is_timing(const char *t) {
+    return t && (strcmp(t, "reasoning_deadline") == 0 || strcmp(t, "current_time_reminder") == 0 ||
+                 strcmp(t, "clock_call") == 0 || strcmp(t, "clock_call_output") == 0);
+}
+
+static Json *responses_wire_items(const Json *items, int deepseek, int persistent) {
     Json *out = j_arr();
     for (size_t i = 0; i < j_len(items); i++) {
         Json *it = j_arr_get(items, i);
         if (!it || it->type != J_OBJ) continue;
         const char *t = j_get_str(it, "type");
+        if (!persistent && item_is_timing(t)) continue;
         if (t && strcmp(t, "reasoning") == 0) {
             if (deepseek) {
                 char *text = reasoning_content_text(j_get(it, "content"));
@@ -914,21 +920,38 @@ static Json *responses_body(const Config *cfg, const char *prompt, const Json *i
                             const char *session_id) {
     int deepseek = provider_responses_deepseek_compat(cfg);
     char *model = deployment_name(cfg->model, cfg->accounts);
+    const char *effort = cfg->reasoning_effort ? cfg->reasoning_effort : "medium";
+    int persistent = strcmp(effort, "persistent") == 0 && config_supports_persistent(cfg, cfg->model);
+    if (strcmp(effort, "persistent") == 0 && !persistent) effort = "high";
     Json *body = j_obj();
     j_obj_set_str(body, "model", model);
     free(model);
     j_obj_set_str(body, "instructions", prompt ? prompt : "");
-    j_obj_set(body, "input", responses_wire_items(items, deepseek));
-    j_obj_set(body, "tools", j_dup(tools));
-    if (!deepseek) j_obj_set_bool(body, "parallel_tool_calls", cfg->parallel_tool_calls);
-    Json *reasoning = j_obj();
-    const char *effort = cfg->reasoning_effort ? cfg->reasoning_effort : "medium";
-    if (strcmp(effort, "persistent") == 0) effort = "high";
-    j_obj_set_str(reasoning, "effort", effort);
-    if (!deepseek && cfg->reasoning_summary && *cfg->reasoning_summary) {
-        j_obj_set_str(reasoning, "summary", cfg->reasoning_summary);
+    j_obj_set(body, "input", responses_wire_items(items, deepseek, persistent));
+    Json *wire_tools = j_dup(tools);
+    if (persistent) {
+        Json *clock = j_obj();
+        j_obj_set_str(clock, "type", "clock");
+        j_arr_push(wire_tools, clock);
     }
-    j_obj_set(body, "reasoning", reasoning);
+    j_obj_set(body, "tools", wire_tools);
+    if (!deepseek) j_obj_set_bool(body, "parallel_tool_calls", cfg->parallel_tool_calls);
+    if (persistent) {
+        Json *exp = j_obj();
+        Json *pobj = j_obj();
+        j_obj_set_str(pobj, "deadline", "24h");
+        j_obj_set(exp, "persistent", pobj);
+        Json *reasoning = j_obj();
+        j_obj_set(reasoning, "experimental", exp);
+        j_obj_set(body, "reasoning", reasoning);
+    } else {
+        Json *reasoning = j_obj();
+        j_obj_set_str(reasoning, "effort", effort);
+        if (!deepseek && cfg->reasoning_summary && *cfg->reasoning_summary) {
+            j_obj_set_str(reasoning, "summary", cfg->reasoning_summary);
+        }
+        j_obj_set(body, "reasoning", reasoning);
+    }
     if (!deepseek) {
         j_obj_set_bool(body, "store", 0);
         Json *include = j_arr();
@@ -2917,15 +2940,35 @@ static int anth_send(Config *cfg, const char *prompt, const Json *items, const J
         free(msg);
         return -1;
     }
+    int google = cfg->auth && strcmp(cfg->auth, "google") == 0;
+    int streaming = cfg->stream ? 1 : 0;
+    Json *body = anth_build_body(cfg, prompt, items, tools, streaming);
     char *base = xstrdup(cfg->api_base && *cfg->api_base ? cfg->api_base : provider_default_api_base(SL_PROVIDER_ANTHROPIC));
     size_t bl = strlen(base);
     while (bl > 0 && base[bl - 1] == '/') base[--bl] = '\0';
-    char *url = xasprintf("%s/v1/messages", base);
+    char *url = NULL;
+    char *xkey = NULL;
+    const char *headers[5];
+    int nh = 0;
+    if (google) {
+        j_obj_del(body, "model");
+        j_obj_set_str(body, "anthropic_version", "vertex-2023-10-16");
+        const char *m = cfg->model ? cfg->model : "";
+        url = xasprintf("%s/publishers/anthropic/models/%s:%s", base, m,
+                        streaming ? "streamRawPredict" : "rawPredict");
+        xkey = xasprintf("Authorization: Bearer %s", token);
+        headers[nh++] = "Content-Type: application/json";
+        headers[nh++] = xkey;
+        headers[nh] = NULL;
+    } else {
+        url = xasprintf("%s/v1/messages", base);
+        xkey = xasprintf("x-api-key: %s", token);
+        headers[nh++] = "Content-Type: application/json";
+        headers[nh++] = xkey;
+        headers[nh++] = "anthropic-version: 2023-06-01";
+        headers[nh] = NULL;
+    }
     free(base);
-    char *xkey = xasprintf("x-api-key: %s", token);
-    const char *headers[] = {"Content-Type: application/json", xkey, "anthropic-version: 2023-06-01", NULL};
-    int streaming = cfg->stream ? 1 : 0;
-    Json *body = anth_build_body(cfg, prompt, items, tools, streaming);
     char *payload = j_stringify_compact(body);
     j_free(body);
     free(cfg->anthropic_wire);
@@ -3074,6 +3117,7 @@ cleanup:
 int provider_anthropic_keepalive(Config *cfg, const char *token, long *input_tokens, long *cached_tokens,
                                  long *write_tokens, long *output_tokens, int *hit) {
     if (!cfg || !cfg->anthropic_wire || !token || !*token) return -1;
+    if (cfg->auth && strcmp(cfg->auth, "google") == 0) return -1;
     Json *body = j_parse(cfg->anthropic_wire, strlen(cfg->anthropic_wire), NULL);
     if (!body || body->type != J_OBJ) { j_free(body); return -1; }
     j_obj_set_num(body, "max_tokens", 0);
