@@ -170,6 +170,7 @@ static Json *meta_initial(void) {
     j_obj_set_num(m, "bash_calls", 0);
     j_obj_set_num(m, "patches", 0);
     j_obj_set_num(m, "images", 0);
+    j_obj_set_num(m, "viewed_images", 0);
     j_obj_set_num(m, "restarts", 0);
     j_obj_set_num(m, "crashes", 0);
     j_obj_set_num(m, "transcript_edits", 0);
@@ -609,6 +610,8 @@ void agent_load_transcript_if_edited(Agent *a, const char *when) {
     }
     a->edited_pending = 1;
     meta_add(a->meta, "transcript_edits", 1);
+    long viewed_images = append_view ? parsed_len - before : 0;
+    if (viewed_images > 0) meta_add(a->meta, "viewed_images", (double)viewed_images);
     if (kept_tail > 0 && !append_view) {
         sb_addf(&a->notes, "[harness] loaded your edited transcript.json (%ld -> %ld items; the %ld items of the current "
                            "turn were appended after them).\n", before, parsed_len, kept_tail);
@@ -626,6 +629,7 @@ void agent_load_transcript_if_edited(Agent *a, const char *when) {
     j_obj_set_num(f, "tail", (double)kept_tail);
     j_obj_set_num(f, "bytes_before", (double)bytes_before);
     j_obj_set_num(f, "bytes_after", (double)raw_len);
+    if (viewed_images > 0) j_obj_set_num(f, "viewed_images", (double)viewed_images);
     if (t0 > 0) j_obj_set_num(f, "tokens_before", (double)t0);
     if (t1 >= 0) j_obj_set_num(f, "tokens_after_est", (double)t1);
     if (a->cb.context_edit) a->cb.context_edit(f, a->cb.ud);
@@ -1637,7 +1641,7 @@ static void part_set_image_ref(Json *part, const char *ref) {
     }
 }
 
-static Json *capture_content_images(Agent *a, const Json *content, int *changed) {
+static Json *capture_content_images(Agent *a, const Json *content, int *changed, int *frozen) {
     if (!content || content->type != J_ARR) return j_dup(content);
     Json *out = j_arr();
     for (size_t i = 0; i < j_len(content); i++) {
@@ -1660,6 +1664,7 @@ static Json *capture_content_images(Agent *a, const Json *content, int *changed)
             j_arr_push(out, np);
             free(blob);
             *changed = 1;
+            if (frozen) (*frozen)++;
         } else {
             Json *note = j_obj();
             j_obj_set_str(note, "type", "input_text");
@@ -1676,18 +1681,21 @@ static Json *capture_content_images(Agent *a, const Json *content, int *changed)
 
 static void agent_capture_images(Agent *a, int *changed) {
     *changed = 0;
+    int total_frozen = 0;
     for (size_t i = 0; i < j_len(a->items); i++) {
         Json *it = j_arr_get(a->items, i);
         if (!it || it->type != J_OBJ || !item_role_is(it, "user")) continue;
         Json *content = j_get(it, "content");
         if (!content || content->type != J_ARR) continue;
-        int c = 0;
-        Json *new_content = capture_content_images(a, content, &c);
+        int c = 0, frozen = 0;
+        Json *new_content = capture_content_images(a, content, &c, &frozen);
+        total_frozen += frozen;
         if (c) {
             j_obj_set(it, "content", new_content);
             *changed = 1;
         } else j_free(new_content);
     }
+    if (total_frozen > 0) meta_add(a->meta, "images", (double)total_frozen);
 }
 
 static char *base64_encode(const unsigned char *data, size_t len) {
@@ -2860,7 +2868,8 @@ static void agent_unlock_session(Agent *a) {
     }
 }
 
-int agent_submit(Agent *a, const char *text, int interactive, char **status_out, char **summary_out) {
+int agent_submit_with_images(Agent *a, const char *text, char **images, int nimages, int interactive,
+                             char **status_out, char **summary_out) {
     *status_out = NULL;
     *summary_out = NULL;
     int locked_here = a->lock_fd < 0;
@@ -2874,9 +2883,33 @@ int agent_submit(Agent *a, const char *text, int interactive, char **status_out,
     agent_reset_cancel();
     agent_load_transcript_if_edited(a, "between turns");
     flush_notes(a);
-    if (text) {
-        append_user(a, text);
-        journal_note(a, "user", "text", text);
+    if (text || (images && nimages > 0)) {
+        if (!images || nimages <= 0) {
+            append_user(a, text ? text : "");
+            journal_note(a, "user", "text", text ? text : "");
+        } else {
+            Json *item = j_obj();
+            j_obj_set_str(item, "type", "message");
+            j_obj_set_str(item, "role", "user");
+            Json *content = j_arr();
+            Json *tp = j_obj();
+            j_obj_set_str(tp, "type", "input_text");
+            j_obj_set_str(tp, "text", text ? text : "");
+            j_arr_push(content, tp);
+            for (int i = 0; i < nimages; i++) {
+                if (!images[i] || !*images[i]) continue;
+                Json *ip = j_obj();
+                j_obj_set_str(ip, "type", "input_image");
+                j_obj_set_str(ip, "image_url", images[i]);
+                j_arr_push(content, ip);
+            }
+            j_obj_set(item, "content", content);
+            append_item(a, item);
+            Json *jf = j_obj();
+            j_obj_set_str(jf, "text", text ? text : "");
+            j_obj_set_num(jf, "images", nimages);
+            agent_journal(a, "user", jf);
+        }
     }
     meta_set_str(a->meta, "status", "running");
     agent_save_transcript(a, 1);
@@ -2920,6 +2953,10 @@ int agent_submit(Agent *a, const char *text, int interactive, char **status_out,
     *status_out = status;
     *summary_out = summary;
     return 0;
+}
+
+int agent_submit(Agent *a, const char *text, int interactive, char **status_out, char **summary_out) {
+    return agent_submit_with_images(a, text, NULL, 0, interactive, status_out, summary_out);
 }
 
 int agent_run_headless(Agent *a, char **status_out, char **summary_out) {

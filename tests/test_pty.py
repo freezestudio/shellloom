@@ -4,11 +4,15 @@ import os, pty, select, subprocess, sys, tempfile, time
 
 binary, server, root = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(os.path.join(root, "home"))
+os.makedirs(os.path.join(root, "home", "commands"))
 os.makedirs(os.path.join(root, "work"))
+with open(os.path.join(root, "home", "commands", "mytest.md"), "w") as f:
+    f.write("---\ndescription: completion test command\n---\nRun mytest $ARGUMENTS\n")
 port = "18999"
 srv = subprocess.Popen([server, port, "final_only"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(0.3)
-env = dict(os.environ, SHELLLOOM_HOME=os.path.join(root, "home"), OPENAI_API_KEY="dummy", SHELLLOOM_RETRY_BASE_MS="2")
+env = dict(os.environ, SHELLLOOM_HOME=os.path.join(root, "home"), HOME=os.path.join(root, "home"),
+           OPENAI_API_KEY="dummy", SHELLLOOM_RETRY_BASE_MS="2")
 master, slave = pty.openpty()
 proc = subprocess.Popen(
     [binary, "--model", "fake-model", "--api-base", "http://127.0.0.1:%s/v1" % port, "--api-key-env", "OPENAI_API_KEY"],
@@ -48,7 +52,17 @@ try:
     drain(0.1)
     send(b"\x15/cost\r")        # Ctrl-U 清空后输入 /cost
     drain(0.3)
-    send(b"/quit\r")
+    send(b"\x15/he\t")          # Tab 补全 /he -> /help
+    drain(0.2)
+    send(b"\r")
+    drain(0.3)
+    send(b"\x15/m\t")           # 多候选：/model 与用户命令 /mytest
+    drain(0.3)
+    send(b"\x15\x1b[200~pasted line one\npasted line two\x1b[201~")  # bracketed paste 多行转单行
+    drain(0.2)
+    send(b"\r")
+    drain(0.5)
+    send(b"\x15/quit\r")
     drain(0.5)
     proc.wait(timeout=3)
 finally:
@@ -72,6 +86,16 @@ else:
         failures.append("Ctrl-C did not clear the recalled history line")
 if "model calls: 1" not in text:
     failures.append("/cost output missing")
+if "Commands:" not in text:
+    failures.append("Tab completion did not complete /help")
+if "/mytest" not in text:
+    failures.append("Tab completion did not list user command")
+if "Unknown command" in text:
+    failures.append("completion inserted an invalid command")
+if "pasted line one pasted line two" not in text:
+    failures.append("bracketed paste did not keep multiline text on one line")
+if text.count("Responses reply.") != 2:
+    failures.append("bracketed paste submitted more than one message")
 if failures:
     print("\n".join(failures))
     print(text[-2000:])

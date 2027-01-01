@@ -1170,6 +1170,27 @@ char *session_expand_command(const char *cwd, const char *text, int include_proj
     return result;
 }
 
+static int uc_name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+char **session_user_command_names(const char *cwd, int include_project, int *count) {
+    int n = 0;
+    UserCommand *cmds = uc_commands(cwd, include_project, &n);
+    char **names = xcalloc((size_t)(n ? n : 1), sizeof(char *));
+    for (int i = 0; i < n; i++) names[i] = xstrdup(cmds[i].name);
+    if (n > 1) qsort(names, (size_t)n, sizeof(char *), uc_name_cmp);
+    uc_free_list(cmds, n);
+    if (count) *count = n;
+    return names;
+}
+
+void session_user_command_names_free(char **names, int count) {
+    if (!names) return;
+    for (int i = 0; i < count; i++) free(names[i]);
+    free(names);
+}
+
 /* ------------------------------------------------------------------ 导出 */
 
 const char *session_strip_context_prefix(const char *text) {

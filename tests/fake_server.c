@@ -384,8 +384,10 @@ static void handle(int fd, const char *req, size_t reqlen) {
     log_request(req, reqlen);
     if (strcmp(method, "GET") == 0) {
         send_json(fd, 200, NULL,
-                  "{\"testprov\":{\"models\":{\"new-catalog-model\":{\"cost\":{\"input\":1.5,"
-                  "\"output\":6,\"cache_read\":0.3},\"limit\":{\"context\":777000}}}}}");
+                  "{\"testprov\":{\"api\":\"http://127.0.0.1/v1\",\"models\":{\"new-catalog-model\":{"
+                  "\"cost\":{\"input\":1.5,\"output\":6,\"cache_read\":0.3},"
+                  "\"limit\":{\"context\":777000,\"output\":8000},"
+                  "\"reasoning_options\":[{\"type\":\"effort\",\"values\":[\"low\",\"high\"]}]}}}}");
         return;
     }
     if (body && strstr(body, "\"max_tokens\":0")) {

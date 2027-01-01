@@ -75,6 +75,9 @@ int agent_run_headless(Agent *a, char **status, char **summary);
 int agent_run_headless_message(Agent *a, const char *task, char **status, char **summary);
 /* 提交一条用户消息并运行到回合结束。status: replied / done / error / cancelled / context_full ... */
 int agent_submit(Agent *a, const char *text, int interactive, char **status, char **summary);
+/* 提交一条用户消息并可附带本地图片路径（交互式文件识别/粘贴路径使用）。 */
+int agent_submit_with_images(Agent *a, const char *text, char **images, int nimages, int interactive,
+                             char **status, char **summary);
 /* 当前回合被中断后的收尾（关闭未完成的工具调用）。 */
 void agent_interrupted(Agent *a);
 /* transcript.json 编辑采纳；when 为 "before the call" / "mid-turn" / "between turns" */

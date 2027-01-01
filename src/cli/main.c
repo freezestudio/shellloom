@@ -1085,16 +1085,22 @@ static void apply_overrides_agent(Agent *a, const Json *ov) {
     int changed = 0;
     const char *m = j_get_str(ov, "model");
     if (m && *m) {
+        int same = a->cfg.model && strcmp(a->cfg.model, m) == 0;
         free(a->cfg.model);
         a->cfg.model = xstrdup(m);
-        long long w = context_window_for_model(m);
-        if (w > 0) a->cfg.context_window = (long)w;
+        if (!same) config_apply_model_switch(&a->cfg, m);
         changed = 1;
     }
     const char *e = j_get_str(ov, "effort");
     if (e && *e) {
+        const char *wanted = strcmp(e, "persistent") == 0 ? "high" : e;
         free(a->cfg.reasoning_effort);
-        a->cfg.reasoning_effort = xstrdup(strcmp(e, "persistent") == 0 ? "high" : e);
+        a->cfg.reasoning_effort = xstrdup(wanted);
+        char *fitted = config_fit_effort(&a->cfg, a->cfg.model, wanted);
+        if (fitted) {
+            free(a->cfg.reasoning_effort);
+            a->cfg.reasoning_effort = fitted;
+        }
         changed = 1;
     }
     if (changed) agent_save_config(a);

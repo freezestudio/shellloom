@@ -231,6 +231,10 @@ int config_save_session(const Config *cfg, const char *session_dir) {
     if (cfg->reasoning_summary) j_obj_set_str(raw, "reasoning_summary", cfg->reasoning_summary);
     else j_obj_set_null(raw, "reasoning_summary");
     if (cfg->service_tier) j_obj_set_str(raw, "service_tier", cfg->service_tier);
+    else j_obj_set_null(raw, "service_tier");
+    if (cfg->image_max_bytes > 0) j_obj_set_num(raw, "image_max_bytes", (double)cfg->image_max_bytes);
+    if (cfg->request_extra) j_obj_set(raw, "request_extra", j_dup(cfg->request_extra));
+    else j_obj_set_null(raw, "request_extra");
     j_obj_set_str(raw, "workdir", cfg->workdir ? cfg->workdir : "/app");
     j_obj_set_str(raw, "send_reasoning", cfg->send_reasoning ? cfg->send_reasoning : "auto");
     j_obj_set_bool(raw, "stream", cfg->stream);
@@ -243,7 +247,9 @@ int config_save_session(const Config *cfg, const char *session_dir) {
     j_obj_set_num(raw, "tool_output_max_chars", (double)cfg->tool_output_max_chars);
     j_obj_set_num(raw, "bash_timeout_s", (double)cfg->bash_timeout_s);
     if (cfg->max_output_tokens) j_obj_set_num(raw, "max_output_tokens", (double)cfg->max_output_tokens);
+    else j_obj_set_null(raw, "max_output_tokens");
     if (cfg->context_window) j_obj_set_num(raw, "context_window", (double)cfg->context_window);
+    else j_obj_set_null(raw, "context_window");
     if (cfg->max_turns) j_obj_set_num(raw, "max_turns", (double)cfg->max_turns);
     else j_obj_set_null(raw, "max_turns");
     char *path = path_join(session_dir, "config.json");
@@ -405,6 +411,272 @@ long long context_window_for_model(const char *model) {
     return 0;
 }
 
+static const char *const EFFORT_ORDER[] = {"none", "low", "medium", "high", "xhigh", "max", NULL};
+
+static int effort_level_index(const char *s) {
+    if (!s) return -1;
+    for (int i = 0; EFFORT_ORDER[i]; i++) if (strcmp(EFFORT_ORDER[i], s) == 0) return i;
+    return -1;
+}
+
+static char *url_hostname_lower(const char *url) {
+    if (!url || !*url) return NULL;
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    const char *e = p;
+    while (*e && *e != '/' && *e != ':' && *e != '?' && *e != '#') e++;
+    if (e == p) return NULL;
+    char *host = xstrndup(p, (size_t)(e - p));
+    for (char *q = host; *q; q++) *q = (char)tolower((unsigned char)*q);
+    return host;
+}
+
+static int host_matches_suffix(const char *host, const char *suffix) {
+    size_t hl = strlen(host), sl = strlen(suffix);
+    if (hl < sl || strcmp(host + hl - sl, suffix) != 0) return 0;
+    return hl == sl || host[hl - sl - 1] == '.';
+}
+
+static int efforts_has_token(const char *csv, const char *tok) {
+    if (!csv || !tok) return 0;
+    const char *p = csv;
+    size_t tl = strlen(tok);
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if ((size_t)(p - start) == tl && strncmp(start, tok, tl) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 从模型的 reasoning_options 推导可用的 effort 级别；NULL=无信息，""=不可调节。 */
+static char *effort_levels_from_options(const Json *opts) {
+    if (!opts || opts->type != J_ARR) return NULL;
+    if (j_len(opts) == 0) return xstrdup("");
+    int known = 0, toggle = 0;
+    int present[6] = {0};
+    for (size_t i = 0; i < j_len(opts); i++) {
+        Json *o = j_arr_get(opts, i);
+        if (!o || o->type != J_OBJ) continue;
+        const char *t = j_get_str(o, "type");
+        if (t && strcmp(t, "effort") == 0) {
+            Json *vals = j_get(o, "values");
+            if (vals && vals->type == J_ARR) {
+                known = 1;
+                for (size_t k = 0; k < j_len(vals); k++) {
+                    Json *v = j_arr_get(vals, k);
+                    if (!v || v->type != J_STR) continue;
+                    int idx = effort_level_index(v->u.str);
+                    if (idx >= 0) present[idx] = 1;
+                }
+            }
+        } else if (t && strcmp(t, "toggle") == 0) {
+            known = 1;
+            toggle = 1;
+        }
+    }
+    if (!known) return NULL;
+    if (toggle) {
+        present[0] = 1;
+        int any_other = 0;
+        for (int i = 1; i < 6; i++) if (present[i]) any_other = 1;
+        if (!any_other) present[3] = 1; /* 只有开关：none + 默认 high */
+    }
+    StrBuf sb;
+    sb_init(&sb);
+    for (int i = 0; EFFORT_ORDER[i]; i++) {
+        if (!present[i]) continue;
+        if (sb.len) sb_addch(&sb, ' ');
+        sb_add(&sb, EFFORT_ORDER[i]);
+    }
+    return sb_detach(&sb);
+}
+
+static void efforts_merge(Json *efforts, const char *service, const char *model, const char *levels) {
+    if (!efforts || !service || !*service || !model || !*model || !levels) return;
+    Json *svc = j_get(efforts, service);
+    if (!svc || svc->type != J_OBJ) {
+        svc = j_obj();
+        j_obj_set(efforts, service, svc);
+    }
+    Json *old = j_get(svc, model);
+    if (old && old->type == J_STR) {
+        StrBuf sb;
+        sb_init(&sb);
+        for (int i = 0; EFFORT_ORDER[i]; i++) {
+            if (efforts_has_token(old->u.str, EFFORT_ORDER[i]) && efforts_has_token(levels, EFFORT_ORDER[i])) {
+                if (sb.len) sb_addch(&sb, ' ');
+                sb_add(&sb, EFFORT_ORDER[i]);
+            }
+        }
+        char *merged = sb_detach(&sb);
+        j_obj_set_str(svc, model, merged);
+        free(merged);
+    } else {
+        j_obj_set_str(svc, model, levels);
+    }
+}
+
+static Json *catalog_efforts(void) {
+    catalog_models();
+    if (!g_catalog_doc || g_catalog_doc->type != J_OBJ) return NULL;
+    Json *e = j_get(g_catalog_doc, "efforts");
+    return (e && e->type == J_OBJ) ? e : NULL;
+}
+
+static const char *const EFFORT_HOST_MAP[][2] = {
+    {"api.openai.com", "openai"},
+    {"chatgpt.com", "openai"},
+    {"api.anthropic.com", "anthropic"},
+    {"generativelanguage.googleapis.com", "google"},
+    {"api.x.ai", "xai"},
+    {"api.groq.com", "groq"},
+    {"api.mistral.ai", "mistral"},
+    {"amazonaws.com", "amazon-bedrock"},
+    {"openai.azure.com", "azure"},
+    {"services.ai.azure.com", "azure-cognitive-services"},
+    {"aiplatform.googleapis.com", "google-vertex"},
+    {NULL, NULL}
+};
+
+static char *efforts_lookup_for(const char *api_base, const char *model) {
+    if (!api_base || !*api_base || !model || !*model) return NULL;
+    Json *table = catalog_efforts();
+    if (!table) return NULL;
+    char *host = url_hostname_lower(api_base);
+    if (!host) return NULL;
+    const char *services[10];
+    int ns = 0;
+    for (int i = 0; EFFORT_HOST_MAP[i][0]; i++) {
+        if (!host_matches_suffix(host, EFFORT_HOST_MAP[i][0])) continue;
+        const char *name = EFFORT_HOST_MAP[i][1];
+        int dup = 0;
+        for (int k = 0; k < ns; k++) if (strcmp(services[k], name) == 0) dup = 1;
+        if (!dup && ns < 9) services[ns++] = name;
+    }
+    int host_dup = 0;
+    for (int k = 0; k < ns; k++) if (strcmp(services[k], host) == 0) host_dup = 1;
+    if (!host_dup && ns < 9) services[ns++] = host;
+
+    const char *at = strchr(model, '@');
+    char *plain = at ? xstrndup(model, (size_t)(at - model)) : xstrdup(model);
+    const char *slash = strrchr(plain, '/');
+    char *at_default = xasprintf("%s@default", plain);
+    const char *variants[4] = {model, plain, slash ? slash + 1 : plain, at_default};
+    char *found = NULL;
+    for (int s = 0; s < ns && !found; s++) {
+        Json *svc = j_get(table, services[s]);
+        if (!svc || svc->type != J_OBJ) continue;
+        for (int v = 0; v < 4; v++) {
+            Json *val = j_get(svc, variants[v]);
+            if (val && val->type == J_STR) {
+                found = xstrdup(val->u.str ? val->u.str : "");
+                break;
+            }
+        }
+    }
+    free(plain);
+    free(at_default);
+    free(host);
+    return found;
+}
+
+char *config_model_efforts(const Config *cfg, const char *model) {
+    const char *m = (model && *model) ? model : (cfg ? cfg->model : NULL);
+    return efforts_lookup_for(cfg ? cfg->api_base : NULL, m);
+}
+
+static char *fit_effort_value(const char *effort, const char *levels) {
+    const char *wanted = effort && *effort ? effort : "high";
+    if (!levels || !*levels) return xstrdup(wanted);
+    if (efforts_has_token(levels, wanted)) return xstrdup(wanted);
+    int at = effort_level_index(wanted);
+    if (at < 0) at = effort_level_index("high");
+    int best = -1, best_dist = 1000;
+    for (int i = 0; EFFORT_ORDER[i]; i++) {
+        const char *lvl = EFFORT_ORDER[i];
+        if (strcmp(lvl, "none") == 0) continue;
+        if (!efforts_has_token(levels, lvl)) continue;
+        int dist = abs(i - at);
+        if (dist < best_dist || (dist == best_dist && i > best)) {
+            best = i;
+            best_dist = dist;
+        }
+    }
+    if (best >= 0) return xstrdup(EFFORT_ORDER[best]);
+    if (efforts_has_token(levels, "none")) return xstrdup("none");
+    return xstrdup(wanted);
+}
+
+static char *fit_effort_for_api(const char *api_base, const char *model, const char *effort) {
+    char *levels = efforts_lookup_for(api_base, model);
+    if (!levels) return xstrdup(effort && *effort ? effort : "high");
+    char *fitted = fit_effort_value(effort, levels);
+    free(levels);
+    return fitted;
+}
+
+char *config_fit_effort(const Config *cfg, const char *model, const char *effort) {
+    const char *m = (model && *model) ? model : (cfg ? cfg->model : NULL);
+    return fit_effort_for_api(cfg ? cfg->api_base : NULL, m, effort);
+}
+
+static void cfg_opt_str(char **dst, const Json *v) {
+    if (!v) return;
+    if (v->type == J_STR) {
+        free(*dst);
+        *dst = xstrdup(v->u.str);
+    } else if (v->type == J_NULL) {
+        free(*dst);
+        *dst = NULL;
+    }
+}
+
+void config_apply_model_switch(Config *cfg, const char *model) {
+    if (!cfg || !model || !*model) return;
+    Json *md = cfg->model_defaults;
+    if (md && md->type == J_OBJ) {
+        Json *v;
+        if ((v = j_get(md, "reasoning_effort"))) cfg_opt_str(&cfg->reasoning_effort, v);
+        if ((v = j_get(md, "context_window"))) cfg->context_window = v->type == J_NUM ? (long)v->u.num : 0;
+        if ((v = j_get(md, "max_output_tokens"))) cfg->max_output_tokens = v->type == J_NUM ? (long)v->u.num : 0;
+        if ((v = j_get(md, "image_max_bytes")) && v->type == J_NUM) cfg->image_max_bytes = (long)v->u.num;
+        if ((v = j_get(md, "request_extra"))) {
+            j_free(cfg->request_extra);
+            cfg->request_extra = v->type == J_NULL ? NULL : j_dup(v);
+        }
+        if ((v = j_get(md, "service_tier"))) cfg_opt_str(&cfg->service_tier, v);
+    }
+    Json *opts = cfg->model_options;
+    Json *ov = (opts && opts->type == J_OBJ) ? j_get(opts, model) : NULL;
+    if (ov && ov->type == J_OBJ) {
+        Json *v;
+        if ((v = j_get(ov, "reasoning_effort"))) cfg_opt_str(&cfg->reasoning_effort, v);
+        if ((v = j_get(ov, "context_window"))) cfg->context_window = v->type == J_NUM ? (long)v->u.num : 0;
+        if ((v = j_get(ov, "max_output_tokens"))) cfg->max_output_tokens = v->type == J_NUM ? (long)v->u.num : 0;
+        if ((v = j_get(ov, "image_max_bytes")) && v->type == J_NUM) cfg->image_max_bytes = (long)v->u.num;
+        if ((v = j_get(ov, "request_extra"))) {
+            j_free(cfg->request_extra);
+            cfg->request_extra = v->type == J_NULL ? NULL : j_dup(v);
+        }
+        if ((v = j_get(ov, "service_tier"))) cfg_opt_str(&cfg->service_tier, v);
+    }
+    if (cfg->context_window <= 0) {
+        long long w = context_window_for_model(model);
+        if (w > 0) cfg->context_window = (long)w;
+    }
+    if (!cfg->reasoning_effort || strcmp(cfg->reasoning_effort, "persistent") == 0) {
+        free(cfg->reasoning_effort);
+        cfg->reasoning_effort = xstrdup("high");
+    }
+    char *fitted = config_fit_effort(cfg, model, cfg->reasoning_effort);
+    if (fitted) {
+        free(cfg->reasoning_effort);
+        cfg->reasoning_effort = fitted;
+    }
+}
+
 int config_models_sync(const char *url, int *count_out, char **err_out) {
     if (count_out) *count_out = 0;
     if (err_out) *err_out = NULL;
@@ -430,6 +702,7 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
         return -1;
     }
     Json *models = j_obj();
+    Json *efforts = j_obj();
     int count = 0;
     for (size_t i = 0; i < root->u.obj.len; i++) {
         const char *prov = root->u.obj.mem[i].key;
@@ -437,6 +710,11 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
         if (!pv || pv->type != J_OBJ) continue;
         Json *pm = j_get(pv, "models");
         if (!pm || pm->type != J_OBJ) continue;
+        char *service = url_hostname_lower(j_get_str(pv, "api"));
+        if (!service || !*service) {
+            free(service);
+            service = xstrdup(prov ? prov : "");
+        }
         for (size_t k = 0; k < pm->u.obj.len; k++) {
             const char *id = pm->u.obj.mem[k].key;
             Json *mv = pm->u.obj.mem[k].val;
@@ -457,6 +735,13 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
             if (limit && limit->type == J_OBJ) {
                 double ctx = j_get_num(limit, "context", 0);
                 if (ctx > 0) j_obj_set_num(entry, "context_window", ctx);
+                double outlim = j_get_num(limit, "output", 0);
+                if (outlim > 0) j_obj_set_num(entry, "max_output_tokens", outlim);
+            }
+            char *levels = effort_levels_from_options(j_get(mv, "reasoning_options"));
+            if (levels) {
+                efforts_merge(efforts, service, id, levels);
+                free(levels);
             }
             if (j_len(entry) == 0) { j_free(entry); continue; }
             Json *old = j_get(models, id);
@@ -471,8 +756,8 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
                 j_obj_set(models, id, entry);
                 count++;
             }
-            (void)prov;
         }
+        free(service);
     }
     j_free(root);
     Json *cache = j_obj();
@@ -481,6 +766,16 @@ int config_models_sync(const char *url, int *count_out, char **err_out) {
     j_obj_set(cache, "models", models);
     char *home = sl_home();
     char *path = path_join(home, "models.json");
+    if (j_len(efforts) == 0) {
+        Json *oldcache = config_read_json(path);
+        Json *oldeff = oldcache ? j_get(oldcache, "efforts") : NULL;
+        if (oldeff && oldeff->type == J_OBJ && j_len(oldeff) > 0) {
+            j_free(efforts);
+            efforts = j_dup(oldeff);
+        }
+        j_free(oldcache);
+    }
+    j_obj_set(cache, "efforts", efforts);
     int wrc = config_write_json(path, cache);
     free(path);
     free(home);
@@ -796,7 +1091,7 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     if (!j_get(cfg, "cache_keepalive_s")) j_obj_set_num(cfg, "cache_keepalive_s", 240);
     if (!j_get(cfg, "max_output_tokens")) j_obj_set_null(cfg, "max_output_tokens");
 
-    /* model_defaults 记录连接层的默认值 */
+    /* model_defaults 记录连接层的默认值（在应用 model_options 之前） */
     Json *md = j_obj();
     const char *md_keys[] = {"reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
                              "request_extra", "service_tier", NULL};
@@ -806,12 +1101,35 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     }
     j_obj_set(cfg, "model_defaults", md);
 
+    /* model_options[model] 覆盖连接默认值（只覆盖非 null 字段） */
+    Json *model_options = j_get(cfg, "model_options");
+    Json *model_ov = (model_options && model_options->type == J_OBJ)
+                         ? j_get(model_options, model ? model : "") : NULL;
+    if (model_ov && model_ov->type == J_OBJ) {
+        const char *ov_keys[] = {"reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
+                                 "request_extra", "service_tier", NULL};
+        for (int i = 0; ov_keys[i]; i++) {
+            Json *v = j_get(model_ov, ov_keys[i]);
+            if (v && v->type != J_NULL) j_obj_set(cfg, ov_keys[i], j_dup(v));
+        }
+    }
+
     /* context_window 未显式配置时按模型表取值 */
     Json *cw = j_get(cfg, "context_window");
     if (!cw || cw->type == J_NULL) {
         long long w = model ? context_window_for_model(model) : 0;
         if (w > 0) j_obj_set_num(cfg, "context_window", (double)w);
         else j_obj_set_null(cfg, "context_window");
+    }
+    const char *eff_final = j_get_str(cfg, "reasoning_effort");
+    if (!eff_final || strcmp(eff_final, "persistent") == 0) {
+        j_obj_set_str(cfg, "reasoning_effort", "high");
+        eff_final = "high";
+    }
+    char *fitted_eff = fit_effort_for_api(j_get_str(cfg, "api_base"), model, eff_final);
+    if (fitted_eff) {
+        j_obj_set_str(cfg, "reasoning_effort", fitted_eff);
+        free(fitted_eff);
     }
     /* api_key_env：显式覆盖 > 网关配置 > 设置里的同名提供方 > 官方地址的默认变量 */
     const char *key_env = j_get_str(overrides, "api_key_env");

@@ -88,6 +88,12 @@ int config_models_sync(const char *url, int *count_out, char **err_out);
 /* 价格与上下文窗口 */
 const PriceEntry *pricing_lookup(const char *model);
 long long context_window_for_model(const char *model);
+/* 模型目录中的可用 effort 级别（空格分隔；"" 表示不可调节；NULL 表示未知）。调用者 free。 */
+char *config_model_efforts(const Config *cfg, const char *model);
+/* 把 effort 拟合到模型目录公布的级别；未知时保持原值。调用者 free。 */
+char *config_fit_effort(const Config *cfg, const char *model, const char *effort);
+/* 切换模型时应用 model_defaults 与 model_options[model]，并拟合 effort。 */
+void config_apply_model_switch(Config *cfg, const char *model);
 
 /* 全局设置 ~/.shellloom/config.json */
 Json *settings_read(void);

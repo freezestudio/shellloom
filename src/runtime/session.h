@@ -49,6 +49,9 @@ void session_skills_free(SessionSkill *skills, int count);
 char *session_expand_command(const char *cwd, const char *text, int include_project);
 /* 仅供消息内联技能展开；无变化返回 NULL。 */
 char *session_expand_inline_skills(const char *cwd, const char *text, int include_project);
+/* 可选用户命令名（不含开头 /，已排序去重），用于交互式补全。 */
+char **session_user_command_names(const char *cwd, int include_project, int *count);
+void session_user_command_names_free(char **names, int count);
 /* 项目说明文件（AGENTS.md / CLAUDE.md），返回路径数组，数量写入 count。 */
 char **session_project_files(const char *cwd, int *count);
 

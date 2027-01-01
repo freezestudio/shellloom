@@ -1097,6 +1097,36 @@ client models
 check_has "$(cat "$CASE/stdout")" "Catalog cache: 1 model(s)" "models listing shows catalog cache"
 stop_server
 
+new_case model_options final_only
+client models --sync --catalog-url "http://127.0.0.1:$PORT/catalog"
+check_eq "$RC" "0" "model options sync exit code"
+cat > "$HOME_DIR/config.json" <<EOF
+{"model":"new-catalog-model","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY",
+ "model_options":{"new-catalog-model":{"context_window":555000,"max_output_tokens":1234,"reasoning_effort":"max"}}}
+EOF
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" -p "options model" > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "model options run exit code"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"context_window": 555000' "model_options overrides catalog context window"
+check_file_has "$SD/config.json" '"max_output_tokens": 1234' "model_options sets max_output_tokens"
+check_file_has "$SD/config.json" '"reasoning_effort": "high"' "effort fits to nearest supported level"
+check_has "$(req_chunk 2 "$REQLOG")" '"reasoning":{"effort":"high"}' "fitted effort sent to provider"
+check_file_has "$HOME_DIR/models.json" '"efforts"' "models sync stores effort metadata"
+check_file_has "$HOME_DIR/models.json" '"new-catalog-model": "low high"' "efforts metadata contains levels"
+stop_server
+
+new_case repl_model_options final_only
+cat > "$HOME_DIR/config.json" <<'EOF'
+{"model_options":{"switched-model":{"context_window":444000,"reasoning_effort":"low"}}}
+EOF
+run_pipe "/model switched-model\n/quit\n" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "repl model options exit code"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"context_window": 444000' "repl /model applies model_options context window"
+check_file_has "$SD/config.json" '"reasoning_effort": "low"' "repl /model applies model_options effort"
+stop_server
+
 new_case check_cmd basic
 client check --provider openai-responses --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY --model fake-model
 check_eq "$RC" "0" "check exit code"
@@ -1241,6 +1271,25 @@ run_resp "/init keep it short"
 REQ="$(req_chunk 4 "$REQLOG")"
 check_has "$REQ" 'write an AGENTS.md at its root' "builtin /init expands to its prompt"
 check_has "$REQ" 'keep it short' "builtin /init keeps arguments"
+stop_server
+
+new_case repl_images final_only
+printf '\211PNG\r\n\032\nfakepngdata' > "$WORK/pic.png"
+printf '\377\330\377fakejpg' > "$WORK/my pic.jpg"
+run_pipe "look at pic.png and \"my pic.jpg\" please\n/quit\n" \
+    --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "image attach exit code"
+check_has "$(cat "$CASE/stderr")" '[image]' "repl reports attached image"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"type": "input_image"' "transcript has image part"
+check_file_has "$SD/transcript.json" '"image_url": "shellloom-image:' "transcript freezes image ref"
+BLOBS="$(ls "$SD/image-blobs" 2>/dev/null | wc -l | tr -d ' ')"
+check_eq "$BLOBS" "2" "two images frozen to image-blobs"
+REQ="$(req_chunk 1 "$REQLOG")"
+check_has "$REQ" 'data:image/png;base64,' "png expanded on the wire"
+check_has "$REQ" 'data:image/jpeg;base64,' "jpeg expanded on the wire"
+check_file_has "$SD/log/journal.jsonl" '"images":2' "journal records attached image count"
+check_file_has "$SD/.state/meta.json" '"images": 2' "meta counts frozen images"
 stop_server
 
 new_case bang final_only

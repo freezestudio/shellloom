@@ -7,9 +7,11 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 typedef struct {
@@ -118,13 +120,239 @@ static void repl_help(void) {
          "  !!command             run a shell command without sharing it\n"
          "  /name [args]          send a user command, skill, /init or /review to the model\n"
          "\n"
-         "Anything else is sent to the model. Press Ctrl-C while a turn runs to interrupt it.");
+         "Tab completes commands; Ctrl-V pastes a clipboard image; Ctrl-C interrupts a running turn.\n"
+         "Anything else is sent to the model.");
 }
 
 static int repl_trusted(Agent *a) {
     Json *v = j_get(a->cfg.raw, "project_instructions");
     if (v && v->type == J_BOOL) return v->u.b;
     return 1;
+}
+
+/* ------------------------------------------------------------------ 交互式图片路径识别与 Tab 补全 */
+
+static int repl_has_image_ext(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    const char *dot = strrchr(base, '.');
+    if (!dot) return 0;
+    return strcasecmp(dot, ".png") == 0 || strcasecmp(dot, ".jpg") == 0 ||
+           strcasecmp(dot, ".jpeg") == 0 || strcasecmp(dot, ".gif") == 0 ||
+           strcasecmp(dot, ".webp") == 0;
+}
+
+static char *repl_resolve_image(const char *cwd, const char *token) {
+    if (!token || !*token) return NULL;
+    size_t tl = strlen(token);
+    while (tl > 0 && strchr(",.;:!?)]}", token[tl - 1])) tl--;
+    char *clean = xstrndup(token, tl);
+    if (!repl_has_image_ext(clean)) { free(clean); return NULL; }
+    char *path = NULL;
+    if (clean[0] == '~' && (clean[1] == '/' || clean[1] == '\0')) {
+        char *home = home_dir();
+        path = clean[1] ? xasprintf("%s%s", home, clean + 1) : xstrdup(home);
+        free(home);
+    } else if (clean[0] == '/') {
+        path = xstrdup(clean);
+    } else {
+        path = path_join(cwd, clean);
+    }
+    free(clean);
+    if (!file_exists(path) || is_dir(path)) { free(path); return NULL; }
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved)) {
+        free(path);
+        return xstrdup(resolved);
+    }
+    return path;
+}
+
+static char **repl_find_images(const char *cwd, const char *text, int *count_out) {
+    char **found = NULL;
+    int n = 0, cap = 0;
+    const char *p = text ? text : "";
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        StrBuf tok;
+        sb_init(&tok);
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q) {
+                if (*p == '\\' && q == '"' && p[1]) p++;
+                sb_addch(&tok, *p++);
+            }
+            if (*p == q) p++;
+        } else {
+            while (*p && !isspace((unsigned char)*p)) {
+                if (*p == '\\' && p[1]) p++;
+                sb_addch(&tok, *p++);
+            }
+        }
+        char *token = sb_detach(&tok);
+        char *path = repl_resolve_image(cwd, token);
+        free(token);
+        if (!path) continue;
+        int dup = 0;
+        for (int i = 0; i < n; i++) if (strcmp(found[i], path) == 0) dup = 1;
+        if (dup) {
+            free(path);
+            continue;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 4;
+            found = xrealloc(found, (size_t)cap * sizeof(char *));
+        }
+        found[n++] = path;
+    }
+    *count_out = n;
+    return found;
+}
+
+static void repl_candidate_add(char ***arr, int *n, int *cap, const char *cand) {
+    if (*n == *cap) {
+        *cap = *cap ? *cap * 2 : 16;
+        *arr = xrealloc(*arr, (size_t)*cap * sizeof(char *));
+    }
+    (*arr)[(*n)++] = xstrdup(cand);
+}
+
+static int repl_is_image_file(const char *path) {
+    size_t len = 0;
+    char *data = read_file(path, &len);
+    if (!data) return 0;
+    int ok = 0;
+    if (len >= 8 && memcmp(data, "\211PNG\r\n\032\n", 8) == 0) ok = 1;
+    else if (len >= 3 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xD8 &&
+             (unsigned char)data[2] == 0xFF) ok = 1;
+    else if (len >= 6 && (memcmp(data, "GIF87a", 6) == 0 || memcmp(data, "GIF89a", 6) == 0)) ok = 1;
+    else if (len >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0) ok = 1;
+    free(data);
+    return ok;
+}
+
+static char *repl_quote_path(const char *path) {
+    if (!strpbrk(path, " \t\"'\\")) return xstrdup(path);
+    StrBuf sb;
+    sb_init(&sb);
+    sb_addch(&sb, '"');
+    for (const char *p = path; *p; p++) {
+        if (*p == '"' || *p == '\\') sb_addch(&sb, '\\');
+        sb_addch(&sb, *p);
+    }
+    sb_addch(&sb, '"');
+    return sb_detach(&sb);
+}
+
+#if !defined(__APPLE__)
+static int repl_capture_to_file(char *const argv[], const char *path) {
+    char *out = NULL;
+    size_t len = 0;
+    int rc = run_capture(argv, NULL, &out, &len);
+    int ok = 0;
+    if (rc == 0 && out && len > 0 && write_file(path, out, len) == 0) ok = 1;
+    free(out);
+    return ok;
+}
+#endif
+
+/* Ctrl-V：尝试从系统剪贴板读取图片并保存到会话 images/，返回要插入输入框的路径。 */
+static char *repl_clipboard_image(void *ud) {
+    Agent *a = ud;
+    char *imgdir = path_join(a->root, "images");
+    mkdir_p(imgdir, 0700);
+    char rnd[9];
+    random_hex(rnd, 4);
+    char *path = xasprintf("%s/clipboard-%s.png", imgdir, rnd);
+    free(imgdir);
+    int ok = 0;
+    {
+        char *argv[] = {"pngpaste", path, NULL};
+        char *out = NULL;
+        size_t olen = 0;
+        int rc = run_capture(argv, NULL, &out, &olen);
+        free(out);
+        if (rc == 0 && file_exists(path) && file_size(path) > 0) ok = 1;
+    }
+#if defined(__APPLE__)
+    if (!ok) {
+        unlink(path);
+        StrBuf esc;
+        sb_init(&esc);
+        for (const char *p = path; *p; p++) {
+            if (*p == '\\' || *p == '"') sb_addch(&esc, '\\');
+            sb_addch(&esc, *p);
+        }
+        char *script = xasprintf("set pngData to the clipboard as «class PNGf»\n"
+                                 "set outFile to open for access POSIX file \"%s\" with write permission\n"
+                                 "write pngData to outFile\n"
+                                 "close access outFile", esc.data ? esc.data : "");
+        sb_free(&esc);
+        char *argv[] = {"osascript", "-e", script, NULL};
+        char *out = NULL;
+        size_t olen = 0;
+        int rc = run_capture(argv, NULL, &out, &olen);
+        free(out);
+        free(script);
+        if (rc == 0 && file_exists(path) && file_size(path) > 0) ok = 1;
+    }
+#else
+    if (!ok) {
+        unlink(path);
+        char *argv1[] = {"wl-paste", "--no-newline", "--type", "image/png", NULL};
+        ok = repl_capture_to_file(argv1, path);
+    }
+    if (!ok) {
+        unlink(path);
+        char *argv2[] = {"xclip", "-selection", "clipboard", "-t", "image/png", "-o", NULL};
+        ok = repl_capture_to_file(argv2, path);
+    }
+#endif
+    if (ok && !repl_is_image_file(path)) ok = 0;
+    if (!ok) {
+        unlink(path);
+        free(path);
+        fputs("\r\nNo image on the clipboard.\r\n", stdout);
+        fflush(stdout);
+        return NULL;
+    }
+    char *quoted = repl_quote_path(path);
+    free(path);
+    return quoted;
+}
+
+static char **repl_completer(const char *line, size_t cursor, void *ud) {
+    Agent *a = ud;
+    if (!line || cursor == 0 || line[0] != '/') return NULL;
+    for (size_t i = 0; i < cursor; i++) if (isspace((unsigned char)line[i])) return NULL;
+    char *prefix = xstrndup(line, cursor);
+    size_t pl = strlen(prefix);
+    char **out = NULL;
+    int n = 0, cap = 0;
+    static const char *builtins[] = {"/help", "/model", "/provider", "/effort", "/context", "/export",
+                                     "/cost", "/status", "/quit", "/exit", NULL};
+    for (int i = 0; builtins[i]; i++) {
+        if (strncasecmp(builtins[i], prefix, pl) == 0) repl_candidate_add(&out, &n, &cap, builtins[i]);
+    }
+    const char *cwd = a && a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+    int trusted = a ? repl_trusted(a) : 0;
+    int ucn = 0;
+    char **uc = session_user_command_names(cwd, trusted, &ucn);
+    for (int i = 0; i < ucn; i++) {
+        char *cand = xasprintf("/%s", uc[i]);
+        if (strncasecmp(cand, prefix, pl) == 0) repl_candidate_add(&out, &n, &cap, cand);
+        free(cand);
+    }
+    session_user_command_names_free(uc, ucn);
+    free(prefix);
+    if (n == 0) {
+        free(out);
+        return NULL;
+    }
+    out = xrealloc(out, (size_t)(n + 1) * sizeof(char *));
+    out[n] = NULL;
+    return out;
 }
 
 static int repl_is_builtin_command(const char *line) {
@@ -214,11 +442,11 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
                    a->cfg.provider ? a->cfg.provider : "", a->cfg.context_window);
         } else {
             char *old = xstrdup(a->cfg.model ? a->cfg.model : "");
+            int same = strcmp(old, rest) == 0;
             free(a->cfg.model);
             a->cfg.model = xstrdup(rest);
-            long long w = context_window_for_model(rest);
-            if (w > 0) a->cfg.context_window = (long)w;
             config_apply_gateway_route(&a->cfg, rest);
+            if (!same) config_apply_model_switch(&a->cfg, rest);
             char *note = xasprintf("[harness] the person switched the model from %s to %s.", old, rest);
             agent_add_note(a, note);
             Json *f = j_obj();
@@ -280,10 +508,11 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
             } else if (!ok) {
                 fprintf(stderr, "Unknown effort %s. Choose none, low, medium, high, xhigh or max.\n", rest);
             } else {
+                char *fitted = config_fit_effort(&a->cfg, a->cfg.model, rest);
                 free(a->cfg.reasoning_effort);
-                a->cfg.reasoning_effort = xstrdup(rest);
+                a->cfg.reasoning_effort = fitted ? fitted : xstrdup(rest);
                 agent_save_config(a);
-                printf("reasoning effort set to %s\n", rest);
+                printf("reasoning effort set to %s\n", a->cfg.reasoning_effort);
             }
         }
     } else if (strcmp(cmd, "/context") == 0) {
@@ -353,6 +582,8 @@ int repl_run(Agent *a, const char *initial_message) {
     a->cb.tool_end = ui_tool_end;
     a->cb.retry = ui_retry;
     a->cb.ud = &ui;
+    le_set_completer(repl_completer, a);
+    le_set_paste_provider(repl_clipboard_image, a);
     repl_banner(a);
     char *pending = initial_message && *initial_message ? xstrdup(initial_message) : NULL;
     int exit_code = 0;
@@ -409,6 +640,15 @@ int repl_run(Agent *a, const char *initial_message) {
         agent_reset_cancel();
         ui.at_line_start = 1;
         ui.text_shown = 0;
+        int nimages = 0;
+        char **images = repl_find_images(cwd, trimmed, &nimages);
+        if (nimages > 8) {
+            fprintf(stderr, "Only 8 images can be attached per message; extra images were ignored.\n");
+            for (int i = 8; i < nimages; i++) free(images[i]);
+            nimages = 8;
+        }
+        for (int i = 0; i < nimages; i++) fprintf(stderr, "[image] %s\n", images[i]);
+        if (nimages > 0) fflush(stderr);
         char *submit_text = NULL;
         if (j_len(a->items) == 0) {
             /* 新交互会话的首条消息与无界面模式一样，先附上环境与项目说明上下文。 */
@@ -421,7 +661,9 @@ int repl_run(Agent *a, const char *initial_message) {
             submit_text = xstrdup(trimmed);
         }
         char *status = NULL, *summary = NULL;
-        agent_submit(a, submit_text, 1, &status, &summary);
+        agent_submit_with_images(a, submit_text, images, nimages, 1, &status, &summary);
+        for (int i = 0; i < nimages; i++) free(images[i]);
+        free(images);
         free(submit_text);
         free(trimmed);
         ui_ensure_nl(&ui);
@@ -439,6 +681,8 @@ int repl_run(Agent *a, const char *initial_message) {
         free(summary);
         ui.at_line_start = 1;
     }
+    le_set_completer(NULL, NULL);
+    le_set_paste_provider(NULL, NULL);
     le_clear_history();
     agent_session_end(a);
     return exit_code;
