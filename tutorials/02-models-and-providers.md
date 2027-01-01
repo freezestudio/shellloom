@@ -60,6 +60,24 @@ shellloom logout deepseek        # 删除已保存的 DeepSeek key；不带参�
 
 预设只是方便起步；服务商更新模型后，用 `--model` 或会话里的 `/model` 换成你账号可用的名称即可。DeepSeek 预设使用官方 Responses API：请求 `POST https://api.deepseek.com/responses`，文档模型为 `deepseek-flash` 与 `deepseek-v4-pro`（注意地址不带 `/v1`）。ShellLoom 会自动省略 DeepSeek 不支持的字段并适配纯文本 reasoning。
 
+### 网关按模型选择协议
+
+若你通过 LiteLLM 这类网关用一个 key 访问多种模型，可在 `~/.shellloom/config.json` 中设置：
+
+```json
+{
+  "gateway": {
+    "api_base": "http://127.0.0.1:4000/v1",
+    "api_key_env": "GATEWAY_API_KEY",
+    "accounts": {"gw-": "team-a"},
+    "model_providers": {"private-*": "openai-chat", "team-writer": "anthropic"}
+  },
+  "model": "gw-claude-opus-5-5"
+}
+```
+
+新建会话与交互式 `/model` 会按模型名选择协议：包含 `claude-` 用 Anthropic（地址去掉末尾 `/v1`），Gemini/DeepSeek/Kimi/Qwen/GLM/MiniMax/Grok/Mistral 等家族用 Chat Completions，其余用 Responses；`model_providers` 支持精确 ID 与以 `*` 结尾的最长前缀规则并优先于默认家族规则。显式 `--provider` 会禁用网关路由。
+
 ## 4. 通过 CLI 选择协议与模型
 
 新建会话时可直接覆盖：

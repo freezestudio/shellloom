@@ -213,6 +213,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 结构化提问 | 交互式会话按 `request_user_input`（默认开启）向模型提供 `request_user_input` 工具：最多 3 个问题、选项或自由文本、空行跳过；`--json`/无界面模式不暴露该工具 |
 | 扩展与策略 | `shell_environment_policy`、用户级 hooks（`on_session_start`/`on_session_end`/`pre_bash`/`post_bash`/`post_turn`）、`progress_updates` 提示词与静默提醒、`--json` `schema: 1` 事件流 |
 | 存储与统计 | 输出文件 >4MB 保留头尾各 2MB；transcript 中间截断并保留完整文件（截断按 UTF-8 字符边界，不产生乱码）；`meta.json` 计数器与上游字段命名一致 |
+| 网关路由 | `gateway` 支持统一 `api_base`/`api_key_env`/`accounts`，按模型名自动选择 Responses/Chat/Anthropic，支持 `model_providers` 精确/最长前缀规则；`/model` 切换时同步切换协议与地址 |
 
 ### 未实现或有意简化
 
@@ -223,7 +224,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | ACP、MCP 客户端 | 未实现 | `acp` / `mcp` 子命令返回未实现提示；不向上下文注入 MCP 服务器说明 |
 | 文件快照、逐轮撤销、worktree | 未实现 | 无快照 git 仓库、无 `/undo`、无 worktree 管理 |
 | 模型目录同步、模型元数据 effort 表 | 未实现 | 只用内置价格/上下文窗口表；`models`、`check`、`stats`、`gc`、`update`、`skills` 未实现 |
-| 网关按模型路由、服务预设的 `{region}` 等占位符 | 未实现 | `gateway` 字段会写入配置但不参与路由；需要显式 `--provider/--api-base/--model` |
+| 多连接 profiles、服务预设的 `{region}` 等占位符 | 未实现 | 单一当前配置；`gateway.model_providers` 按模型路由已实现，但连接 profile UI/切换与区域占位符预设未实现 |
 | Prompt 缓存保活 `cache_keepalive` | 部分 | Anthropic 已发送 `cache_control` 与最近消息断点；长命令期间尚不主动发送 `max_tokens: 0` 刷新缓存；Responses 在非 DeepSeek 兼容模式仍发送 `prompt_cache_key` 与 `session_id` |
 | WebSocket 传输、steer 中途插话 | 未实现 | 仅 HTTP SSE |
 | 交互输入图片（粘贴/拖入/文件名识别） | 未实现 | 可通过编辑 `transcript.json` 插入 `input_image`（本地路径或 data URL）；本地路径会冻结到 `image-blobs/` 并按 `image_max_bytes` 校验，但终端不做自动捕获 |
@@ -253,7 +254,7 @@ src/
   generated/    prompt_text.h default_config_json.h tables.h   内置提示词、默认配置与 _doc、价格/窗口表（生成自上游）
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
-  test_unit.c   104 项单元检查
+  test_unit.c   120 项单元检查
   run_tests.sh  452 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
@@ -272,14 +273,14 @@ tutorials/
 make test
 ```
 
-当前基线：**104 项单元检查全部通过；452 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 451 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；452 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 451 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
 - 项目信任与 `AGENTS.md` 加载、容器式会话目录（含缺失目录/文件快速失败）、非流式 JSON、`--json` `schema: 1` 事件流（会话/模型调用/文本/推理/工具/用量/重试/结果、`error_code`、续跑/分叉、stderr 干净）、UTF-8 安全截断与会话标题、`/model` journal 字段、`login/status/doctor/logout`；
-- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）、Anthropic adaptive thinking/effort 与 cache_control 请求字段；
+- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）、Anthropic adaptive thinking/effort 与 cache_control 请求字段、gateway 模型路由与账号配置；
 - DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、流式/非流式纯文本 reasoning 与 `response.reasoning_text.delta` 往返）、`parallel_tool_calls` 跨协议配置、模型别名价格/上下文窗口查询；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。

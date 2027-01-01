@@ -42,7 +42,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage；错误分类；请求/响应 call trace |
-| 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
+| 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询、gateway 模型到协议/地址/key 的路由 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
 | 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
 | 生成物 | `src/generated/*` | 内置系统提示词、默认配置及 `_doc`、模型价格与上下文窗口表 |

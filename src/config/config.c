@@ -447,19 +447,146 @@ static int base_is_official(const char *provider, const char *api_base) {
     return same;
 }
 
+static int gateway_family_match(const char *slug, const char *family) {
+    size_t fl = strlen(family);
+    for (const char *p = slug; (p = strstr(p, family)) != NULL; p++) {
+        int before = (p == slug) || (p > slug && strchr("-._", p[-1]) != NULL);
+        char after = p[fl];
+        int aft = (after == '\0') || strchr("-._:", after) != NULL || isdigit((unsigned char)after);
+        if (before && aft) return 1;
+    }
+    return 0;
+}
+
+static int gateway_chat_model(const char *slug) {
+    static const char *const families[] = {"deepseek", "kimi", "moonshot", "qwen", "qwq", "glm", "chatglm", "minimax",
+                                           "grok", "gpt-oss", "llama", "gemma", "phi", "mistral", "mixtral",
+                                           "codestral", "devstral", "ministral", "pixtral", NULL};
+    for (int i = 0; families[i]; i++) if (gateway_family_match(slug, families[i])) return 1;
+    return 0;
+}
+
+static int gateway_provider_valid(const char *p) {
+    return p && (strcmp(p, SL_PROVIDER_RESPONSES) == 0 || strcmp(p, SL_PROVIDER_ANTHROPIC) == 0 ||
+                 strcmp(p, SL_PROVIDER_CHAT) == 0);
+}
+
+static const char *gateway_provider_for(const char *model, const Json *gw) {
+    Json *rules = j_get(gw, "model_providers");
+    if (rules && rules->type == J_OBJ) {
+        Json *exact = j_get(rules, model);
+        if (exact && exact->type == J_STR && gateway_provider_valid(exact->u.str)) return exact->u.str;
+        const char *best = NULL;
+        size_t best_len = 0;
+        for (size_t i = 0; i < rules->u.obj.len; i++) {
+            const char *pat = rules->u.obj.mem[i].key;
+            Json *v = rules->u.obj.mem[i].val;
+            if (!pat || !v || v->type != J_STR || !gateway_provider_valid(v->u.str)) continue;
+            size_t pl = strlen(pat);
+            if (pl < 2 || pat[pl - 1] != '*') continue;
+            if (strncmp(model, pat, pl - 1) != 0) continue;
+            if (pl > best_len) { best = v->u.str; best_len = pl; }
+        }
+        if (best) return best;
+    }
+    char *low = str_lower_dup(model ? model : "");
+    int is_anth = strstr(low, "claude-") != NULL;
+    free(low);
+    if (is_anth) return SL_PROVIDER_ANTHROPIC;
+    const char *at = strchr(model ? model : "", '@');
+    size_t n = at ? (size_t)(at - model) : strlen(model ? model : "");
+    char *tmp = xstrndup(model ? model : "", n);
+    char *slash = strrchr(tmp, '/');
+    const char *slug_src = slash ? slash + 1 : tmp;
+    char *slug = str_lower_dup(slug_src);
+    free(tmp);
+    low = str_lower_dup(model ? model : "");
+    int is_gemini = strstr(low, "gemini-") != NULL;
+    free(low);
+    int chat = is_gemini || gateway_chat_model(slug);
+    free(slug);
+    return chat ? SL_PROVIDER_CHAT : SL_PROVIDER_RESPONSES;
+}
+
+Json *config_gateway_route(const char *model, const Json *gw) {
+    if (!gw || gw->type != J_OBJ) return NULL;
+    const char *base = j_get_str(gw, "api_base");
+    if (!base || !*base) return NULL;
+    const char *prov = gateway_provider_for(model ? model : "", gw);
+    size_t bl = strlen(base);
+    char *trimmed = xstrndup(base, bl);
+    while (bl > 0 && trimmed[bl - 1] == '/') trimmed[--bl] = '\0';
+    char *route_base;
+    if (strcmp(prov, SL_PROVIDER_ANTHROPIC) == 0) {
+        const char *ab = j_get_str(gw, "anthropic_api_base");
+        if (ab && *ab) {
+            route_base = xstrdup(ab);
+            size_t al = strlen(route_base);
+            while (al > 0 && route_base[al - 1] == '/') route_base[--al] = '\0';
+        } else if (bl > 3 && strcmp(trimmed + bl - 3, "/v1") == 0) {
+            route_base = xstrndup(trimmed, bl - 3);
+        } else route_base = xstrdup(trimmed);
+    } else route_base = xstrdup(trimmed);
+    free(trimmed);
+    Json *r = j_obj();
+    j_obj_set_str(r, "provider", prov);
+    j_obj_set_str(r, "api_base", route_base);
+    free(route_base);
+    const char *env = j_get_str(gw, "api_key_env");
+    if (env && *env) j_obj_set_str(r, "api_key_env", env);
+    else j_obj_set_null(r, "api_key_env");
+    j_obj_set_str(r, "auth", "api_key");
+    Json *acct = j_get(gw, "accounts");
+    j_obj_set(r, "accounts", acct ? j_dup(acct) : j_null());
+    return r;
+}
+
+int config_apply_gateway_route(Config *cfg, const char *model) {
+    if (!cfg || !cfg->gateway || cfg->gateway->type != J_OBJ) return 0;
+    Json *route = config_gateway_route(model ? model : (cfg->model ? cfg->model : ""), cfg->gateway);
+    if (!route) return 0;
+    const char *prov = j_get_str(route, "provider");
+    const char *base = j_get_str(route, "api_base");
+    const char *env = j_get_str(route, "api_key_env");
+    const char *auth = j_get_str(route, "auth");
+    if (prov) { free(cfg->provider); cfg->provider = xstrdup(prov); }
+    if (base) { free(cfg->api_base); cfg->api_base = xstrdup(base); }
+    free(cfg->api_key_env); cfg->api_key_env = env ? xstrdup(env) : NULL;
+    if (auth) { free(cfg->auth); cfg->auth = xstrdup(auth); }
+    j_free(cfg->accounts);
+    Json *acct = j_get(route, "accounts");
+    cfg->accounts = j_is_null(acct) ? NULL : j_dup(acct);
+    j_free(route);
+    return 1;
+}
+
 Json *config_new_session_json(const char *cwd, int interactive, const Json *settings, const Json *overrides) {
     Json *cfg = j_parse(SL_DEFAULT_CONFIG_JSON, strlen(SL_DEFAULT_CONFIG_JSON), NULL);
     if (!cfg) cfg = j_obj();
     if (!settings || settings->type != J_OBJ) settings = j_obj();
     if (!overrides || overrides->type != J_OBJ) overrides = j_obj();
-    const char *prov = j_get_str(overrides, "provider");
-    if (!prov || !*prov) prov = j_get_str(settings, "provider");
-    if (!prov || !*prov) prov = SL_PROVIDER_RESPONSES;
+    Json *gw = j_get(settings, "gateway");
+    if (!gw || gw->type != J_OBJ || !j_get_str(gw, "api_base") || j_get_str(overrides, "provider")) gw = NULL;
+    Json *gw_route = NULL;
+    const char *prov = NULL;
+    if (gw) {
+        const char *gm = j_get_str(overrides, "model");
+        if (!gm || !*gm) gm = j_get_str(settings, "model");
+        if (!gm || !*gm) gm = provider_default_model(SL_PROVIDER_RESPONSES);
+        gw_route = config_gateway_route(gm, gw);
+        if (gw_route) prov = j_get_str(gw_route, "provider");
+        else gw = NULL;
+    }
+    if (!prov || !*prov) {
+        prov = j_get_str(overrides, "provider");
+        if (!prov || !*prov) prov = j_get_str(settings, "provider");
+        if (!prov || !*prov) prov = SL_PROVIDER_RESPONSES;
+    }
     const char *settings_prov = j_get_str(settings, "provider");
     if (!settings_prov) settings_prov = SL_PROVIDER_RESPONSES;
-    int same_provider = strcmp(settings_prov, prov) == 0 || j_get_str(overrides, "provider") == NULL;
+    int same_provider = gw ? 1 : (strcmp(settings_prov, prov) == 0 || j_get_str(overrides, "provider") == NULL);
     /* 覆盖项里的 provider 明确不同而设置里没有对应地址时，只沿用通用设置 */
-    if (j_get_str(overrides, "provider") && strcmp(settings_prov, prov) != 0) same_provider = 0;
+    if (!gw && j_get_str(overrides, "provider") && strcmp(settings_prov, prov) != 0) same_provider = 0;
 
     for (int i = 0; USER_SETTING_KEYS[i]; i++) {
         const char *k = USER_SETTING_KEYS[i];
@@ -478,6 +605,7 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     else if (same_provider && j_get_str(settings, "reasoning_effort")) j_obj_set_str(cfg, "reasoning_effort", j_get_str(settings, "reasoning_effort"));
     j_obj_set_str(cfg, "provider", prov);
     const char *api_base = j_get_str(overrides, "api_base");
+    if (!api_base && gw_route) api_base = j_get_str(gw_route, "api_base");
     if (!api_base && same_provider) api_base = j_get_str(settings, "api_base");
     if (!api_base || !*api_base) api_base = provider_default_api_base(prov);
     if (api_base && *api_base) j_obj_set_str(cfg, "api_base", api_base);
@@ -487,10 +615,16 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
         j_obj_set_str(cfg, "reasoning_effort", "high");
     }
     j_obj_set_str(cfg, "workdir", cwd);
-    if (!j_get_str(cfg, "auth")) j_obj_set_str(cfg, "auth", "auto");
+    if (gw_route && j_get_str(gw_route, "auth")) j_obj_set_str(cfg, "auth", j_get_str(gw_route, "auth"));
+    else if (!j_get_str(cfg, "auth")) j_obj_set_str(cfg, "auth", "auto");
     j_obj_set_null(cfg, "retry_budget_s");
-    if (settings && j_get(settings, "gateway")) j_obj_set(cfg, "gateway", j_dup(j_get(settings, "gateway")));
-    else j_obj_set_null(cfg, "gateway");
+    if (gw) {
+        j_obj_set(cfg, "gateway", j_dup(gw));
+        Json *racc = j_get(gw_route, "accounts");
+        j_obj_set(cfg, "accounts", racc ? j_dup(racc) : j_null());
+    } else {
+        j_obj_set_null(cfg, "gateway");
+    }
     j_obj_set_str(cfg, "connection_id", "current");
     if (interactive) {
         j_obj_set_null(cfg, "max_turns");
@@ -533,12 +667,14 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
         if (w > 0) j_obj_set_num(cfg, "context_window", (double)w);
         else j_obj_set_null(cfg, "context_window");
     }
-    /* api_key_env：显式覆盖 > 设置里的同名提供方 > 官方地址的默认变量 */
+    /* api_key_env：显式覆盖 > 网关配置 > 设置里的同名提供方 > 官方地址的默认变量 */
     const char *key_env = j_get_str(overrides, "api_key_env");
-    if (!key_env || !*key_env) key_env = same_provider ? j_get_str(settings, "api_key_env") : NULL;
+    if ((!key_env || !*key_env) && gw) key_env = j_get_str(gw, "api_key_env");
+    if (!key_env || !*key_env) key_env = (!gw && same_provider) ? j_get_str(settings, "api_key_env") : NULL;
     const char *base_now = j_get_str(cfg, "api_base");
-    if (!key_env || !*key_env) key_env = base_is_official(prov, base_now) ? provider_default_api_key_env(prov) : NULL;
+    if (!key_env || !*key_env) key_env = (!gw && base_is_official(prov, base_now)) ? provider_default_api_key_env(prov) : NULL;
     if (key_env && *key_env) j_obj_set_str(cfg, "api_key_env", key_env);
     else j_obj_set_null(cfg, "api_key_env");
+    if (gw_route) j_free(gw_route);
     return cfg;
 }

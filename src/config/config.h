@@ -74,6 +74,9 @@ const char *provider_default_model(const char *provider);
 const char *provider_image_part(const char *provider);
 /* 有效密钥环境变量名：配置显式指定；否则仅当 api_base 为官方地址时使用提供方默认变量 */
 const char *config_key_env(const Config *cfg);
+/* 网关：按模型名选择 provider/api_base/api_key_env/accounts，并应用到 Config。 */
+Json *config_gateway_route(const char *model, const Json *gateway);
+int config_apply_gateway_route(Config *cfg, const char *model);
 
 /* 价格与上下文窗口 */
 const PriceEntry *pricing_lookup(const char *model);

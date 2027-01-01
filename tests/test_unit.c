@@ -223,6 +223,53 @@ static void test_config(void) {
     CHECK(j_get_bool(cfg, "parallel_tool_calls", 0) == 1, "parallel_tool_calls defaults to true");
     j_free(cfg);
     j_free(ov5);
+
+    /* 网关路由：按模型名选择协议，保留网关密钥与账号；显式 --provider 禁用网关 */
+    const char *gw_json =
+        "{\"gateway\":{\"api_base\":\"http://127.0.0.1:4000/v1\",\"api_key_env\":\"GATEWAY_API_KEY\","
+        "\"accounts\":{\"gw-\":\"team-a\"},\"model_providers\":{\"private-*\":\"openai-chat\","
+        "\"private-large\":\"openai-responses\",\"team-writer\":\"anthropic\"}},\"model\":\"gw-claude-opus-5-5\"}";
+    Json *gw_settings = j_parse(gw_json, strlen(gw_json), NULL);
+    cfg = config_new_session_json("/tmp/work", 0, gw_settings, ov);
+    CHECK(strcmp(j_get_str(cfg, "provider"), "anthropic") == 0, "gateway claude model routes to anthropic");
+    CHECK(strcmp(j_get_str(cfg, "api_base"), "http://127.0.0.1:4000") == 0, "gateway anthropic base strips /v1");
+    CHECK(strcmp(j_get_str(cfg, "api_key_env"), "GATEWAY_API_KEY") == 0, "gateway key env applied");
+    CHECK(strcmp(j_get_str(cfg, "auth"), "api_key") == 0, "gateway sets auth api_key");
+    CHECK(strcmp(j_get_str(j_get(cfg, "accounts"), "gw-"), "team-a") == 0, "gateway accounts copied");
+    j_free(cfg);
+    Json *gw_ov = j_parse("{\"model\":\"gw-kimi-k3.1-pro\"}", strlen("{\"model\":\"gw-kimi-k3.1-pro\"}"), NULL);
+    cfg = config_new_session_json("/tmp/work", 0, gw_settings, gw_ov);
+    CHECK(strcmp(j_get_str(cfg, "provider"), "openai-chat") == 0, "gateway kimi family routes to chat");
+    CHECK(strcmp(j_get_str(cfg, "api_base"), "http://127.0.0.1:4000/v1") == 0, "gateway chat keeps /v1");
+    j_free(cfg);
+    j_free(gw_ov);
+    Json *gw_override = j_parse("{\"provider\":\"openai-responses\"}", strlen("{\"provider\":\"openai-responses\"}"), NULL);
+    cfg = config_new_session_json("/tmp/work", 0, gw_settings, gw_override);
+    CHECK(j_is_null(j_get(cfg, "gateway")), "explicit provider override disables gateway");
+    CHECK(strcmp(j_get_str(cfg, "api_base"), "https://api.openai.com/v1") == 0, "provider override uses its own base");
+    j_free(cfg);
+    j_free(gw_override);
+    Json *gateway = j_get(gw_settings, "gateway");
+    Json *route = config_gateway_route("private-large", gateway);
+    CHECK(route && strcmp(j_get_str(route, "provider"), "openai-responses") == 0, "exact model_providers rule wins");
+    j_free(route);
+    route = config_gateway_route("private-small", gateway);
+    CHECK(route && strcmp(j_get_str(route, "provider"), "openai-chat") == 0, "prefix model_providers rule matches");
+    j_free(route);
+    route = config_gateway_route("team-writer", gateway);
+    CHECK(route && strcmp(j_get_str(route, "provider"), "anthropic") == 0, "exact anthropic model_providers rule");
+    j_free(route);
+    route = config_gateway_route("unknown-model", gateway);
+    CHECK(route && strcmp(j_get_str(route, "provider"), "openai-responses") == 0, "gateway unknown model defaults to responses");
+    j_free(route);
+    Config gwcfg;
+    config_init_defaults(&gwcfg);
+    gwcfg.gateway = j_dup(gateway);
+    CHECK(config_apply_gateway_route(&gwcfg, "gw-kimi-k3") == 1, "apply gateway route succeeds");
+    CHECK(strcmp(gwcfg.provider, "openai-chat") == 0, "apply gateway route updates provider");
+    CHECK(gwcfg.accounts && strcmp(j_get_str(gwcfg.accounts, "gw-"), "team-a") == 0, "apply gateway route updates accounts");
+    config_free(&gwcfg);
+    j_free(gw_settings);
     j_free(empty);
     j_free(ov);
     j_free(settings);

@@ -142,6 +142,7 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
             a->cfg.model = xstrdup(rest);
             long long w = context_window_for_model(rest);
             if (w > 0) a->cfg.context_window = (long)w;
+            config_apply_gateway_route(&a->cfg, rest);
             char *note = xasprintf("[harness] the person switched the model from %s to %s.", old, rest);
             agent_add_note(a, note);
             Json *f = j_obj();

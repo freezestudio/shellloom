@@ -37,7 +37,7 @@ make clean         # 删除 build/、二进制与测试产物
 `make test` 先运行单元测试，再运行端到端测试（使用假模型服务）：
 
 ```text
-104 checks, 0 failures
+120 checks, 0 failures
 
 passed: 452, failed: 0
 ```
