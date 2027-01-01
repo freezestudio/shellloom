@@ -7,11 +7,161 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+/* ------------------------------------------------------------------ Call trace（放在会话目录之外） */
+
+static double trace_round_n(double v, double scale) { return round(v * scale) / scale; }
+
+static char *g_trace_cache_dir = NULL;
+static long g_trace_cache_n = 0;
+
+char *provider_trace_dir(const char *session_dir) {
+    char *parent = path_dirname(session_dir);
+    char *parent_name = path_dirname(parent);
+    const char *pb = path_basename(parent);
+    char *out = NULL;
+    if (pb && strcmp(pb, "sessions") == 0) {
+        char *trace_root = path_join(parent_name, "trace");
+        out = path_join(trace_root, path_basename(session_dir));
+        free(trace_root);
+    } else {
+        char *n = xasprintf(".%s.trace", path_basename(session_dir));
+        out = path_join(parent, n);
+        free(n);
+    }
+    free(parent);
+    free(parent_name);
+    return out;
+}
+
+static long trace_last_n(const char *dir) {
+    char *path = path_join(dir, "requests.jsonl");
+    size_t len = 0;
+    char *raw = read_file(path, &len);
+    free(path);
+    long last = 0;
+    if (raw) {
+        char *save = NULL;
+        for (char *line = strtok_r(raw, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+            Json *rec = j_parse(line, strlen(line), NULL);
+            if (rec && rec->type == J_OBJ) {
+                long n = (long)j_get_num(rec, "n", 0);
+                if (n > last) last = n;
+            }
+            j_free(rec);
+        }
+        free(raw);
+    }
+    return last;
+}
+
+static void trace_append_record(const char *dir, Json *rec) {
+    mkdir_p(dir, 0700);
+    char *path = path_join(dir, "requests.jsonl");
+    char *line = j_stringify_compact(rec);
+    j_free(rec);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fputs(line, f);
+        fputc('\n', f);
+        fclose(f);
+    }
+    free(line);
+    free(path);
+}
+
+static int trace_begin_request(const Config *cfg, const char *url, const char *payload) {
+    if (!cfg || !cfg->trace_dir || !*cfg->trace_dir) return 0;
+    if (!g_trace_cache_dir || strcmp(g_trace_cache_dir, cfg->trace_dir) != 0) {
+        free(g_trace_cache_dir);
+        g_trace_cache_dir = xstrdup(cfg->trace_dir);
+        g_trace_cache_n = trace_last_n(cfg->trace_dir);
+    }
+    mkdir_p(cfg->trace_dir, 0700);
+    long n = ++g_trace_cache_n;
+    char *rel = xasprintf("req-%04ld.json", n);
+    char *full = path_join(cfg->trace_dir, rel);
+    write_file_atomic(full, payload ? payload : "", payload ? strlen(payload) : 0, 0600);
+    free(full);
+    char sha[65];
+    sha256_hex(payload ? payload : "", payload ? strlen(payload) : 0, sha);
+    Json *rec = j_obj();
+    j_obj_set_num(rec, "n", (double)n);
+    j_obj_set_str(rec, "kind", "request");
+    j_obj_set_num(rec, "ts", trace_round_n(now_ts(), 1000.0));
+    j_obj_set_num(rec, "turn", (double)cfg->trace_turn);
+    j_obj_set_str(rec, "provider", cfg->provider ? cfg->provider : "");
+    j_obj_set_str(rec, "model", cfg->model ? cfg->model : "");
+    j_obj_set_str(rec, "url", url ? url : "");
+    j_obj_set_num(rec, "bytes", payload ? (double)strlen(payload) : 0);
+    j_obj_set_str(rec, "sha", sha);
+    j_obj_set_str(rec, "file", rel);
+    free(rel);
+    trace_append_record(cfg->trace_dir, rec);
+    return (int)n;
+}
+
+static void trace_end_response(const Config *cfg, int n, int rc, const HttpResult *hr, double latency) {
+    if (!cfg || n <= 0 || !cfg->trace_dir) return;
+    mkdir_p(cfg->trace_dir, 0700);
+    const char *body = "";
+    size_t blen = 0;
+    if (hr && hr->body) {
+        body = hr->body;
+        blen = hr->body_len;
+    } else if (hr && rc != 0 && hr->error[0]) {
+        body = hr->error;
+        blen = strlen(body);
+    }
+    char *rel = xasprintf("resp-%04ld.txt", (long)n);
+    char *full = path_join(cfg->trace_dir, rel);
+    write_file_atomic(full, body, blen, 0600);
+    free(full);
+    char sha[65];
+    sha256_hex(body, blen, sha);
+    Json *rec = j_obj();
+    j_obj_set_num(rec, "n", (double)n);
+    j_obj_set_str(rec, "kind", "response");
+    j_obj_set_num(rec, "ts", trace_round_n(now_ts(), 1000.0));
+    j_obj_set_bool(rec, "ok", rc == 0 && hr && hr->status >= 200 && hr->status < 300);
+    if (hr) j_obj_set_num(rec, "status", (double)hr->status);
+    j_obj_set_num(rec, "latency_s", trace_round_n(latency, 1000.0));
+    j_obj_set_num(rec, "bytes", (double)blen);
+    j_obj_set_str(rec, "sha", sha);
+    j_obj_set_str(rec, "file", rel);
+    if (hr && rc != 0 && hr->error[0]) j_obj_set_str(rec, "error", hr->error);
+    free(rel);
+    trace_append_record(cfg->trace_dir, rec);
+}
+
+static int trace_http_post(const Config *cfg, const char *url, const char *const *headers, const char *payload,
+                           const char *ua, long idle, HttpChunkFn fn, void *ud, HttpResult *hr) {
+    int n = trace_begin_request(cfg, url, payload);
+    double t0 = mono_now();
+    int rc = http_post(url, headers, payload, strlen(payload), ua, idle, fn, ud, hr);
+    trace_end_response(cfg, n, rc, hr, mono_now() - t0);
+    return rc;
+}
+
+void provider_trace_edit(const Config *cfg, const Json *fields) {
+    if (!cfg || !cfg->trace_dir || !*cfg->trace_dir) return;
+    mkdir_p(cfg->trace_dir, 0700);
+    Json *rec = j_obj();
+    j_obj_set_str(rec, "kind", "edit");
+    j_obj_set_num(rec, "ts", trace_round_n(now_ts(), 1000.0));
+    if (fields && fields->type == J_OBJ) {
+        for (size_t i = 0; i < fields->u.obj.len; i++) {
+            j_obj_set(rec, fields->u.obj.mem[i].key, j_dup(fields->u.obj.mem[i].val));
+        }
+    }
+    trace_append_record(cfg->trace_dir, rec);
+}
 
 /* ------------------------------------------------------------------ 小工具 */
 
@@ -1033,8 +1183,8 @@ static int responses_send(const Config *cfg, const char *prompt, const Json *ite
     int streaming = cfg->stream ? 1 : 0;
     if (streaming) sse_init(&st.sse);
     long idle = cfg->stream_idle_timeout_ms > 0 ? (cfg->stream_idle_timeout_ms + 999) / 1000 : 300;
-    int rc = http_post(url, headers, payload, strlen(payload), SL_NAME "/" SL_VERSION, idle,
-                       streaming ? responses_stream_chunk : NULL, streaming ? &st : NULL, &hr);
+    int rc = trace_http_post(cfg, url, headers, payload, SL_NAME "/" SL_VERSION, idle,
+                             streaming ? responses_stream_chunk : NULL, streaming ? &st : NULL, &hr);
     out->latency_s = mono_now() - t0;
     int ret = -1;
     if (rc != 0) {
@@ -1893,8 +2043,8 @@ static int chat_send(const Config *cfg, const char *prompt, const Json *items, c
         sb_init(&st.reasoning);
         if (streaming) sse_init(&st.sse);
         long idle = cfg->stream_idle_timeout_ms > 0 ? (cfg->stream_idle_timeout_ms + 999) / 1000 : 300;
-        int rc = http_post(url, headers, payload, strlen(payload), SL_NAME "/" SL_VERSION, idle,
-                           streaming ? chat_stream_chunk : NULL, streaming ? &st : NULL, &hr);
+        int rc = trace_http_post(cfg, url, headers, payload, SL_NAME "/" SL_VERSION, idle,
+                                 streaming ? chat_stream_chunk : NULL, streaming ? &st : NULL, &hr);
         out->latency_s = mono_now() - t0;
         int retry_without_so = 0;
         if (rc != 0) {
@@ -2658,8 +2808,8 @@ static int anth_send(const Config *cfg, const char *prompt, const Json *items, c
     st.delta_ud = delta_ud;
     if (streaming) sse_init(&st.sse);
     long idle = cfg->stream_idle_timeout_ms > 0 ? (cfg->stream_idle_timeout_ms + 999) / 1000 : 300;
-    int rc = http_post(url, headers, payload, strlen(payload), SL_NAME "/" SL_VERSION, idle,
-                       streaming ? anth_stream_chunk : NULL, streaming ? &st : NULL, &hr);
+    int rc = trace_http_post(cfg, url, headers, payload, SL_NAME "/" SL_VERSION, idle,
+                             streaming ? anth_stream_chunk : NULL, streaming ? &st : NULL, &hr);
     out->latency_s = mono_now() - t0;
     int ret = -1;
     if (rc != 0) {

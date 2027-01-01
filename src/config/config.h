@@ -51,6 +51,8 @@ typedef struct {
     Json *model_defaults;
     Json *model_options;
     Json *raw;                   /* 完整会话 config.json 对象 */
+    char *trace_dir;             /* 运行时：该会话的 call trace 目录，不写入 config.json */
+    long trace_turn;             /* 运行时：当前回合号，供 trace 记录 */
 } Config;
 
 /* 运行时默认值（容器模式） */

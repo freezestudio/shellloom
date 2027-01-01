@@ -6,8 +6,10 @@
 #include "events.h"
 #include "http.h"
 #include "lineedit.h"
+#include "provider.h"
 #include "repl.h"
 #include "session.h"
+#include "sha256.h"
 #include "util.h"
 
 #include <curl/curl.h>
@@ -94,6 +96,8 @@ static void print_help(FILE *f) {
         "  sessions export ID [--html] [-o FILE]   export a session\n"
         "  sessions delete ID            move a session to the trash under ~/.shellloom\n"
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
+        "  trace [ID] [--request N] [-o FILE]      show or dump recorded model requests\n"
+        "  trace [ID] --verify                    verify stored request bodies against hashes\n"
         "  doctor                        offline environment self-check\n"
         "  version                       show version\n"
         "\n"
@@ -446,6 +450,160 @@ static int cmd_unavailable(const char *what) {
     return 1;
 }
 
+
+static char *trace_pretty_json(const char *raw) {
+    Json *j = j_parse(raw, strlen(raw), NULL);
+    if (!j) return xstrdup(raw);
+    char *out = j_stringify(j, 1, NULL);
+    j_free(j);
+    if (!out) return xstrdup(raw);
+    size_t l = strlen(out);
+    char *with_nl = xmalloc(l + 2);
+    memcpy(with_nl, out, l);
+    with_nl[l] = '\n';
+    with_nl[l + 1] = '\0';
+    free(out);
+    return with_nl;
+}
+
+static int cmd_trace(int argc, char **argv) {
+    const char *id = NULL, *outfile = NULL;
+    long req_num = -1;
+    int verify = 0;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--verify") == 0) verify = 1;
+        else if (strcmp(argv[i], "--request") == 0 && i + 1 < argc) req_num = atol(argv[++i]);
+        else if (starts_with(argv[i], "--request=")) req_num = atol(argv[i] + 10);
+        else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) outfile = argv[++i];
+        else if (argv[i][0] == '-') { fprintf(stderr, "trace: unknown option %s\n", argv[i]); return 1; }
+        else if (!id) id = argv[i];
+        else { fprintf(stderr, "trace: unexpected argument %s\n", argv[i]); return 1; }
+    }
+    char *dir = NULL;
+    if (id) {
+        int matches = 0;
+        dir = session_resolve(id, &matches);
+        if (!dir) {
+            fprintf(stderr, "No single session matches %s (see `shellloom sessions --all`).\n", id);
+            return 1;
+        }
+    } else {
+        char cwdbuf[PATH_MAX];
+        const char *cwd = getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
+        dir = session_for_cwd(cwd, 0);
+        if (!dir) {
+            fprintf(stderr, "No session here yet (pass a session ID).\n");
+            return 1;
+        }
+    }
+    char *tdir = provider_trace_dir(dir);
+    char *rpath = path_join(tdir, "requests.jsonl");
+    size_t raw_len = 0;
+    char *raw = read_file(rpath, &raw_len);
+    free(rpath);
+    if (!raw) {
+        fprintf(stderr, "%s has no call trace.\n", path_basename(dir));
+        free(tdir); free(dir);
+        return 1;
+    }
+    Json **recs = NULL;
+    size_t nrecs = 0, cap = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(raw, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        Json *rec = j_parse(line, strlen(line), NULL);
+        if (!rec || rec->type != J_OBJ) { j_free(rec); continue; }
+        if (nrecs == cap) { cap = cap ? cap * 2 : 32; recs = xrealloc(recs, cap * sizeof(Json *)); }
+        recs[nrecs++] = rec;
+    }
+    long nreq = 0, nedit = 0, nfailed = 0;
+    double trace_bytes = 0;
+    for (size_t i = 0; i < nrecs; i++) {
+        const char *kind = j_get_str(recs[i], "kind");
+        trace_bytes += j_get_num(recs[i], "bytes", 0);
+        if (kind && strcmp(kind, "request") == 0) nreq++;
+        else if (kind && strcmp(kind, "edit") == 0) nedit++;
+        else if (kind && strcmp(kind, "response") == 0 && !j_get_bool(recs[i], "ok", 1)) nfailed++;
+    }
+    int rc = 0;
+    if (req_num >= 0) {
+        Json *wanted = NULL;
+        for (size_t i = 0; i < nrecs; i++) {
+            if (strcmp(j_get_str(recs[i], "kind") ? j_get_str(recs[i], "kind") : "", "request") == 0 &&
+                (long)j_get_num(recs[i], "n", 0) == req_num) { wanted = recs[i]; break; }
+        }
+        if (!wanted) {
+            fprintf(stderr, "No request %ld; this session has 1 to %ld.\n", req_num, nreq);
+            rc = 1;
+        } else {
+            const char *rel = j_get_str(wanted, "file");
+            char *fp = path_join(tdir, rel ? rel : "");
+            char *body = read_file(fp, NULL);
+            free(fp);
+            if (!body) {
+                fprintf(stderr, "Request %ld body is missing.\n", req_num);
+                rc = 1;
+            } else {
+                char *pretty = trace_pretty_json(body);
+                char sha[65];
+                sha256_hex(body, strlen(body), sha);
+                const char *want_sha = j_get_str(wanted, "sha");
+                int matches = want_sha && strcmp(sha, want_sha) == 0;
+                if (outfile) {
+                    if (write_file(outfile, pretty, strlen(pretty)) != 0) {
+                        fprintf(stderr, "Could not write %s\n", outfile);
+                        rc = 1;
+                    } else printf("Request %ld written to %s%s\n", req_num, outfile,
+                                  matches ? "" : " (it does NOT match the recorded hash)");
+                } else fputs(pretty, stdout);
+                free(pretty);
+                free(body);
+            }
+        }
+    } else if (verify) {
+        long good = 0, bad = 0;
+        for (size_t i = 0; i < nrecs; i++) {
+            if (strcmp(j_get_str(recs[i], "kind") ? j_get_str(recs[i], "kind") : "", "request") != 0) continue;
+            const char *rel = j_get_str(recs[i], "file");
+            char *fp = path_join(tdir, rel ? rel : "");
+            char *body = read_file(fp, NULL);
+            free(fp);
+            char sha[65];
+            sha256_hex(body ? body : "", body ? strlen(body) : 0, sha);
+            const char *want = j_get_str(recs[i], "sha");
+            if (body && want && strcmp(sha, want) == 0) good++;
+            else bad++;
+            free(body);
+        }
+        printf("%ld of %ld requests match recorded hash%s", good, nreq, bad ? "; some do not.\n" : ".\n");
+        rc = bad ? 1 : 0;
+    } else {
+        printf("%s · %ld requests (%ld failed) · %ld context edits · trace %.2f MB\n",
+               path_basename(dir), nreq, nfailed, nedit, trace_bytes / 1000000.0);
+        printf("   #  turn    bytes  outcome\n");
+        for (size_t i = 0; i < nrecs; i++) {
+            if (strcmp(j_get_str(recs[i], "kind") ? j_get_str(recs[i], "kind") : "", "request") != 0) continue;
+            long n = (long)j_get_num(recs[i], "n", 0);
+            Json *resp = NULL;
+            for (size_t k = 0; k < nrecs; k++) {
+                if (strcmp(j_get_str(recs[k], "kind") ? j_get_str(recs[k], "kind") : "", "response") == 0 &&
+                    (long)j_get_num(recs[k], "n", 0) == n) { resp = recs[k]; break; }
+            }
+            printf("%4ld  %4ld  %7.0f  ", n, (long)j_get_num(recs[i], "turn", 0), j_get_num(recs[i], "bytes", 0));
+            if (!resp) printf("no outcome (cut short)\n");
+            else if (j_get_bool(resp, "ok", 0)) printf("ok · HTTP %.0f\n", j_get_num(resp, "status", 0));
+            else printf("failed: HTTP %.0f%s\n", j_get_num(resp, "status", 0),
+                        j_get_str(resp, "error") ? j_get_str(resp, "error") : "");
+        }
+        printf("shellloom trace ID --request N prints a request as sent; --verify checks stored bodies.\n");
+    }
+    for (size_t i = 0; i < nrecs; i++) j_free(recs[i]);
+    free(recs);
+    free(raw);
+    free(tdir);
+    free(dir);
+    return rc;
+}
+
 /* ------------------------------------------------------------------ 运行辅助 */
 
 static int ask_trust(const char *cwd) {
@@ -636,6 +794,7 @@ int main(int argc, char **argv) {
             return rc;
         }
         if (strcmp(cmd, "doctor") == 0) return cmd_doctor();
+        if (strcmp(cmd, "trace") == 0) return cmd_trace(argc - 2, argv + 2);
         if (strcmp(cmd, "web") == 0 || strcmp(cmd, "check") == 0 || strcmp(cmd, "models") == 0 ||
             strcmp(cmd, "mcp") == 0 || strcmp(cmd, "acp") == 0 || strcmp(cmd, "skills") == 0 ||
             strcmp(cmd, "gc") == 0 || strcmp(cmd, "stats") == 0 || strcmp(cmd, "update") == 0) {

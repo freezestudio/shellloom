@@ -367,6 +367,8 @@ static int load_state(Agent *a) {
 
 static void load_config(Agent *a) {
     config_load(&a->cfg, a->root, &a->notes);
+    free(a->cfg.trace_dir);
+    a->cfg.trace_dir = provider_trace_dir(a->root);
 }
 
 int agent_start(Agent *a) {
@@ -621,6 +623,7 @@ void agent_load_transcript_if_edited(Agent *a, const char *when) {
     if (t0 > 0) j_obj_set_num(f, "tokens_before", (double)t0);
     if (t1 >= 0) j_obj_set_num(f, "tokens_after_est", (double)t1);
     if (a->cb.context_edit) a->cb.context_edit(f, a->cb.ud);
+    provider_trace_edit(&a->cfg, f);
     agent_journal(a, "transcript_edit", f);
     j_free(old_items);
     j_free(tail);
@@ -1717,6 +1720,7 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
         http_set_cancel_check(cancel_check);
         a->got_text_delta = 0;
         Json *wire_items = expand_image_refs(a, a->items);
+        a->cfg.trace_turn = meta_long(a->meta, "turn");
         int rc = provider_send(&a->cfg, a->prompt, wire_items, tools, session_id, token, on_delta_cb, a, reply, &err);
         j_free(wire_items);
         if (rc == 0) {

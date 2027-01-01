@@ -572,6 +572,34 @@ check_file_has "$CASE/sess/transcript.json" '[harness] image not sent: image is 
 check_not_has "$(req_chunk 1 "$REQLOG")" 'data:image/png' "oversize image not sent"
 stop_server
 
+# ------------------------------------------------------------------ 15i. call trace 与 trace 子命令
+new_case trace_cmd basic
+run_resp "Create proof.txt"
+check_eq "$RC" "0" "trace setup exit code"
+SID="$(basename "$(sd)")"
+client trace
+check_eq "$RC" "0" "trace summary exit code"
+TRACEOUT="$(cat "$CASE/stdout")"
+check_has "$TRACEOUT" "$SID · 2 requests (0 failed) · 0 context edits" "trace summary counts"
+check_has "$TRACEOUT" "ok · HTTP 200" "trace summary outcome"
+check_exists "$HOME_DIR/trace/$SID/requests.jsonl" "trace requests log exists"
+check_exists "$HOME_DIR/trace/$SID/req-0001.json" "trace request body exists"
+client trace --request 1
+check_eq "$RC" "0" "trace request exit code"
+check_has "$(cat "$CASE/stdout")" '"model": "fake-model"' "trace request prints request JSON"
+check_has "$(cat "$CASE/stdout")" '"input"' "trace request includes input"
+client trace --verify
+check_eq "$RC" "0" "trace verify exit code"
+check_has "$(cat "$CASE/stdout")" "2 of 2 requests match recorded hash" "trace verify succeeds"
+printf 'x' >> "$HOME_DIR/trace/$SID/req-0001.json"
+client trace --verify
+check_eq "$RC" "1" "trace verify mismatch exit code"
+check_has "$(cat "$CASE/stdout")" "1 of 2 requests match recorded hash" "trace verify detects mismatch"
+client trace --request 99
+check_eq "$RC" "1" "trace missing request exit code"
+check_has "$(cat "$CASE/stderr")" "No request 99" "trace missing request message"
+stop_server
+
 # ------------------------------------------------------------------ 16. 采纳手工编辑的 transcript
 new_case edit basic
 run_resp "first task"

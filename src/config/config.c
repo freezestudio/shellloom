@@ -59,6 +59,7 @@ void config_free(Config *cfg) {
     j_free(cfg->pricing_per_token); j_free(cfg->request_extra); j_free(cfg->accounts);
     j_free(cfg->compaction); j_free(cfg->shell_environment_policy); j_free(cfg->gateway);
     j_free(cfg->model_defaults); j_free(cfg->model_options);
+    free(cfg->trace_dir);
     j_free(cfg->raw);
     memset(cfg, 0, sizeof(*cfg));
 }

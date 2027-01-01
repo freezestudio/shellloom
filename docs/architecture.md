@@ -41,7 +41,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
-| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类 |
+| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类；请求/响应 call trace |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
 | 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
@@ -110,7 +110,7 @@ main()
 3. 会话自己的 `config.json`（交互里 `/model`、`/provider`、`/effort` 会写回）；
 4. 命令行覆盖项（新建会话时写入；续跑已有会话时只有 `--model`/`--effort` 立即生效并保存，`--provider`/`--api-base`/`--api-key-env` 不覆盖已有会话配置，沿用 `config.json` 中的值）。
 
-会话状态在 `.state/meta.json`（回合数、token、费用、transcript 哈希、状态），运行过程在 `log/journal.jsonl` 与 `log/harness.log`。
+会话状态在 `.state/meta.json`（回合数、token、费用、transcript 哈希、状态），运行过程在 `log/journal.jsonl` 与 `log/harness.log`。请求/响应原文与哈希记录在会话目录之外的 `~/.shellloom/trace/<session-id>/`（`requests.jsonl`、`req-NNNN.json`、`resp-NNNN.txt`），上下文编辑也会写入同目录的 `requests.jsonl`；`shellloom trace` 读取这些文件，模型不会把它们当作上下文。
 
 ## 9. 扩展点
 
