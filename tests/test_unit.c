@@ -286,7 +286,7 @@ static void test_provider_helpers(void) {
     j_free(ids);
     j_free(items);
 
-    Json *tools = provider_tools_spec("alice", 1);
+    Json *tools = provider_tools_spec("alice", 1, 0);
     Json *tool = j_arr_get(tools, 0);
     const char *desc = j_get_str(tool, "description");
     CHECK(desc && strstr(desc, "as alice") != NULL, "tool description names the account");
@@ -294,8 +294,13 @@ static void test_provider_helpers(void) {
     CHECK(j_len(req) == 2 && j_arr_get(req, 1)->type == J_STR && strcmp(j_arr_get(req, 1)->u.str, "description") == 0, "interactive tool requires description");
     CHECK(strcmp(j_arr_get(req, 0)->u.str, "command") == 0, "tool requires command");
     j_free(tools);
-    tools = provider_tools_spec("root", 0);
+    tools = provider_tools_spec("root", 0, 1);
     CHECK(j_len(j_get(j_get(j_arr_get(tools, 0), "parameters"), "required")) == 1, "non-interactive tool requires only command");
+    CHECK(j_len(tools) == 1, "non-interactive tools exclude request_user_input");
+    j_free(tools);
+    tools = provider_tools_spec("alice", 1, 1);
+    CHECK(j_len(tools) == 2 && strcmp(j_get_str(j_arr_get(tools, 1), "name"), "request_user_input") == 0,
+          "interactive question tool added when enabled");
     j_free(tools);
 
     Json *with_reasoning = j_parse("[{\"type\":\"reasoning\",\"encrypted_content\":\"x\"},{\"type\":\"message\",\"role\":\"assistant\",\"reasoning_content\":\"r\",\"content\":[{\"type\":\"output_text\",\"text\":\"t\"}]}]", strlen("[{\"type\":\"reasoning\",\"encrypted_content\":\"x\"},{\"type\":\"message\",\"role\":\"assistant\",\"reasoning_content\":\"r\",\"content\":[{\"type\":\"output_text\",\"text\":\"t\"}]}]"), NULL);

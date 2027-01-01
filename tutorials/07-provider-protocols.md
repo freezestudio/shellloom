@@ -44,7 +44,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 
 ## 3. OpenAI Responses（`openai-responses`）
 
-请求：`POST {api_base}/responses`，头包含 `Authorization: Bearer <token>`；开启 `prompt_cache_key` 时还会带 `session_id: <uuid>` 头（DeepSeek 兼容模式不发这个头）。
+请求：`POST {api_base}/responses`，头包含 `Authorization: Bearer <token>`；开启 `prompt_cache_key` 时还会带 `session_id: <uuid>` 头（DeepSeek 兼容模式不发这个头）。交互式会话启用 `request_user_input` 时，`tools` 还会包含对应的函数工具。
 
 请求体由 `responses_body()` 构造：
 

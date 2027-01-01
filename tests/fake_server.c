@@ -417,6 +417,9 @@ static void handle(int fd, const char *req, size_t reqlen) {
         if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
         else if (g_count == 2) responses_final(fd, "Summary of earlier work.");
         else responses_final(fd, "Compacted and done.");
+    } else if (strcmp(g_scenario, "ask_once") == 0) {
+        if (g_count == 1) responses_single_call(fd, "request_user_input", "{\\\"questions\\\":[{\\\"title\\\":\\\"Pick one?\\\",\\\"options\\\":[\\\"alpha\\\",\\\"beta\\\"]}]}");
+        else responses_final(fd, "Question answered.");
     } else if (strcmp(g_scenario, "overflow_after_turn") == 0) {
         if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
         else if (g_count == 2) send_json(fd, 400, NULL, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"context length exceeded\"}}");

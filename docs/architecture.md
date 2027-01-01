@@ -6,7 +6,7 @@
 
 - **纯 C11**：运行时只依赖 libc/POSIX 与 libcurl；JSON、SHA-256、行编辑、SSE 解析都在仓库内实现。
 - **单进程、单线程事件循环**：模型流式输出、工具执行、重试都在同一个线程里完成；取消靠 `SIGINT` 设置全局标志 `sl_cancel`。
-- **唯一工具 `bash`**：没有文件编辑、搜索等内置工具，所有操作都由模型通过 `bash -lc` 完成。
+- **唯一基础工具 `bash`**：没有文件编辑、搜索等内置工具，所有操作都由模型通过 `bash -lc` 完成；交互式会话可按 `request_user_input` 配置额外提供结构化提问工具。
 - **可编辑的上下文**：`transcript.json` 是唯一的上下文来源，模型或人可以随时改写它，框架在下一次请求前采纳。
 - **会话落盘**：每个会话一个目录，包含配置、提示词、transcript、日志与计量状态，进程崩溃后可恢复。
 
@@ -41,7 +41,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
-| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类；请求/响应 call trace |
+| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage；错误分类；请求/响应 call trace |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
 | 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |

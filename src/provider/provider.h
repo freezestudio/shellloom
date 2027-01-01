@@ -61,7 +61,7 @@ Json *item_user_text(const char *text);
 Json *item_developer_text(const char *text);
 Json *item_assistant_text(const char *text);
 Json *item_tool_result(const char *call_id, const char *output);
-Json *provider_tools_spec(const char *user, int interactive);
+Json *provider_tools_spec(const char *user, int interactive, int allow_questions);
 const char *provider_image_part_for(const char *provider);
 
 /* 一次模型调用。返回 0 成功；失败返回 -1 并填充 err。 */

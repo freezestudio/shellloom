@@ -34,6 +34,8 @@
 static int regex_search_a(const char *pattern, const char *text, int icase);
 static void hooks_event_simple(Agent *a, const char *event, const char *status, const char *summary);
 static int item_role_is(const Json *it, const char *role);
+static int request_user_input_enabled(const Agent *a);
+static char *tool_request_user_input(Agent *a, const Json *args);
 
 volatile sig_atomic_t sl_cancel = 0;
 static volatile sig_atomic_t g_child_pgid = 0;
@@ -231,9 +233,10 @@ void agent_reload_prompt(Agent *a) {
     const char *prov = a->cfg.provider ? a->cfg.provider : SL_PROVIDER_RESPONSES;
     char *s1 = str_replace_all(raw, "{transcript_path}", tp);
     char *s2 = str_replace_all(s1, "{image_part}", provider_image_part(prov));
+    char *s3 = request_user_input_enabled(a) ? str_replace_all(s2, "Tool: bash.", "Tools: bash, request_user_input.") : xstrdup(s2);
     StrBuf out;
     sb_init(&out);
-    sb_add(&out, s2);
+    sb_add(&out, s3);
     if (a->cfg.progress_updates) {
         sb_add(&out,
             "\n## Progress updates\n"
@@ -248,7 +251,7 @@ void agent_reload_prompt(Agent *a) {
     }
     free(a->prompt);
     a->prompt = sb_detach(&out);
-    free(raw); free(tp); free(s1); free(s2);
+    free(raw); free(tp); free(s1); free(s2); free(s3);
 }
 
 /* 从 transcript.json 原始字节解析出 items 数组（接受 {"items": [...]} 或 [...]）。 */
@@ -1277,6 +1280,130 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     return 1;
 }
 
+/* ------------------------------------------------------------------ 交互式 structured questions */
+
+static int request_user_input_enabled(const Agent *a) {
+    if (!a || !a->interactive) return 0;
+    if (!a->cfg.raw || a->cfg.raw->type != J_OBJ) return 1;
+    Json *v = j_get(a->cfg.raw, "request_user_input");
+    return v ? j_get_bool(a->cfg.raw, "request_user_input", 1) : 1;
+}
+
+static int question_text_valid(const char *s) {
+    if (!s || !*s) return 0;
+    size_t n = strlen(s);
+    if (n > 500) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '\n' || *p == '\r' || *p == '\t' || *p < 0x20) return 0;
+    }
+    return 1;
+}
+
+static char *tool_request_user_input(Agent *a, const Json *args) {
+    if (!args || args->type != J_OBJ) return xstrdup("request_user_input: arguments must be a JSON object");
+    Json *rid = j_get(args, "request_id");
+    if (rid) {
+        if (rid->type != J_STR || !rid->u.str || !*rid->u.str || j_len(args) != 2 ||
+            !j_get(args, "wait") || !j_get_bool(args, "wait", 0)) {
+            return xstrdup("request_user_input: to wait for an existing request, provide only request_id and wait=true");
+        }
+        Json *out = j_obj();
+        j_obj_set_str(out, "status", "not_pending");
+        j_obj_set_str(out, "request_id", rid->u.str);
+        j_obj_set_str(out, "message", "Check for a reply with this ID. Do not infer an answer.");
+        char *s = j_stringify_compact(out);
+        j_free(out);
+        return s;
+    }
+    for (size_t i = 0; i < args->u.obj.len; i++) {
+        const char *k = args->u.obj.mem[i].key;
+        if (strcmp(k, "questions") != 0 && strcmp(k, "wait") != 0 && strcmp(k, "append") != 0)
+            return xstrdup("request_user_input: expected questions and optional wait/append");
+    }
+    Json *wait = j_get(args, "wait");
+    if (wait && wait->type != J_BOOL) return xstrdup("request_user_input: wait must be a boolean");
+    Json *append = j_get(args, "append");
+    if (append && append->type != J_BOOL) return xstrdup("request_user_input: append must be a boolean");
+    Json *qs = j_get(args, "questions");
+    if (!qs || qs->type != J_ARR || j_len(qs) < 1 || j_len(qs) > 3)
+        return xstrdup("request_user_input: provide one to three questions");
+    for (size_t i = 0; i < j_len(qs); i++) {
+        Json *q = j_arr_get(qs, i);
+        if (!q || q->type != J_OBJ) return xstrdup("request_user_input: each question needs a title and optional options");
+        const char *title = j_get_str(q, "title");
+        if (!question_text_valid(title)) return xstrdup("request_user_input: use non-empty, single-line questions up to 500 characters");
+        Json *opts = j_get(q, "options");
+        if (opts) {
+            if (opts->type != J_ARR || j_len(opts) > 6) return xstrdup("request_user_input: provide at most six options per question");
+            for (size_t k = 0; k < j_len(opts); k++) {
+                Json *o = j_arr_get(opts, k);
+                if (!o || o->type != J_STR || !question_text_valid(o->u.str))
+                    return xstrdup("request_user_input: use non-empty, single-line options up to 500 characters");
+            }
+        }
+        for (size_t k = 0; k < q->u.obj.len; k++) {
+            const char *key = q->u.obj.mem[k].key;
+            if (strcmp(key, "title") != 0 && strcmp(key, "options") != 0)
+                return xstrdup("request_user_input: each question needs a title and optional options");
+        }
+    }
+    Json *answers = j_arr();
+    for (size_t i = 0; i < j_len(qs); i++) {
+        Json *q = j_arr_get(qs, i);
+        const char *title = j_get_str(q, "title");
+        Json *opts = j_get(q, "options");
+        fprintf(stderr, "\n[question %zu/%zu] %s\n", i + 1, j_len(qs), title);
+        if (opts && opts->type == J_ARR) {
+            for (size_t k = 0; k < j_len(opts); k++) {
+                Json *o = j_arr_get(opts, k);
+                fprintf(stderr, "  %zu) %s\n", k + 1, o->u.str);
+            }
+        }
+        fprintf(stderr, "answer (number or text; empty to skip): ");
+        fflush(stderr);
+        char buf[4096];
+        if (!fgets(buf, sizeof(buf), stdin)) {
+            Json *sk = j_obj();
+            j_obj_set_str(sk, "status", "skipped");
+            char *s = j_stringify_compact(sk);
+            j_free(sk);
+            j_free(answers);
+            return s;
+        }
+        size_t len = strlen(buf);
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+        char *trimmed = trim_dup(buf);
+        if (!trimmed[0]) {
+            free(trimmed);
+            Json *sk = j_obj();
+            j_obj_set_str(sk, "status", "skipped");
+            char *s = j_stringify_compact(sk);
+            j_free(sk);
+            j_free(answers);
+            return s;
+        }
+        char *answer = NULL;
+        if (opts && opts->type == J_ARR && trimmed[0] >= '1' && trimmed[0] <= '9' && trimmed[1] == '\0') {
+            size_t idx = (size_t)(trimmed[0] - '1');
+            if (idx < j_len(opts)) answer = xstrdup(j_arr_get(opts, idx)->u.str);
+        }
+        if (!answer) answer = xstrdup(trimmed);
+        free(trimmed);
+        Json *item = j_obj();
+        j_obj_set_str(item, "question", title);
+        j_obj_set_str(item, "answer", answer);
+        j_arr_push(answers, item);
+        free(answer);
+    }
+    Json *out = j_obj();
+    j_obj_set_str(out, "status", "answered");
+    j_obj_set(out, "answers", answers);
+    char *s = j_stringify_compact(out);
+    j_free(out);
+    (void)a;
+    return s;
+}
+
 /* ------------------------------------------------------------------ 本地图片冻结与请求展开 */
 
 static const char *image_mime_from_bytes(const unsigned char *d, size_t n) {
@@ -2028,7 +2155,7 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
     a->last_retry_waited = 0;
     const char *env = config_key_env(&a->cfg);
     char *token = auth_api_key(env);
-    Json *tools = provider_tools_spec(a->shell_user, a->interactive);
+    Json *tools = provider_tools_spec(a->shell_user, a->interactive, request_user_input_enabled(a));
     const char *session_id = j_get_str(a->meta, "session_id");
     while (1) {
         if (sl_cancel) {
@@ -2530,6 +2657,12 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
                         free(result);
                         result = NULL;
                     }
+                } else if (strcmp(name, "request_user_input") == 0 && request_user_input_enabled(a)) {
+                    result = tool_request_user_input(a, args);
+                    Json *tr = j_obj();
+                    j_obj_set_str(tr, "tool", name);
+                    j_obj_set_str(tr, "result", result ? result : "");
+                    agent_journal(a, "tool_result", tr);
                 } else {
                     result = xasprintf("unknown tool %s", name);
                 }

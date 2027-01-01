@@ -600,6 +600,29 @@ check_eq "$RC" "1" "trace missing request exit code"
 check_has "$(cat "$CASE/stderr")" "No request 99" "trace missing request message"
 stop_server
 
+# ------------------------------------------------------------------ 15i2. 交互式 request_user_input
+new_case question_ask ask_once
+run_pipe "hello\n2\n/quit\n" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "question tool exit code"
+check_has "$(cat "$CASE/stdout")" "Question answered." "question tool final reply"
+check_has "$(cat "$CASE/stderr")" "Pick one?" "question tool prompt shown"
+check_has "$(cat "$CASE/stderr")" "1) alpha" "question tool options shown"
+check_file_has "$(sd)/transcript.json" '\"status\":\"answered\"' "question tool answered result"
+check_file_has "$(sd)/transcript.json" '\"answer\":\"beta\"' "question tool selected option answer"
+check_has "$(req_chunk 1 "$REQLOG")" '"name":"request_user_input"' "question tool schema advertised"
+check_has "$(req_chunk 1 "$REQLOG")" 'Tools: bash, request_user_input.' "prompt names question tool"
+check_has "$(req_chunk 2 "$REQLOG")" 'beta' "question answer sent back to model"
+stop_server
+
+new_case question_disabled ask_once
+printf '{"request_user_input": false}\n' > "$HOME_DIR/config.json"
+run_pipe "hello\n/quit\n" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "disabled question tool exit code"
+check_file_has "$(sd)/transcript.json" 'unknown tool request_user_input' "disabled question tool is rejected"
+check_not_has "$(req_chunk 1 "$REQLOG")" '"name":"request_user_input"' "disabled question tool not advertised"
+check_has "$(req_chunk 1 "$REQLOG")" 'Tool: bash.' "prompt keeps singular tool line when disabled"
+stop_server
+
 # ------------------------------------------------------------------ 15j. 上下文压缩与 overflow 兜底
 new_case compact_enabled compact_once
 printf '{"compaction":{"enabled":true,"threshold_tokens":50,"reserve_tokens":10,"keep_recent_tokens":1},"context_window":1000}\n' > "$HOME_DIR/config.json"

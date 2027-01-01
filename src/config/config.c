@@ -496,8 +496,10 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
         j_obj_set_null(cfg, "max_turns");
         if (!j_get_str(cfg, "reasoning_summary")) j_obj_set_str(cfg, "reasoning_summary", "auto");
         if (!j_get(settings, "progress_updates")) j_obj_set_bool(cfg, "progress_updates", 1);
+        if (!j_get(cfg, "request_user_input")) j_obj_set_bool(cfg, "request_user_input", 1);
     }
     if (!j_get(settings, "progress_updates") && !interactive) j_obj_set_bool(cfg, "progress_updates", 0);
+    if (!j_get(cfg, "request_user_input")) j_obj_set_bool(cfg, "request_user_input", 0);
     j_obj_set_bool(cfg, "stream", 1);
     j_obj_set_bool(cfg, "prompt_cache_key", 1);
     if (!j_get(cfg, "parallel_tool_calls")) j_obj_set_bool(cfg, "parallel_tool_calls", 1);

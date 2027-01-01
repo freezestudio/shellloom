@@ -266,7 +266,65 @@ int provider_valid_name(const char *name) {
                     strcmp(name, SL_PROVIDER_CHAT) == 0);
 }
 
-Json *provider_tools_spec(const char *user, int interactive) {
+static Json *question_tool_spec(void) {
+    Json *tool = j_obj();
+    j_obj_set_str(tool, "type", "function");
+    j_obj_set_str(tool, "name", "request_user_input");
+    j_obj_set_bool(tool, "strict", 0);
+    j_obj_set_str(tool, "description",
+        "Ask the user only when missing information, preferences, or genuine ambiguity cannot be resolved by "
+        "exploration and would materially affect the outcome. Prefer reasonable assumptions over routine "
+        "confirmation. Send one to three short, self-contained questions together; each accepts one option "
+        "or free text.");
+    Json *params = j_obj();
+    j_obj_set_str(params, "type", "object");
+    Json *props = j_obj();
+    Json *wait = j_obj();
+    j_obj_set_str(wait, "type", "boolean");
+    j_obj_set_str(wait, "description", "Wait for the answers instead of continuing. ShellLoom asks synchronously in the terminal.");
+    j_obj_set(props, "wait", wait);
+    Json *rid = j_obj();
+    j_obj_set_str(rid, "type", "string");
+    j_obj_set_str(rid, "description", "Pending request ID from an earlier request; not needed in the synchronous terminal flow.");
+    j_obj_set(props, "request_id", rid);
+    Json *append = j_obj();
+    j_obj_set_str(append, "type", "boolean");
+    j_obj_set_str(append, "description", "Ask a separate group without replacing pending questions.");
+    j_obj_set(props, "append", append);
+    Json *qs = j_obj();
+    j_obj_set_str(qs, "type", "array");
+    j_obj_set_num(qs, "minItems", 1);
+    j_obj_set_num(qs, "maxItems", 3);
+    j_obj_set_str(qs, "description", "Present independent questions together in display order.");
+    Json *items = j_obj();
+    j_obj_set_str(items, "type", "object");
+    Json *iprops = j_obj();
+    Json *title = j_obj();
+    j_obj_set_str(title, "type", "string");
+    j_obj_set_str(title, "description", "One clear, concise question about a single fact or decision.");
+    j_obj_set(iprops, "title", title);
+    Json *opts = j_obj();
+    j_obj_set_str(opts, "type", "array");
+    j_obj_set_num(opts, "maxItems", 6);
+    j_obj_set_str(opts, "description", "Suggested single-select answers; omit when free text is more appropriate.");
+    Json *optitem = j_obj();
+    j_obj_set_str(optitem, "type", "string");
+    j_obj_set(opts, "items", optitem);
+    j_obj_set(iprops, "options", opts);
+    j_obj_set(items, "properties", iprops);
+    Json *ireq = j_arr();
+    j_arr_push(ireq, j_str("title"));
+    j_obj_set(items, "required", ireq);
+    j_obj_set_bool(items, "additionalProperties", 0);
+    j_obj_set(qs, "items", items);
+    j_obj_set(props, "questions", qs);
+    j_obj_set(params, "properties", props);
+    j_obj_set_bool(params, "additionalProperties", 0);
+    j_obj_set(tool, "parameters", params);
+    return tool;
+}
+
+Json *provider_tools_spec(const char *user, int interactive, int allow_questions) {
     Json *tools = j_arr();
     Json *tool = j_obj();
     j_obj_set_str(tool, "type", "function");
@@ -314,6 +372,7 @@ Json *provider_tools_spec(const char *user, int interactive) {
     j_obj_set_bool(params, "additionalProperties", 0);
     j_obj_set(tool, "parameters", params);
     j_arr_push(tools, tool);
+    if (interactive && allow_questions) j_arr_push(tools, question_tool_spec());
     return tools;
 }
 
