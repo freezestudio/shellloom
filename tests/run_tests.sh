@@ -1148,6 +1148,85 @@ check_exists "$HOME_DIR/sessions/.trash/new-session" "gc keeps recent trash"
 if [ ! -e "$HOME_DIR/trace/ghost" ]; then t_ok; else t_fail "gc removed orphan trace"; fi
 check_exists "$HOME_DIR/sessions/live-session" "gc keeps live session"
 
+# ------------------------------------------------------------------ 25c. sessions show / 用户命令 / 技能 / !command
+new_case sessions_show final_only
+run_resp "first task"
+check_eq "$RC" "0" "sessions show setup exit code"
+SD="$(sd)"
+SID="$(basename "$SD")"
+stop_server
+client sessions show "$SID"
+check_eq "$RC" "0" "sessions show exit code"
+OUT="$(cat "$CASE/stdout")"
+check_has "$OUT" "id: $SID" "sessions show id"
+check_has "$OUT" "directory: $SD" "sessions show directory"
+check_has "$OUT" "turn: 1" "sessions show turn"
+check_has "$OUT" "model_calls: 1" "sessions show model_calls"
+check_has "$OUT" "status: done" "sessions show status"
+check_has "$OUT" "cost_usd:" "sessions show cost_usd"
+client sessions show no-such-session
+check_ne "$RC" "0" "sessions show missing id is an error"
+
+new_case usercmd final_only
+mkdir -p "$HOME_DIR/commands" "$HOME_DIR/skills/echoer"
+cat > "$HOME_DIR/commands/custom.md" <<'EOF'
+---
+description: my custom command
+---
+Custom body for $ARGUMENTS
+EOF
+cat > "$HOME_DIR/skills/echoer/SKILL.md" <<'EOF'
+---
+name: echoer
+description: echo things
+---
+Skill body.
+EOF
+run_resp "/custom alpha beta"
+check_eq "$RC" "0" "user command headless exit code"
+REQ="$(req_chunk 1 "$REQLOG")"
+check_has "$REQ" 'Custom body for alpha beta' "user command expands and fills arguments"
+check_not_has "$REQ" 'Custom body for \$ARGUMENTS' "user command replaces placeholder"
+run_resp "/echoer do it"
+REQ="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ" 'Use the `echoer` skill: read' "skill slash command adds skill note"
+check_has "$REQ" 'do it' "skill slash command keeps arguments"
+run_resp "please use /echoer now"
+REQ="$(req_chunk 3 "$REQLOG")"
+check_has "$REQ" 'Use the `echoer` skill: read' "inline skill mention adds skill note"
+check_has "$REQ" 'please use /echoer now' "inline skill keeps the original message"
+run_resp "/init keep it short"
+REQ="$(req_chunk 4 "$REQLOG")"
+check_has "$REQ" 'write an AGENTS.md at its root' "builtin /init expands to its prompt"
+check_has "$REQ" 'keep it short' "builtin /init keeps arguments"
+stop_server
+
+new_case bang final_only
+mkdir -p "$HOME_DIR/commands"
+cat > "$HOME_DIR/commands/custom.md" <<'EOF'
+---
+description: my custom command
+---
+Interactive body for $ARGUMENTS
+EOF
+run_pipe "/no-such-command\n!echo shared-marker\n!!echo hidden-marker\n/custom interactive-body\n/quit\n" \
+    --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "bang command exit code"
+OUT="$(cat "$CASE/stdout")"
+ERR="$(cat "$CASE/stderr")"
+check_has "$OUT" 'shared-marker' "!command prints its output"
+check_has "$OUT" 'hidden-marker' "!!command prints its output"
+check_has "$ERR" 'No command /no-such-command.' "unknown slash command warns"
+check_has "$ERR" 'with your next message' "shared shell output explains when the model sees it"
+REQ="$(req_chunk 1 "$REQLOG")"
+check_has "$REQ" 'I ran this command myself:' "!command output added to transcript"
+check_has "$REQ" 'shared-marker' "!command output reaches the model"
+check_not_has "$REQ" 'hidden-marker' "!!command output is not shared"
+check_has "$REQ" 'Interactive body for interactive-body' "interactive user command expands"
+check_not_has "$REQ" '/custom interactive-body' "interactive user command text is not sent literally"
+check_file_has "$(sd)/log/journal.jsonl" '"context_only":true' "journal marks !command context message"
+stop_server
+
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then
     CASE_NAME="pty"

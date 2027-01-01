@@ -3,6 +3,7 @@ shellloom
 tests/fake_server
 tests/test_unit
 *.o
+*.d
 .DS_Store
 shellloom-session.md
 shellloom-session.html

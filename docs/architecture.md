@@ -36,10 +36,10 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
-| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
-| TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面（含用户命令/技能展开）、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
+| TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、`!command`/`!!command`、用户命令与内联技能展开、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量 |
-| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
+| 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、用户/项目命令与内联技能展开、Markdown/HTML 导出 |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`）：挂接 `AgentCallbacks`，输出 `session`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`context_edit`/`usage`/`retry`/`result` |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；bash/request_user_input 工具 schema、工具调用、推理块、usage；错误分类；请求/响应 call trace |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询、gateway 模型到协议/地址/key 的路由；`models.json` 目录缓存查询 |

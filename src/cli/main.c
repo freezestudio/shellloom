@@ -94,6 +94,7 @@ static void print_help(FILE *f) {
         "  logout [SERVICE]              remove a saved API key\n"
         "  status                        show sign-in and default provider settings\n"
         "  sessions [--all]              list sessions (this folder by default)\n"
+        "  sessions show ID              show one session's details and counters\n"
         "  sessions export ID [--html] [-o FILE]   export a session\n"
         "  sessions delete ID            move a session to the trash under ~/.shellloom\n"
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
@@ -333,6 +334,51 @@ static char *resolve_session_arg(const char *id) {
 }
 
 static int cmd_sessions(int argc, char **argv) {
+    if (argc > 0 && strcmp(argv[0], "show") == 0) {
+        if (argc < 2) { fprintf(stderr, "Usage: shellloom sessions show ID\n"); return 1; }
+        char *dir = resolve_session_arg(argv[1]);
+        if (!dir) {
+            fprintf(stderr, "No single session matches %s (see `shellloom sessions --all`).\n", argv[1]);
+            return 1;
+        }
+        SessionInfo info;
+        session_read_info(dir, &info);
+        char *title = session_title_of(dir, &info);
+        char *cfgpath = path_join(dir, "config.json");
+        Json *cfg = config_read_json(cfgpath);
+        free(cfgpath);
+        char *metapath = path_join(dir, ".state/meta.json");
+        Json *meta = config_read_json(metapath);
+        free(metapath);
+        const char *model = cfg ? j_get_str(cfg, "model") : NULL;
+        const char *provider = cfg ? j_get_str(cfg, "provider") : NULL;
+        const char *status = meta ? j_get_str(meta, "status") : NULL;
+        printf("id: %s\n", info.id && *info.id ? info.id : path_basename(dir));
+        printf("directory: %s\n", dir);
+        printf("cwd: %s\n", info.cwd ? info.cwd : "");
+        printf("created: %s\n", info.created ? info.created : "");
+        printf("mode: %s\n", info.interactive ? "interactive" : "headless");
+        printf("title: %s\n", title);
+        printf("model: %s\n", model ? model : "");
+        printf("provider: %s\n", provider ? provider : "");
+        printf("turn: %ld\n", (long)j_get_num(meta, "turn", 0));
+        printf("model_calls: %ld\n", (long)j_get_num(meta, "model_calls", 0));
+        printf("tool_calls: %ld\n", (long)j_get_num(meta, "tool_calls", 0));
+        printf("bash_calls: %ld\n", (long)j_get_num(meta, "bash_calls", 0));
+        printf("status: %s\n", status ? status : "");
+        int known = meta ? j_get_bool(meta, "cost_known", 1) : 1;
+        printf("cost_usd: %s%.6f\n", known ? "" : "unknown ", j_get_num(meta, "cost_usd", 0));
+        printf("cost_known: %s\n", known ? "true" : "false");
+        printf("input_tokens: %ld\n", (long)j_get_num(meta, "input_tokens", 0));
+        printf("cached_tokens: %ld\n", (long)j_get_num(meta, "cached_tokens", 0));
+        printf("output_tokens: %ld\n", (long)j_get_num(meta, "output_tokens", 0));
+        free(title);
+        j_free(cfg);
+        j_free(meta);
+        session_info_free(&info);
+        free(dir);
+        return 0;
+    }
     if (argc > 0 && strcmp(argv[0], "export") == 0) {
         argv++, argc--;
         const char *id = NULL, *outfile = NULL;
@@ -1036,11 +1082,14 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
                             "run `shellloom` here once and trust the folder.\n");
         }
     }
+    char *expanded = session_expand_command(cwd, task, trusted);
+    const char *final_task = expanded ? expanded : task;
     char *context = session_context_block(cwd, trusted);
-    char *taskmd = xasprintf("%s%s\n", context, task);
+    char *taskmd = xasprintf("%s%s\n", context, final_task);
     char *tpath = path_join(dir, "task.md");
     write_file_atomic(tpath, taskmd, strlen(taskmd), 0644);
     free(tpath); free(taskmd); free(context);
+    free(expanded);
     Agent *a = agent_new(dir, 0);
     EventStream *events = json_mode ? events_attach(a) : NULL;
     char *status = NULL, *summary = NULL;
@@ -1329,6 +1378,15 @@ int main(int argc, char **argv) {
             EventStream *events = json_mode ? events_attach(a) : NULL;
             agent_start(a);
             apply_overrides_agent(a, ov);
+            int trusted = settings_trust(cwd) == 1;
+            Json *pi = j_get(a->cfg.raw, "project_instructions");
+            if (pi && pi->type == J_BOOL) trusted = pi->u.b;
+            const char *workdir = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : cwd;
+            char *expanded = session_expand_command(workdir, headless_task, trusted);
+            if (expanded) {
+                free(headless_task);
+                headless_task = expanded;
+            }
             char *status = NULL, *summary = NULL;
             int rc = agent_run_headless_message(a, headless_task, &status, &summary);
             if (json_mode) {

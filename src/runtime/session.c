@@ -5,6 +5,7 @@
 #include "prompt_text.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -395,10 +396,7 @@ char **session_project_files(const char *cwd, int *count) {
 }
 
 /* 极简技能扫描：<dir>/<name>/SKILL.md 的 front matter 里读取 name、description。 */
-typedef struct {
-    char *name, *description, *path;
-    int model_invocation;
-} SkillRow;
+typedef SessionSkill SkillRow;
 
 static void skill_scan_dir(const char *base, SkillRow **rows, int *n, int *cap) {
     DIR *d = opendir(base);
@@ -559,6 +557,14 @@ static void free_skills(SkillRow *rows, int n) {
     free(rows);
 }
 
+SessionSkill *session_skills(const char *cwd, int include_project, int *count) {
+    return collect_skills(cwd, include_project, count);
+}
+
+void session_skills_free(SessionSkill *skills, int count) {
+    free_skills(skills, count);
+}
+
 char *session_skills_text(const char *cwd, int include_project) {
     int n = 0;
     SkillRow *rows = collect_skills(cwd, include_project, &n);
@@ -667,6 +673,486 @@ char *session_context_block(const char *cwd, int include_project) {
     free(skills);
     sb_add(&sb, "\n</context>\n\n");
     return sb_detach(&sb);
+}
+
+/* ------------------------------------------------------------------ 用户斜杠命令与技能展开 */
+
+#define UC_BUILTIN_INIT_DESC "write an AGENTS.md for this repository"
+#define UC_BUILTIN_INIT_BODY \
+    "Look through this repository and write an AGENTS.md at its root for coding agents that work here: " \
+    "how to set it up, build, lint and run the tests (the exact commands), how the code is laid out, and " \
+    "the conventions and rules that matter here. Keep it short and specific to this repository. If there " \
+    "is an AGENTS.md already, improve it rather than starting over.\n\n$ARGUMENTS"
+#define UC_BUILTIN_REVIEW_DESC "review the uncommitted changes"
+#define UC_BUILTIN_REVIEW_BODY \
+    "Review my uncommitted changes (`git diff` and `git diff --staged`, and new files) as a careful " \
+    "reviewer would: bugs, missed cases, and anything that does not do what it seems to mean, most " \
+    "important first, each with the file and line. Do not change any file.\n\n$ARGUMENTS"
+
+typedef struct {
+    char *name;
+    char *description;
+    char *kind; /* builtin | skill | file */
+    char *path;
+} UserCommand;
+
+static char *uc_lower_dup(const char *s) {
+    char *out = xstrdup(s ? s : "");
+    for (char *p = out; *p; p++) *p = (char)tolower((unsigned char)*p);
+    return out;
+}
+
+static int uc_valid_name(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n < 1 || n > 40) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if (i == 0) {
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return 0;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int uc_taken(const char *name) {
+    static const char *taken[] = {"help", "model", "provider", "effort", "context", "export", "cost",
+                                  "status", "quit", "exit", NULL};
+    for (int i = 0; taken[i]; i++) if (strcmp(name, taken[i]) == 0) return 1;
+    return 0;
+}
+
+static void uc_free_list(UserCommand *list, int n) {
+    if (!list) return;
+    for (int i = 0; i < n; i++) {
+        free(list[i].name);
+        free(list[i].description);
+        free(list[i].kind);
+        free(list[i].path);
+    }
+    free(list);
+}
+
+static void uc_set(UserCommand **list, int *n, const char *name, const char *desc, const char *kind,
+                   const char *path) {
+    for (int i = 0; i < *n; i++) {
+        if (strcmp((*list)[i].name, name) == 0) {
+            free((*list)[i].description);
+            free((*list)[i].kind);
+            free((*list)[i].path);
+            (*list)[i].description = xstrdup(desc ? desc : "");
+            (*list)[i].kind = xstrdup(kind);
+            (*list)[i].path = xstrdup(path ? path : "");
+            return;
+        }
+    }
+    *list = xrealloc(*list, (size_t)(*n + 1) * sizeof(UserCommand));
+    UserCommand *c = &(*list)[*n];
+    c->name = xstrdup(name);
+    c->description = xstrdup(desc ? desc : "");
+    c->kind = xstrdup(kind);
+    c->path = xstrdup(path ? path : "");
+    (*n)++;
+}
+
+static UserCommand *uc_find(UserCommand *list, int n, const char *name) {
+    for (int i = 0; i < n; i++) if (strcmp(list[i].name, name) == 0) return &list[i];
+    return NULL;
+}
+
+/* 跳过 Markdown 开头的 front matter，返回正文起点。 */
+static const char *uc_body_start(const char *text) {
+    if (!text || strncmp(text, "---", 3) != 0) return text;
+    const char *p = text + 3;
+    if (*p != '\n' && *p != '\r') return text;
+    while (*p == '\r' || *p == '\n') p++;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+        char *raw = xstrndup(p, ll);
+        char *line = trim_dup(raw);
+        free(raw);
+        int close = strcmp(line, "---") == 0;
+        free(line);
+        if (close) return nl ? nl + 1 : p + ll;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return text;
+}
+
+static char *uc_description(const char *text) {
+    char *desc = NULL;
+    if (text && strncmp(text, "---", 3) == 0) {
+        const char *p = text + 3;
+        if (*p == '\n' || *p == '\r') {
+            while (*p == '\r' || *p == '\n') p++;
+            while (*p && !desc) {
+                const char *nl = strchr(p, '\n');
+                size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+                char *line = xstrndup(p, ll);
+                size_t l = strlen(line);
+                while (l && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+                if (strncmp(line, "---", 3) == 0) {
+                    size_t ll2 = strlen(line);
+                    int only_dashes = 1;
+                    for (size_t k = 3; k < ll2; k++) if (line[k] != ' ' && line[k] != '\t') only_dashes = 0;
+                    free(line);
+                    if (only_dashes) break;
+                    if (!nl) break;
+                    p = nl + 1;
+                    continue;
+                }
+                if (strncmp(line, "description:", 12) == 0) {
+                    char *v = trim_dup(line + 12);
+                    size_t vl = strlen(v);
+                    if (vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) {
+                        memmove(v, v + 1, vl - 2);
+                        v[vl - 2] = '\0';
+                    }
+                    desc = xstrdup(v);
+                    free(v);
+                }
+                free(line);
+                if (!nl) break;
+                p = nl + 1;
+            }
+        }
+    }
+    if (!desc) {
+        const char *body = uc_body_start(text ? text : "");
+        const char *p = body;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+            char *raw = xstrndup(p, ll);
+            char *line = trim_dup(raw);
+            free(raw);
+            if (line[0]) {
+                char *v = line;
+                while (*v == '#') v++;
+                while (*v == ' ' || *v == '\t') v++;
+                desc = xstrdup(v);
+                free(line);
+                break;
+            }
+            free(line);
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+    return desc ? desc : xstrdup("");
+}
+
+static int uc_cmp_names(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void uc_scan_dir(const char *dir, UserCommand **list, int *n) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    char **names = NULL;
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        const char *dot = strrchr(ent->d_name, '.');
+        if (!dot || strcmp(dot, ".md") != 0) continue;
+        names = xrealloc(names, (size_t)(count + 1) * sizeof(char *));
+        names[count++] = xstrdup(ent->d_name);
+    }
+    closedir(d);
+    if (count > 1) qsort(names, (size_t)count, sizeof(char *), uc_cmp_names);
+    for (int i = 0; i < count; i++) {
+        char *stem = xstrndup(names[i], strlen(names[i]) - 3);
+        char *name = uc_lower_dup(stem);
+        free(stem);
+        if (uc_valid_name(name) && !uc_taken(name)) {
+            char *path = path_join(dir, names[i]);
+            char *text = read_file(path, NULL);
+            if (text) {
+                char *desc = uc_description(text);
+                uc_set(list, n, name, desc, "file", path);
+                free(desc);
+                free(text);
+            }
+            free(path);
+        }
+        free(name);
+    }
+    for (int i = 0; i < count; i++) free(names[i]);
+    free(names);
+}
+
+static UserCommand *uc_commands(const char *cwd, int include_project, int *count) {
+    UserCommand *list = NULL;
+    int n = 0;
+    uc_set(&list, &n, "init", UC_BUILTIN_INIT_DESC, "builtin", "");
+    uc_set(&list, &n, "review", UC_BUILTIN_REVIEW_DESC, "builtin", "");
+    int sn = 0;
+    SessionSkill *skills = session_skills(cwd, include_project, &sn);
+    for (int i = 0; i < sn; i++) {
+        char *name = uc_lower_dup(skills[i].name);
+        if (uc_valid_name(name) && !uc_taken(name)) {
+            uc_set(&list, &n, name, skills[i].description, "skill", skills[i].path);
+        }
+        free(name);
+    }
+    session_skills_free(skills, sn);
+    char *home = sl_home();
+    char *user_cmds = path_join(home, "commands");
+    free(home);
+    uc_scan_dir(user_cmds, &list, &n);
+    free(user_cmds);
+    if (include_project) {
+        char *root = git_root(cwd);
+        char *base = root ? root : xstrdup(cwd);
+        char *rc = path_join(base, ".shellloom/commands");
+        uc_scan_dir(rc, &list, &n);
+        free(rc);
+        if (strcmp(base, cwd) != 0) {
+            char *cc = path_join(cwd, ".shellloom/commands");
+            uc_scan_dir(cc, &list, &n);
+            free(cc);
+        }
+        free(base);
+        free(root);
+    }
+    if (count) *count = n;
+    return list;
+}
+
+/* 把 Markdown 代码块和行内代码替换为空格，内联技能扫描只看正文。 */
+static char *uc_prose_dup(const char *text) {
+    if (!text) return NULL;
+    char *out = xstrdup(text);
+    size_t len = strlen(text);
+    int fence = 0;
+    char fence_ch = 0;
+    size_t fence_len = 0;
+    size_t i = 0;
+    while (i < len) {
+        const char *nl = strchr(text + i, '\n');
+        size_t ll = nl ? (size_t)(nl - (text + i)) : len - i;
+        size_t j = i;
+        while (j < i + ll && (text[j] == ' ' || text[j] == '\t')) j++;
+        int opener = 0, closer = 0;
+        if (j < i + ll && (text[j] == '`' || text[j] == '~')) {
+            char ch = text[j];
+            size_t run = 0;
+            while (j + run < i + ll && text[j + run] == ch) run++;
+            if (run >= 3) {
+                if (!fence) {
+                    fence = 1;
+                    fence_ch = ch;
+                    fence_len = run;
+                    opener = 1;
+                } else if (ch == fence_ch && run >= fence_len) {
+                    fence = 0;
+                    closer = 1;
+                }
+            }
+        }
+        if (fence || opener || closer) {
+            for (size_t k = i; k < i + ll; k++) out[k] = ' ';
+        } else {
+            int in_code = 0;
+            size_t code_run = 0;
+            size_t k = i;
+            while (k < i + ll) {
+                if (text[k] == '`') {
+                    size_t run = 0;
+                    while (k + run < i + ll && text[k + run] == '`') run++;
+                    if (!in_code) {
+                        in_code = 1;
+                        code_run = run;
+                        for (size_t t = k; t < k + run; t++) out[t] = ' ';
+                        k += run;
+                        continue;
+                    } else if (run == code_run) {
+                        in_code = 0;
+                        for (size_t t = k; t < k + run; t++) out[t] = ' ';
+                        k += run;
+                        continue;
+                    }
+                }
+                if (in_code) out[k] = ' ';
+                k++;
+            }
+        }
+        i = nl ? i + ll + 1 : len;
+    }
+    return out;
+}
+
+static int uc_name_char(char c) {
+    return isalnum((unsigned char)c) || c == '_' || c == '-';
+}
+
+static int uc_inline_boundary(char c) {
+    return !(isalnum((unsigned char)c) || c == '_' || c == '/' || c == '.' || c == '-');
+}
+
+/* 按出现顺序返回正文中出现的唯一 /name（小写）。 */
+static char **uc_inline_names(const char *text, int *count) {
+    char **names = NULL;
+    int n = 0;
+    char *prose = uc_prose_dup(text);
+    size_t len = prose ? strlen(prose) : 0;
+    for (size_t i = 0; i < len; i++) {
+        if (prose[i] != '/') continue;
+        if (i > 0 && !isspace((unsigned char)prose[i - 1])) continue;
+        size_t j = i + 1;
+        if (j >= len || !isalnum((unsigned char)prose[j])) continue;
+        size_t k = j;
+        while (k < len && uc_name_char(prose[k]) && k - j < 40) k++;
+        if (k - j > 40) continue;
+        if (k < len && !uc_inline_boundary(prose[k])) continue;
+        char *raw = xstrndup(prose + j, k - j);
+        char *name = uc_lower_dup(raw);
+        free(raw);
+        int seen = 0;
+        for (int x = 0; x < n; x++) if (strcmp(names[x], name) == 0) seen = 1;
+        if (!seen) {
+            names = xrealloc(names, (size_t)(n + 1) * sizeof(char *));
+            names[n++] = name;
+        } else {
+            free(name);
+        }
+        i = k - 1;
+    }
+    free(prose);
+    if (count) *count = n;
+    return names;
+}
+
+static char *uc_skill_note(const char *name, const char *path) {
+    return xasprintf("Use the `%s` skill: read %s first and follow it.", name, path);
+}
+
+static char *uc_rtrim_dup(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+    return xstrndup(s ? s : "", n);
+}
+
+/* 把技能说明追加到消息后；leading 非空时消息本身就是 /leading 命令的正文。 */
+static char *uc_apply_skills(const char *cwd, int include_project, const char *full_text,
+                             const char *leading, const char *leading_path, const char *args) {
+    int cn = 0;
+    UserCommand *cmds = uc_commands(cwd, include_project, &cn);
+    int nn = 0;
+    char **names = uc_inline_names(full_text ? full_text : "", &nn);
+    StrBuf notes;
+    sb_init(&notes);
+    for (int i = 0; i < nn; i++) {
+        if (leading && strcmp(names[i], leading) == 0) continue;
+        UserCommand *c = uc_find(cmds, cn, names[i]);
+        if (!c || strcmp(c->kind, "skill") != 0) continue;
+        char *note = uc_skill_note(names[i], c->path);
+        if (notes.len) sb_addch(&notes, '\n');
+        sb_add(&notes, note);
+        free(note);
+    }
+    char *note_text = notes.len ? sb_detach(&notes) : NULL;
+    if (!notes.len) sb_free(&notes);
+    for (int i = 0; i < nn; i++) free(names[i]);
+    free(names);
+    char *result = NULL;
+    if (leading) {
+        char *lead_note = uc_skill_note(leading, leading_path);
+        StrBuf sb;
+        sb_init(&sb);
+        sb_add(&sb, lead_note);
+        free(lead_note);
+        if (args && *args) {
+            sb_add(&sb, "\n\n");
+            sb_add(&sb, args);
+        }
+        char *base = sb_detach(&sb);
+        char *trimmed = uc_rtrim_dup(base);
+        free(base);
+        if (note_text) {
+            result = xasprintf("%s\n\n%s", trimmed, note_text);
+            free(trimmed);
+        } else {
+            result = trimmed;
+        }
+    } else if (note_text) {
+        char *base = uc_rtrim_dup(full_text ? full_text : "");
+        result = xasprintf("%s\n\n%s", base, note_text);
+        free(base);
+    }
+    free(note_text);
+    uc_free_list(cmds, cn);
+    return result;
+}
+
+static char *uc_apply_arguments(const char *body, const char *args) {
+    char *out = NULL;
+    if (strstr(body, "$ARGUMENTS")) {
+        out = str_replace_all(body, "$ARGUMENTS", args ? args : "");
+    } else if (args && *args) {
+        char *base = uc_rtrim_dup(body ? body : "");
+        out = xasprintf("%s\n\n%s", base, args);
+        free(base);
+    } else {
+        out = xstrdup(body ? body : "");
+    }
+    char *trimmed = trim_dup(out);
+    free(out);
+    return trimmed;
+}
+
+char *session_expand_inline_skills(const char *cwd, const char *text, int include_project) {
+    if (!text) return NULL;
+    char *trimmed = trim_dup(text);
+    if (!trimmed[0] || trimmed[0] == '/') { free(trimmed); return NULL; }
+    free(trimmed);
+    return uc_apply_skills(cwd, include_project, text, NULL, NULL, NULL);
+}
+
+char *session_expand_command(const char *cwd, const char *text, int include_project) {
+    if (!text) return NULL;
+    char *trimmed = trim_dup(text);
+    if (!trimmed[0]) { free(trimmed); return NULL; }
+    if (trimmed[0] != '/') {
+        free(trimmed);
+        return uc_apply_skills(cwd, include_project, text, NULL, NULL, NULL);
+    }
+    char *p = trimmed;
+    while (*p && !isspace((unsigned char)*p)) p++;
+    char *args = *p ? trim_dup(p + 1) : xstrdup("");
+    *p = '\0';
+    char *name = uc_lower_dup(trimmed + 1);
+    char *result = NULL;
+    if (uc_valid_name(name) && !uc_taken(name)) {
+        int cn = 0;
+        UserCommand *cmds = uc_commands(cwd, include_project, &cn);
+        UserCommand *c = uc_find(cmds, cn, name);
+        if (c) {
+            if (strcmp(c->kind, "builtin") == 0) {
+                const char *body = strcmp(name, "init") == 0 ? UC_BUILTIN_INIT_BODY : UC_BUILTIN_REVIEW_BODY;
+                result = uc_apply_arguments(body, args);
+            } else if (strcmp(c->kind, "skill") == 0) {
+                result = uc_apply_skills(cwd, include_project, text, name, c->path, args);
+            } else if (strcmp(c->kind, "file") == 0) {
+                char *raw = read_file(c->path, NULL);
+                if (raw) {
+                    const char *body = uc_body_start(raw);
+                    result = uc_apply_arguments(body, args);
+                    free(raw);
+                }
+            }
+        }
+        uc_free_list(cmds, cn);
+    }
+    free(name);
+    free(args);
+    free(trimmed);
+    return result;
 }
 
 /* ------------------------------------------------------------------ 导出 */

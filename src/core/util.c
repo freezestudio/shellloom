@@ -491,7 +491,7 @@ void html_escape(StrBuf *out, const char *s) {
     }
 }
 
-int run_capture(char *const argv[], const char *cwd, char **out, size_t *out_len) {
+static int run_capture_impl(char *const argv[], const char *cwd, char **out, size_t *out_len, int merged) {
     int pipefd[2];
     if (pipe(pipefd) != 0) return -1;
     pid_t pid = fork();
@@ -503,12 +503,21 @@ int run_capture(char *const argv[], const char *cwd, char **out, size_t *out_len
     if (pid == 0) {
         close(pipefd[0]);
         dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[1]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+        if (merged) {
+            dup2(pipefd[1], STDERR_FILENO);
+            int in = open("/dev/null", O_RDONLY);
+            if (in >= 0) {
+                dup2(in, STDIN_FILENO);
+                if (in > 2) close(in);
+            }
+        } else {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
         }
+        close(pipefd[1]);
         if (cwd && chdir(cwd) != 0) _exit(127);
         execvp(argv[0], argv);
         _exit(127);
@@ -529,6 +538,14 @@ int run_capture(char *const argv[], const char *cwd, char **out, size_t *out_len
         sb_free(&sb);
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+int run_capture(char *const argv[], const char *cwd, char **out, size_t *out_len) {
+    return run_capture_impl(argv, cwd, out, out_len, 0);
+}
+
+int run_capture_merged(char *const argv[], const char *cwd, char **out, size_t *out_len) {
+    return run_capture_impl(argv, cwd, out, out_len, 1);
 }
 
 char *git_root(const char *cwd) {

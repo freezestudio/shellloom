@@ -6,6 +6,7 @@
 #include "session.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,8 +114,83 @@ static void repl_help(void) {
          "  /cost                 show context, token and cost totals\n"
          "  /status               show session, model and provider settings\n"
          "  /quit, /exit          leave the session\n"
+         "  !command              run a shell command and share its output with the model\n"
+         "  !!command             run a shell command without sharing it\n"
+         "  /name [args]          send a user command, skill, /init or /review to the model\n"
          "\n"
          "Anything else is sent to the model. Press Ctrl-C while a turn runs to interrupt it.");
+}
+
+static int repl_trusted(Agent *a) {
+    Json *v = j_get(a->cfg.raw, "project_instructions");
+    if (v && v->type == J_BOOL) return v->u.b;
+    return 1;
+}
+
+static int repl_is_builtin_command(const char *line) {
+    size_t n = 0;
+    while (line[n] && line[n] != ' ' && line[n] != '\t') n++;
+    static const char *names[] = {"/quit", "/exit", "/help", "/model", "/provider", "/effort",
+                                  "/context", "/export", "/cost", "/status", NULL};
+    for (int i = 0; names[i]; i++) {
+        if (strlen(names[i]) == n && strncmp(line, names[i], n) == 0) return 1;
+    }
+    return 0;
+}
+
+static int repl_looks_like_command(const char *line) {
+    if (line[0] != '/') return 0;
+    size_t n = 0;
+    while (line[n] && !isspace((unsigned char)line[n])) n++;
+    if (n < 2 || n > 41) return 0;
+    for (size_t i = 1; i < n; i++) {
+        unsigned char c = (unsigned char)line[i];
+        if (i == 1) {
+            if (!isalnum(c)) return 0;
+        } else if (!(isalnum(c) || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void repl_shell(Agent *a, const char *line) {
+    int share = !(line[1] == '!');
+    const char *cmd = share ? line + 1 : line + 2;
+    while (*cmd == ' ' || *cmd == '\t') cmd++;
+    if (!*cmd) return;
+    const char *cwd = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+    char *argv[] = {"bash", "-lc", (char *)cmd, NULL};
+    char *out = NULL;
+    int rc = run_capture_merged(argv, cwd, &out, NULL);
+    if (!out) out = xstrdup("");
+    printf("$ %s\n", cmd);
+    if (*out) {
+        fputs(out, stdout);
+        if (out[strlen(out) - 1] != '\n') fputc('\n', stdout);
+    }
+    fflush(stdout);
+    if (!share) {
+        free(out);
+        return;
+    }
+    size_t limit = (size_t)(a->cfg.tool_output_max_chars > 0 ? a->cfg.tool_output_max_chars : 40000);
+    size_t olen = strlen(out);
+    char *shown = olen > limit
+        ? xasprintf("%.*s\n…[%zu chars truncated]", (int)limit, out, olen - limit)
+        : xstrdup(out);
+    size_t sl = strlen(shown);
+    while (sl > 0 && (shown[sl - 1] == '\n' || shown[sl - 1] == '\r')) shown[--sl] = '\0';
+    char *shared = xasprintf("I ran this command myself:\n$ %s\n%s\n[exit %d]", cmd, shown, rc);
+    if (agent_add_user_context(a, shared) == 0) {
+        fprintf(stderr, "The model will see this output with your next message (!! runs without sharing).\n");
+    } else {
+        fprintf(stderr, "The session is being used by another shellloom process; this output was not shared.\n");
+    }
+    fflush(stderr);
+    free(shared);
+    free(shown);
+    free(out);
 }
 
 static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
@@ -291,15 +367,44 @@ int repl_run(Agent *a, const char *initial_message) {
             if (st == LE_EOF) break;
             if (st == LE_INTERRUPT) continue;
         }
+        int literal = line && (line[0] == ' ' || line[0] == '\t');
         char *trimmed = trim_dup(line);
         free(line);
         if (!trimmed[0]) { free(trimmed); continue; }
         le_add_history(trimmed);
-        if (trimmed[0] == '/') {
+        const char *cwd = a->cfg.workdir && *a->cfg.workdir ? a->cfg.workdir : ".";
+        int trusted = repl_trusted(a);
+        if (!literal && trimmed[0] == '!') {
+            repl_shell(a, trimmed);
+            free(trimmed);
+            continue;
+        }
+        if (trimmed[0] == '/' && repl_is_builtin_command(trimmed)) {
             int cont = repl_slash(a, trimmed, &ui);
             free(trimmed);
             if (!cont) break;
             continue;
+        }
+        if (!literal && trimmed[0] == '/') {
+            char *expanded = session_expand_command(cwd, trimmed, trusted);
+            if (expanded) {
+                free(trimmed);
+                trimmed = expanded;
+            } else if (repl_looks_like_command(trimmed)) {
+                size_t n = 0;
+                while (trimmed[n] && !isspace((unsigned char)trimmed[n])) n++;
+                char *token = xstrndup(trimmed, n);
+                fprintf(stderr, "No command %s. Type /help for the list; a space first sends it to the model.\n", token);
+                free(token);
+                free(trimmed);
+                continue;
+            }
+        } else if (!literal && trimmed[0] != '/') {
+            char *expanded = session_expand_inline_skills(cwd, trimmed, trusted);
+            if (expanded) {
+                free(trimmed);
+                trimmed = expanded;
+            }
         }
         agent_reset_cancel();
         ui.at_line_start = 1;

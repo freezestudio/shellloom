@@ -66,6 +66,8 @@ int ends_with(const char *s, const char *suffix);
 char *str_lower_dup(const char *s);
 void html_escape(StrBuf *out, const char *s);
 int run_capture(char *const argv[], const char *cwd, char **out, size_t *out_len);
+/* 同 run_capture，但合并 stderr 且 stdin 接 /dev/null（交互式 !command 使用）。 */
+int run_capture_merged(char *const argv[], const char *cwd, char **out, size_t *out_len);
 char *git_root(const char *cwd);
 int is_tty(FILE *f);
 

@@ -213,10 +213,11 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Anthropic adaptive thinking/`output_config.effort`/signature 往返/`cache_control`、最近消息断点与长命令 `cache_keepalive`；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
 | 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
 | 调用追踪 | `~/.shellloom/trace/<id>/` 保存每个请求/响应体与哈希、上下文编辑记录；`trace [ID] [--request N] [-o FILE] [--verify]` |
-| 其他子命令 | `skills` 列出当前目录可见技能；`stats` 汇总最近会话 token/费用；`gc` 清理旧 trash 与无主 trace（支持 `--dry-run`）；`models` 列出内置目录并支持 `--sync` 同步 models.dev 缓存；`check` 运行真实小回合自检 |
+| 其他子命令 | `sessions show` 查看单个会话详情与计数；`skills` 列出当前目录可见技能；`stats` 汇总最近会话 token/费用；`gc` 清理旧 trash 与无主 trace（支持 `--dry-run`）；`models` 列出内置目录并支持 `--sync` 同步 models.dev 缓存；`check` 运行真实小回合自检 |
 | 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
 | CLI 与凭据 | `login`/`logout`/`status`/`sessions`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`）；`--model/--effort/--provider/--api-base/--api-key-env` |
 | 交互式界面 | PTY 行编辑（历史、光标移动、退格、Ctrl 快捷键）、流式文本、工具调用/结果摘要、`/help` `/model` `/provider` `/effort` `/context` `/export` `/cost` `/status` `/quit`、Ctrl-C 中断回合 |
+| 用户命令与快捷上下文 | 交互 `!command` / `!!command`；`~/.shellloom/commands` 与项目 `.shellloom/commands` 的 Markdown 命令、按技能名调用、内置 `/init` `/review`、消息内联 `/skill` 展开（交互与 `-p` 均生效） |
 | 结构化提问 | 交互式会话按 `request_user_input`（默认开启）向模型提供 `request_user_input` 工具：最多 3 个问题、选项或自由文本、空行跳过；`--json`/无界面模式不暴露该工具 |
 | 扩展与策略 | `shell_environment_policy`、用户级 hooks（`on_session_start`/`on_session_end`/`pre_bash`/`post_bash`/`post_turn`）、`progress_updates` 提示词与静默提醒、`--json` `schema: 1` 事件流 |
 | 存储与统计 | 输出文件 >4MB 保留头尾各 2MB；transcript 中间截断并保留完整文件（截断按 UTF-8 字符边界，不产生乱码）；`meta.json` 计数器与上游字段命名一致 |
@@ -237,7 +238,6 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 交互输入图片（粘贴/拖入/文件名识别） | 未实现 | 可通过编辑 `transcript.json` 插入 `input_image`（本地路径或 data URL）；本地路径会冻结到 `image-blobs/` 并按 `image_max_bytes` 校验，但终端不做自动捕获 |
 | 异步提问与后续问题建议 `next_question` | 部分未实现 | 交互终端同步回答 `request_user_input`；后台异步 pending/多窗口与 Web/桌面的 `next_question` 建议未实现 |
 | 请求/响应 cache 细节 | 未实现 | 上游的 Anthropic adaptive thinking/`output_config.effort`、cache breakpoints、`cache_keepalive` 与 `input_transformations` 剪枝尚未对齐 |
-| 斜杠命令展开（`/init`、`/review`、技能命令）、`!command` 快捷上下文 | 未实现 | 仅保留交互斜杠命令子集 |
 | `reasoning_effort: "persistent"`、Responses timing 条目 | 未实现 | 会回退为 `high`；不发送 clock 工具 |
 | `print` 的 `--worktree` 等 | 未实现 | 无 worktree 管理；结构化事件流已通过 `--json` 提供 |
 | 原生 Windows | 未实现 | 仅 macOS / Linux |
@@ -262,7 +262,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   120 项单元检查
-  run_tests.sh  501 项端到端检查
+  run_tests.sh  530 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -280,7 +280,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；501 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 500 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；530 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 529 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；

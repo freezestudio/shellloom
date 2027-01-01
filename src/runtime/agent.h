@@ -91,6 +91,8 @@ int agent_save_config(Agent *a);
 void agent_journal(Agent *a, const char *kind, Json *fields);
 /* 在下一次模型调用前追加一条 developer 提示（立即进入 transcript）。 */
 void agent_add_note(Agent *a, const char *text);
+/* 交互时回合之间由用户直接分享的上下文（如 `!command` 的输出）；成功返回 0，会话被占用返回 -1。 */
+int agent_add_user_context(Agent *a, const char *text);
 void agent_log(Agent *a, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* 切换后重新加载 prompt.md */
 void agent_reload_prompt(Agent *a);

@@ -35,6 +35,20 @@ int session_trash(const char *dir);
 char *session_context_block(const char *cwd, int include_project);
 /* 列出当前目录可见技能（name / description / path），用于 `shellloom skills`。 */
 char *session_skills_text(const char *cwd, int include_project);
+/* 技能列表（所有目录，后面的覆盖前面的同名项）。 */
+typedef struct {
+    char *name;
+    char *description;
+    char *path;
+    int model_invocation;
+} SessionSkill;
+SessionSkill *session_skills(const char *cwd, int include_project, int *count);
+void session_skills_free(SessionSkill *skills, int count);
+/* 展开用户斜杠命令（~/.shellloom/commands 与项目 .shellloom/commands 下的 .md 文件、技能名、
+ * 内置 /init、/review）以及消息中提到的技能；无匹配返回 NULL。 */
+char *session_expand_command(const char *cwd, const char *text, int include_project);
+/* 仅供消息内联技能展开；无变化返回 NULL。 */
+char *session_expand_inline_skills(const char *cwd, const char *text, int include_project);
 /* 项目说明文件（AGENTS.md / CLAUDE.md），返回路径数组，数量写入 count。 */
 char **session_project_files(const char *cwd, int *count);
 

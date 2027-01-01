@@ -48,6 +48,10 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 | `/cost` | 显示当前状态行与模型/工具调用计数 |
 | `/status` | 显示会话路径、模型、协议、地址、工作目录、回合/条目数与密钥变量名 |
 | `/quit`、`/exit` | 离开会话 |
+| `!command` | 在本机 shell 运行命令，把输出作为上下文分享给模型（下一次消息时可见） |
+| `!!command` | 只运行命令并显示输出，不分享给模型 |
+| `/init`、`/review` | 内置用户命令：分别展开为“检查仓库并写 AGENTS.md”与“审查未提交改动”的模型请求 |
+| `/name [参数]` | 展开 `~/.shellloom/commands/NAME.md`、项目 `.shellloom/commands/NAME.md`（受信任时）或同名技能；`$ARGUMENTS` 会被参数替换。消息中内联的 `/skill-name` 也会追加技能提示 |
 
 说明：
 

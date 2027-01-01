@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <math.h>
 #include <pwd.h>
 #include <regex.h>
@@ -32,6 +33,8 @@
 #define USAGE_LIMIT_CODE "subscription_sharing_usage_limit_exceeded"
 
 static int regex_search_a(const char *pattern, const char *text, int icase);
+static int agent_lock_session(Agent *a);
+static void agent_unlock_session(Agent *a);
 static void hooks_event_simple(Agent *a, const char *event, const char *status, const char *summary);
 static int item_role_is(const Json *it, const char *role);
 static int request_user_input_enabled(const Agent *a);
@@ -661,6 +664,24 @@ static void flush_notes(Agent *a) {
 
 void agent_add_note(Agent *a, const char *text) {
     append_note(a, text ? text : "");
+}
+
+int agent_add_user_context(Agent *a, const char *text) {
+    int locked_here = a->lock_fd < 0;
+    if (locked_here) {
+        if (agent_lock_session(a) != 0) return -1;
+    }
+    agent_load_transcript_if_edited(a, "between turns");
+    flush_notes(a);
+    append_user(a, text);
+    Json *f = j_obj();
+    j_obj_set_str(f, "text", text);
+    j_obj_set_bool(f, "context_only", 1);
+    agent_journal(a, "user", f);
+    agent_save_transcript(a, 1);
+    if (a->edited_pending) agent_save_meta(a);
+    if (locked_here) agent_unlock_session(a);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ 计量与状态行 */
@@ -1817,7 +1838,22 @@ static void child_apply_env_policy(const Json *policy, const char *session_root)
         }
         free(name);
     }
-    clearenv();
+    /* macOS 没有 clearenv：先收集要清除的变量名再逐个 unsetenv。 */
+    {
+        char **names = NULL;
+        size_t nnames = 0;
+        for (char **e = environ; e && *e; e++) {
+            const char *eq = strchr(*e, '=');
+            if (!eq) continue;
+            names = xrealloc(names, (nnames + 1) * sizeof(char *));
+            names[nnames++] = xstrndup(*e, (size_t)(eq - *e));
+        }
+        for (size_t i = 0; i < nnames; i++) {
+            unsetenv(names[i]);
+            free(names[i]);
+        }
+        free(names);
+    }
     for (size_t i = 0; i < nkeep; i++) {
         putenv(keep[i]);
     }
