@@ -65,7 +65,7 @@ Json *provider_tools_spec(const char *user, int interactive, int allow_questions
 const char *provider_image_part_for(const char *provider);
 
 /* 一次模型调用。返回 0 成功；失败返回 -1 并填充 err。 */
-int provider_send(const Config *cfg, const char *prompt, const Json *items, const Json *tools,
+int provider_send(Config *cfg, const char *prompt, const Json *items, const Json *tools,
                   const char *session_id, const char *token,
                   ProviderDeltaFn on_delta, void *delta_ud, ModelReply *out, ProviderError *err);
 
@@ -88,5 +88,8 @@ int provider_valid_name(const char *name);
 int provider_responses_deepseek_compat(const Config *cfg);
 char *provider_trace_dir(const char *session_dir);
 void provider_trace_edit(const Config *cfg, const Json *fields);
+/* Anthropic prompt cache keepalive：用上次请求体 + max_tokens=0 刷新缓存；成功返回 0。 */
+int provider_anthropic_keepalive(Config *cfg, const char *token, long *input_tokens, long *cached_tokens,
+                                 long *write_tokens, long *output_tokens, int *hit);
 
 #endif

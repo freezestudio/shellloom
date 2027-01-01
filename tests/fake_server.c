@@ -337,6 +337,26 @@ static void responses_deepseek_reasoning_once(int fd) {
     (void)ev;
 }
 
+static void anth_slow_tool_once(int fd) {
+    sse_start(fd);
+    sse_data(fd, "message_start",
+             "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_slow\",\"type\":\"message\",\"role\":\"assistant\","
+             "\"model\":\"fake-claude\",\"content\":[],\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":10,"
+             "\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}");
+    sse_data(fd, "content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+    sse_data(fd, "content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Running.\"}}");
+    sse_data(fd, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+    sse_data(fd, "content_block_start",
+             "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_slow\","
+             "\"name\":\"bash\",\"input\":{}}}");
+    sse_data(fd, "content_block_delta",
+             "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"
+             "\"{\\\"command\\\":\\\"sleep 1.2\\\"}\"}}");
+    sse_data(fd, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":1}");
+    sse_data(fd, "message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}");
+    sse_data(fd, "message_stop", "{\"type\":\"message_stop\"}");
+}
+
 static void handle(int fd, const char *req, size_t reqlen) {
     /* 解析请求行与 body */
     const char *line_end = strstr(req, "\r\n");
@@ -352,7 +372,13 @@ static void handle(int fd, const char *req, size_t reqlen) {
                   "\"output\":6,\"cache_read\":0.3},\"limit\":{\"context\":777000}}}}}");
         return;
     }
-    (void)body;
+    if (body && strstr(body, "\"max_tokens\":0")) {
+        send_json(fd, 200, NULL,
+                  "{\"id\":\"msg_keep\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-claude\","
+                  "\"content\":[],\"stop_reason\":\"max_tokens\",\"usage\":{\"input_tokens\":40,"
+                  "\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":0,\"output_tokens\":0}}");
+        return;
+    }
 
     /* 按请求路径选择协议：/responses、/chat/completions、/v1/messages */
     int chat = is_chat(path);
@@ -422,6 +448,9 @@ static void handle(int fd, const char *req, size_t reqlen) {
         if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"true\\\"}");
         else if (g_count == 2) responses_final(fd, "Summary of earlier work.");
         else responses_final(fd, "Compacted and done.");
+    } else if (strcmp(g_scenario, "anth_slow") == 0) {
+        if (g_count == 1) anth_slow_tool_once(fd);
+        else anth_final(fd, "Keepalive done.");
     } else if (strcmp(g_scenario, "ask_once") == 0) {
         if (g_count == 1) responses_single_call(fd, "request_user_input", "{\\\"questions\\\":[{\\\"title\\\":\\\"Pick one?\\\",\\\"options\\\":[\\\"alpha\\\",\\\"beta\\\"]}]}");
         else responses_final(fd, "Question answered.");

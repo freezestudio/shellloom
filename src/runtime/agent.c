@@ -1280,6 +1280,53 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     return 1;
 }
 
+static void account_keepalive(Agent *a, long inp, long cached, long written, long out, int hit) {
+    double rin = 0, rcached = 0, rwrite = 0, rout = 0;
+    int rate_known = 0;
+    Json *pr = a->cfg.pricing_per_token;
+    if (pr && pr->type == J_OBJ) {
+        rin = j_get_num(pr, "input", 0);
+        rcached = j_get_num(pr, "cached_input", 0);
+        rwrite = j_get_num(pr, "cache_write", rin);
+        rout = j_get_num(pr, "output", 0);
+        rate_known = 1;
+    } else {
+        const PriceEntry *e = pricing_lookup(a->cfg.model);
+        if (e) {
+            long long above = e->long_above ? e->long_above : 272000;
+            if (e->has_long && inp > above) {
+                rin = e->long_input; rcached = e->long_cached_input; rwrite = e->long_cache_write; rout = e->long_output;
+            } else {
+                rin = e->input; rcached = e->cached_input; rwrite = e->cache_write; rout = e->output;
+            }
+            rate_known = 1;
+        }
+    }
+    double cost = 0;
+    if (rate_known) {
+        long plain = inp - cached - written;
+        if (plain < 0) plain = 0;
+        cost = (double)plain * rin + (double)cached * rcached + (double)written * rwrite + (double)out * rout;
+    } else meta_set_bool(a->meta, "cost_known", 0);
+    meta_add(a->meta, "input_tokens", (double)inp);
+    meta_add(a->meta, "cached_tokens", (double)cached);
+    meta_add(a->meta, "cache_write_tokens", (double)written);
+    meta_add(a->meta, "output_tokens", (double)out);
+    meta_set_num(a->meta, "cost_usd", round_n(meta_num(a->meta, "cost_usd") + cost, 1e6));
+    meta_add(a->meta, "cache_keepalives", 1);
+    meta_set_num(a->meta, "cache_keepalive_cost_usd", round_n(meta_num(a->meta, "cache_keepalive_cost_usd") + cost, 1e6));
+    Json *f = j_obj();
+    j_obj_set_bool(f, "ok", 1);
+    j_obj_set_bool(f, "hit", hit);
+    j_obj_set_num(f, "input_tokens", (double)inp);
+    j_obj_set_num(f, "cached_tokens", (double)cached);
+    j_obj_set_num(f, "cache_write_tokens", (double)written);
+    j_obj_set_num(f, "output_tokens", (double)out);
+    if (rate_known) j_obj_set_num(f, "cost_usd", round_n(cost, 1e6));
+    else j_obj_set_null(f, "cost_usd");
+    agent_journal(a, "cache_keepalive", f);
+}
+
 /* ------------------------------------------------------------------ 交互式 structured questions */
 
 static int request_user_input_enabled(const Agent *a) {
@@ -2011,6 +2058,8 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     g_child_pgid = pid;
     int status = 0, rc = -1, killed = 0;
     double deadline = mono_now() + (double)timeout;
+    double next_ka = 0;
+    int ka_count = 0;
     while (1) {
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
@@ -2039,6 +2088,33 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
             rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
             break;
+        }
+        if (a->cfg.anthropic_wire && a->cfg.cache_keepalive_s > 0 && a->cfg.cache_keepalive_s < 300 &&
+            !a->cfg.anthropic_keepalive_off) {
+            double now = mono_now();
+            if (next_ka == 0) next_ka = a->cfg.anthropic_wire_t0 + (double)a->cfg.cache_keepalive_s;
+            if (now >= next_ka && now < deadline) {
+                long cap = a->cfg.cache_keepalive_max > 0 ? a->cfg.cache_keepalive_max : 200;
+                if (ka_count < cap) {
+                    const char *env = config_key_env(&a->cfg);
+                    char *tok = auth_api_key(env);
+                    long kin = 0, kc = 0, kw = 0, kout = 0;
+                    int hit = 0;
+                    int kr = provider_anthropic_keepalive(&a->cfg, tok, &kin, &kc, &kw, &kout, &hit);
+                    free(tok);
+                    if (kr == 0) {
+                        account_keepalive(a, kin, kc, kw, kout, hit);
+                        ka_count++;
+                        next_ka = mono_now() + (double)a->cfg.cache_keepalive_s;
+                    } else {
+                        a->cfg.anthropic_keepalive_off = 1;
+                        Json *kf = j_obj();
+                        j_obj_set_bool(kf, "ok", 0);
+                        agent_journal(a, "cache_keepalive", kf);
+                        next_ka = 1e300;
+                    }
+                } else next_ka = 1e300;
+            }
         }
         usleep(10000);
     }

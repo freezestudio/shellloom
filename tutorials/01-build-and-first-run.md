@@ -39,10 +39,10 @@ make clean         # 删除 build/、二进制与测试产物
 ```text
 120 checks, 0 failures
 
-passed: 494, failed: 0
+passed: 501, failed: 0
 ```
 
-> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 494 项；没有 `python3` 时该项被跳过，为 493 项。
+> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 501 项；没有 `python3` 时该项被跳过，为 500 项。
 
 教程自带的两个离线示例可以单独验证：
 

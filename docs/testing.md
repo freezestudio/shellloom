@@ -10,7 +10,7 @@
 | 端到端测试 | `tests/run_tests.sh` | `./tests/run_tests.sh` | 为每个用例创建临时 `HOME` 与工作目录，启动 `tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
 | PTY 测试 | `tests/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里验证行编辑（退格、历史、Ctrl-C/Ctrl-U、斜杠命令） |
 
-`make test` 依次构建并运行以上全部测试；`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**120 项单元检查、494 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 493 项）。
+`make test` 依次构建并运行以上全部测试；`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**120 项单元检查、501 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 500 项）。
 
 ## 2. 假模型服务 `tests/fake_server`
 
@@ -57,6 +57,7 @@ curl -sN -X POST http://127.0.0.1:18765/v1/responses \
 | `compact_once` | 第一次工具调用、第二次返回摘要文本（上下文压缩）、第三次最终回复 |
 | `overflow_after_turn` | 第一次工具调用、第二次返回 `context_length_exceeded`，随后摘要并最终回复（overflow 兜底压缩） |
 | `ask_once` | 第一次返回 `request_user_input` 工具调用，第二次最终回复（交互式问答） |
+| `anth_slow` | Anthropic 第一次返回运行 `sleep 1.2` 的工具调用（期间可触发 cache keepalive），第二次最终回复 |
 
 ## 3. 端到端测试的隔离方式
 

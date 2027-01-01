@@ -61,6 +61,7 @@ void config_free(Config *cfg) {
     j_free(cfg->compaction); j_free(cfg->shell_environment_policy); j_free(cfg->gateway);
     j_free(cfg->model_defaults); j_free(cfg->model_options);
     free(cfg->trace_dir);
+    free(cfg->anthropic_wire);
     j_free(cfg->raw);
     memset(cfg, 0, sizeof(*cfg));
 }
@@ -156,6 +157,7 @@ static void apply_json(Config *cfg, const Json *data) {
     if ((v = j_get(data, "image_max_bytes")) && v->type == J_NUM) cfg->image_max_bytes = (long)v->u.num;
     if ((v = j_get(data, "bash_timeout_s")) && v->type == J_NUM) cfg->bash_timeout_s = (long)v->u.num;
     if ((v = j_get(data, "cache_keepalive_s")) && v->type == J_NUM) cfg->cache_keepalive_s = (long)v->u.num;
+    if ((v = j_get(data, "cache_keepalive_max")) && v->type == J_NUM) cfg->cache_keepalive_max = (long)v->u.num;
     if ((v = j_get(data, "stream_idle_timeout_ms")) && v->type == J_NUM) cfg->stream_idle_timeout_ms = (long)v->u.num;
     if ((v = j_get(data, "request_max_retries")) && v->type == J_NUM) cfg->request_max_retries = (long)v->u.num;
     if ((v = j_get(data, "stream_max_retries")) && v->type == J_NUM) cfg->stream_max_retries = (long)v->u.num;

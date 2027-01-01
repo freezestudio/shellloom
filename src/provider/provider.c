@@ -2881,7 +2881,7 @@ static int anth_parse_input(const AnthBlock *b, Json **out_input) {
     return 0;
 }
 
-static int anth_send(const Config *cfg, const char *prompt, const Json *items, const Json *tools,
+static int anth_send(Config *cfg, const char *prompt, const Json *items, const Json *tools,
                      const char *session_id, const char *token, ProviderDeltaFn on_delta, void *delta_ud,
                      ModelReply *out, ProviderError *err) {
     (void)session_id;
@@ -2910,6 +2910,8 @@ static int anth_send(const Config *cfg, const char *prompt, const Json *items, c
     Json *body = anth_build_body(cfg, prompt, items, tools, streaming);
     char *payload = j_stringify_compact(body);
     j_free(body);
+    free(cfg->anthropic_wire);
+    cfg->anthropic_wire = NULL;
     double t0 = mono_now();
     HttpResult hr;
     AnthStream st;
@@ -3033,6 +3035,15 @@ static int anth_send(const Config *cfg, const char *prompt, const Json *items, c
         ret = 0;
     }
 cleanup:
+    if (ret == 0 && out->ncalls > 0 && cfg->cache_keepalive_s > 0 && cfg->cache_keepalive_s < 300 &&
+        !cfg->anthropic_keepalive_off) {
+        long ct = out->cached_tokens + out->cache_write_tokens;
+        if (ct > 0) {
+            cfg->anthropic_wire = xstrdup(payload);
+            cfg->anthropic_wire_t0 = t0;
+            cfg->anthropic_cache_tokens = ct;
+        }
+    }
     if (streaming) sse_free(&st.sse);
     anth_stream_free(&st);
     http_result_free(&hr);
@@ -3042,9 +3053,55 @@ cleanup:
     return ret;
 }
 
+int provider_anthropic_keepalive(Config *cfg, const char *token, long *input_tokens, long *cached_tokens,
+                                 long *write_tokens, long *output_tokens, int *hit) {
+    if (!cfg || !cfg->anthropic_wire || !token || !*token) return -1;
+    Json *body = j_parse(cfg->anthropic_wire, strlen(cfg->anthropic_wire), NULL);
+    if (!body || body->type != J_OBJ) { j_free(body); return -1; }
+    j_obj_set_num(body, "max_tokens", 0);
+    j_obj_del(body, "stream");
+    char *payload = j_stringify_compact(body);
+    j_free(body);
+    char *base = xstrdup(cfg->api_base && *cfg->api_base ? cfg->api_base : provider_default_api_base(SL_PROVIDER_ANTHROPIC));
+    size_t bl = strlen(base);
+    while (bl > 0 && base[bl - 1] == '/') base[--bl] = '\0';
+    char *url = xasprintf("%s/v1/messages", base);
+    free(base);
+    char *xkey = xasprintf("x-api-key: %s", token);
+    const char *headers[] = {"Content-Type: application/json", xkey, "anthropic-version: 2023-06-01", NULL};
+    HttpResult hr;
+    int rc = http_post(url, headers, payload, strlen(payload), SL_NAME "/" SL_VERSION, 30, NULL, NULL, &hr);
+    free(url); free(xkey); free(payload);
+    if (rc != 0 || hr.status < 200 || hr.status >= 300) {
+        if (hr.status == 400 || hr.status == 404 || hr.status == 422) cfg->anthropic_keepalive_off = 1;
+        http_result_free(&hr);
+        return -1;
+    }
+    Json *resp = j_parse(hr.body ? hr.body : "", hr.body_len, NULL);
+    http_result_free(&hr);
+    if (!resp || resp->type != J_OBJ) { j_free(resp); return -1; }
+    Json *u = j_get(resp, "usage");
+    long raw_in = 0, rd = 0, wr = 0, out = 0;
+    if (u && u->type == J_OBJ) {
+        raw_in = (long)j_get_num(u, "input_tokens", 0);
+        rd = (long)j_get_num(u, "cache_read_input_tokens", 0);
+        wr = (long)j_get_num(u, "cache_creation_input_tokens", 0);
+        out = (long)j_get_num(u, "output_tokens", 0);
+    }
+    j_free(resp);
+    int h = (rd >= cfg->anthropic_cache_tokens) && wr == 0 && out == 0;
+    if (hit) *hit = h;
+    if (input_tokens) *input_tokens = raw_in + rd + wr;
+    if (cached_tokens) *cached_tokens = rd;
+    if (write_tokens) *write_tokens = wr;
+    if (output_tokens) *output_tokens = out;
+    if (!h) { free(cfg->anthropic_wire); cfg->anthropic_wire = NULL; }
+    return 0;
+}
+
 /* ------------------------------------------------------------------ 入口与 transcript 工具 */
 
-int provider_send(const Config *cfg, const char *prompt, const Json *items, const Json *tools,
+int provider_send(Config *cfg, const char *prompt, const Json *items, const Json *tools,
                   const char *session_id, const char *token,
                   ProviderDeltaFn on_delta, void *delta_ud, ModelReply *out, ProviderError *err) {
     reply_init(out);

@@ -34,6 +34,7 @@ typedef struct {
     long image_max_bytes;
     long bash_timeout_s;
     long cache_keepalive_s;
+    long cache_keepalive_max;
     long stream_idle_timeout_ms;
     long request_max_retries;
     long stream_max_retries;
@@ -53,6 +54,10 @@ typedef struct {
     Json *raw;                   /* 完整会话 config.json 对象 */
     char *trace_dir;             /* 运行时：该会话的 call trace 目录，不写入 config.json */
     long trace_turn;             /* 运行时：当前回合号，供 trace 记录 */
+    char *anthropic_wire;        /* 运行时：最近一次带工具调用的 Anthropic 请求体 */
+    double anthropic_wire_t0;    /* 该请求开始时间（mono_now） */
+    long anthropic_cache_tokens; /* 上次响应缓存读+写 token */
+    int anthropic_keepalive_off; /* 保持连接失败后停止刷新 */
 } Config;
 
 /* 运行时默认值（容器模式） */

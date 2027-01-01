@@ -111,7 +111,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 - thinking/effort：非旧模型（如 Claude Opus 5.5 / Sonnet 5 / Haiku 5.5）发送 `thinking: {"type":"adaptive"}`（有 `reasoning_summary` 时加 `display: "summarized"`）与 `output_config: {"effort": <reasoning_effort>}`；`effort: none/off` 发送 `thinking: {"type":"disabled"}`，`persistent` 回退为 `high`；旧 4.x 模型不发送 adaptive thinking/output_config；
 - `stream`：默认 true。
 
-模型返回的 thinking / redacted_thinking 块保存在规范条目的 `anthropic_thinking` 字段里，并在后续请求中回传。长命令运行期间自动刷新 Anthropic prompt cache（`cache_keepalive_s`）尚未实现。
+模型返回的 thinking / redacted_thinking 块保存在规范条目的 `anthropic_thinking` 字段里，并在后续请求中回传。若上次响应含工具调用且命中缓存，长命令运行期间会按 `cache_keepalive_s`（需 0 < s < 300，默认 240）发送相同请求体 + `max_tokens: 0` 刷新缓存，次数受 `cache_keepalive_max`（默认 200）限制；刷新用量计入 token/费用并记录 `cache_keepalive` journal，缓存未命中或刷新失败后停止当前命令的刷新。
 
 响应解析（`anth_sse_event` / `anth_consume`）：
 

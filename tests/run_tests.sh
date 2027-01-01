@@ -627,6 +627,18 @@ check_not_has "$(req_chunk 1 "$REQLOG")" '"name":"request_user_input"' "disabled
 check_has "$(req_chunk 1 "$REQLOG")" 'Tool: bash.' "prompt keeps singular tool line when disabled"
 stop_server
 
+new_case anth_keepalive anth_slow
+printf '{"cache_keepalive_s":1}\n' > "$HOME_DIR/config.json"
+run_anth "keep alive"
+check_eq "$RC" "0" "anthropic keepalive exit code"
+check_file_eq "$CASE/stdout" "Keepalive done." "anthropic keepalive stdout"
+check_file_has "$(sd)/log/journal.jsonl" '"kind":"cache_keepalive"' "anthropic keepalive journal"
+check_file_has "$(sd)/log/journal.jsonl" '"ok":true,"hit":true' "anthropic keepalive hit"
+check_file_has "$(sd)/.state/meta.json" '"cache_keepalives": 1' "anthropic keepalive counter"
+check_eq "$(req_count "$REQLOG")" "3" "anthropic keepalive made three requests"
+check_has "$(req_chunk 2 "$REQLOG")" '"max_tokens":0' "anthropic keepalive request uses max_tokens 0"
+stop_server
+
 # ------------------------------------------------------------------ 15j. 上下文压缩与 overflow 兜底
 new_case compact_enabled compact_once
 printf '{"compaction":{"enabled":true,"threshold_tokens":50,"reserve_tokens":10,"keep_recent_tokens":1},"context_window":1000}\n' > "$HOME_DIR/config.json"
