@@ -299,6 +299,32 @@ static void responses_reasoning_once(int fd) {
              "\"arguments\":\"{\\\"command\\\":\\\"echo reasoned > reasoned.txt\\\"}\"}],\"usage\":{\"input_tokens\":88,\"output_tokens\":13}}}");
 }
 
+static void responses_deepseek_reasoning_once(int fd) {
+    char ev[4096];
+    sse_start(fd);
+    sse_data(fd, "response.output_item.done",
+             "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_ds\","
+             "\"content\":[{\"type\":\"reasoning_text\",\"text\":\"DeepSeek thinking.\"}]}}");
+    sse_data(fd, "response.reasoning_text.delta",
+             "{\"type\":\"response.reasoning_text.delta\",\"delta\":\"DeepSeek thinking.\"}");
+    sse_data(fd, "response.output_item.done",
+             "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_ds\","
+             "\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Running a command.\","
+             "\"annotations\":[],\"logprobs\":[]}]}}");
+    sse_data(fd, "response.output_item.done",
+             "{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_ds\","
+             "\"call_id\":\"call_ds\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ds-reasoned > ds.txt\\\"}\"}}");
+    sse_data(fd, "response.completed",
+             "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds\",\"model\":\"deepseek-flash\",\"status\":\"completed\","
+             "\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_ds\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"DeepSeek thinking.\"}]},"
+             "{\"type\":\"message\",\"id\":\"msg_ds\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\","
+             "\"text\":\"Running a command.\",\"annotations\":[],\"logprobs\":[]}]},{\"type\":\"function_call\",\"id\":\"fc_ds\","
+             "\"call_id\":\"call_ds\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ds-reasoned > ds.txt\\\"}\"}],"
+             "\"usage\":{\"input_tokens\":70,\"input_tokens_details\":{\"cached_tokens\":10},\"output_tokens\":12,"
+             "\"output_tokens_details\":{\"reasoning_tokens\":5}}}}");
+    (void)ev;
+}
+
 static void handle(int fd, const char *req, size_t reqlen) {
     /* 解析请求行与 body */
     const char *line_end = strstr(req, "\r\n");
@@ -365,6 +391,9 @@ static void handle(int fd, const char *req, size_t reqlen) {
         else responses_final(fd, "Long command finished.");
     } else if (strcmp(g_scenario, "reasoning_once") == 0) {
         if (g_count == 1) responses_reasoning_once(fd);
+        else responses_final(fd, "Reasoning round trip done.");
+    } else if (strcmp(g_scenario, "deepseek_reasoning_once") == 0) {
+        if (g_count == 1) responses_deepseek_reasoning_once(fd);
         else responses_final(fd, "Reasoning round trip done.");
     } else if (strcmp(g_scenario, "final_only") == 0) {
         if (anth) anth_final(fd, "Anthropic reply."); else if (chat) chat_final(fd, "Chat reply."); else responses_final(fd, "Responses reply.");

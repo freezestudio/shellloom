@@ -15,6 +15,29 @@
 
 /* ------------------------------------------------------------------ 小工具 */
 
+static void url_host_lower(const char *url, char *out, size_t n) {
+    out[0] = '\0';
+    if (!url) return;
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    size_t i = 0;
+    while (*p && *p != '/' && *p != ':' && *p != '?' && i + 1 < n) {
+        out[i++] = (char)tolower((unsigned char)*p++);
+    }
+    out[i] = '\0';
+}
+
+static int host_is_domain(const char *host, const char *domain) {
+    size_t hl = strlen(host), dl = strlen(domain);
+    if (hl == dl && strcmp(host, domain) == 0) return 1;
+    return hl > dl && host[hl - dl - 1] == '.' && strcmp(host + hl - dl, domain) == 0;
+}
+
+static int host_ends_with(const char *host, const char *suffix) {
+    size_t hl = strlen(host), sl = strlen(suffix);
+    return hl >= sl && strcmp(host + hl - sl, suffix) == 0;
+}
+
 static char *content_plain(const Json *content) {
     if (!content) return xstrdup("");
     if (content->type == J_STR) return xstrdup(content->u.str);
@@ -567,13 +590,94 @@ static const char *claude_model_slice(const char *model) {
 
 /* ------------------------------------------------------------------ Responses */
 
-static Json *responses_wire_items(const Json *items) {
+/* DeepSeek 的 Responses API 是无状态实现，不支持 include / store / prompt_cache_key /
+ * parallel_tool_calls / service_tier，推理条目使用纯文本 content 而不是 encrypted_content。
+ * 按官方地址（deepseek.com）或模型名识别，避免把不兼容字段发给 DeepSeek。 */
+static int responses_deepseek_compat(const Config *cfg) {
+    const char *base = (cfg->api_base && *cfg->api_base) ? cfg->api_base
+                                                         : provider_default_api_base(SL_PROVIDER_RESPONSES);
+    char host[256];
+    url_host_lower(base, host, sizeof(host));
+    if (host_is_domain(host, "deepseek.com")) return 1;
+    const char *model = cfg->model ? cfg->model : "";
+    const char *slash = strrchr(model, '/');
+    if (slash) model = slash + 1;
+    return strncmp(model, "deepseek-", 9) == 0;
+}
+
+static char *reasoning_content_text(const Json *content) {
+    StrBuf sb;
+    sb_init(&sb);
+    if (!content) return sb_detach(&sb);
+    if (content->type == J_STR) {
+        if (content->u.str) sb_add(&sb, content->u.str);
+    } else if (content->type == J_ARR) {
+        for (size_t i = 0; i < j_len(content); i++) {
+            Json *part = j_arr_get(content, i);
+            if (!part || part->type != J_OBJ) continue;
+            const char *text = j_get_str(part, "text");
+            if (text) sb_add(&sb, text);
+        }
+    }
+    return sb_detach(&sb);
+}
+
+static int reasoning_has_plain_content(const Json *it) {
+    char *text = reasoning_content_text(j_get(it, "content"));
+    int ok = text && *text;
+    free(text);
+    return ok;
+}
+
+/* DeepSeek 只接受 input_text / output_text 文本块里的 type 与 text，
+ * 不接受 Responses 返回的 annotations / logprobs，也不接受 message 的 phase。 */
+static Json *deepseek_message_content(const Json *content) {
+    if (!content) return j_arr();
+    if (content->type != J_ARR) return j_dup(content);
+    Json *out = j_arr();
+    for (size_t i = 0; i < j_len(content); i++) {
+        Json *part = j_arr_get(content, i);
+        if (!part || part->type != J_OBJ) continue;
+        const char *pt = j_get_str(part, "type");
+        const char *text = j_get_str(part, "text");
+        if (text && pt && (strcmp(pt, "output_text") == 0 || strcmp(pt, "input_text") == 0 ||
+                           strcmp(pt, "text") == 0)) {
+            Json *clean = j_obj();
+            j_obj_set_str(clean, "type", strcmp(pt, "text") == 0 ? "input_text" : pt);
+            j_obj_set_str(clean, "text", text);
+            j_arr_push(out, clean);
+        } else {
+            j_arr_push(out, j_dup(part));
+        }
+    }
+    return out;
+}
+
+static Json *responses_wire_items(const Json *items, int deepseek) {
     Json *out = j_arr();
     for (size_t i = 0; i < j_len(items); i++) {
         Json *it = j_arr_get(items, i);
         if (!it || it->type != J_OBJ) continue;
         const char *t = j_get_str(it, "type");
         if (t && strcmp(t, "reasoning") == 0) {
+            if (deepseek) {
+                char *text = reasoning_content_text(j_get(it, "content"));
+                if (!text || !*text) {
+                    free(text);
+                    continue;
+                }
+                Json *cp = j_obj();
+                j_obj_set_str(cp, "type", "reasoning");
+                Json *parts = j_arr();
+                Json *part = j_obj();
+                j_obj_set_str(part, "type", "reasoning_text");
+                j_obj_set_str(part, "text", text);
+                j_arr_push(parts, part);
+                j_obj_set(cp, "content", parts);
+                j_arr_push(out, cp);
+                free(text);
+                continue;
+            }
             if (!j_get_str(it, "encrypted_content")) continue;
             Json *cp = j_dup(it);
             j_obj_del(cp, "id");
@@ -586,6 +690,11 @@ static Json *responses_wire_items(const Json *items) {
             j_obj_del(cp, "id");
             j_obj_del(cp, "reasoning_content");
         }
+        if (deepseek && t && strcmp(t, "message") == 0) {
+            j_obj_del(cp, "phase");
+            Json *content = j_get(cp, "content");
+            if (content) j_obj_set(cp, "content", deepseek_message_content(content));
+        }
         j_arr_push(out, cp);
     }
     return out;
@@ -593,28 +702,36 @@ static Json *responses_wire_items(const Json *items) {
 
 static Json *responses_body(const Config *cfg, const char *prompt, const Json *items, const Json *tools,
                             const char *session_id) {
+    int deepseek = responses_deepseek_compat(cfg);
     char *model = deployment_name(cfg->model, cfg->accounts);
     Json *body = j_obj();
     j_obj_set_str(body, "model", model);
     free(model);
     j_obj_set_str(body, "instructions", prompt ? prompt : "");
-    j_obj_set(body, "input", responses_wire_items(items));
+    j_obj_set(body, "input", responses_wire_items(items, deepseek));
     j_obj_set(body, "tools", j_dup(tools));
-    int parallel = cfg->parallel_tool_calls;
-    j_obj_set_bool(body, "parallel_tool_calls", parallel);
+    if (!deepseek) j_obj_set_bool(body, "parallel_tool_calls", cfg->parallel_tool_calls);
     Json *reasoning = j_obj();
     const char *effort = cfg->reasoning_effort ? cfg->reasoning_effort : "medium";
     if (strcmp(effort, "persistent") == 0) effort = "high";
     j_obj_set_str(reasoning, "effort", effort);
-    if (cfg->reasoning_summary && *cfg->reasoning_summary) j_obj_set_str(reasoning, "summary", cfg->reasoning_summary);
+    if (!deepseek && cfg->reasoning_summary && *cfg->reasoning_summary) {
+        j_obj_set_str(reasoning, "summary", cfg->reasoning_summary);
+    }
     j_obj_set(body, "reasoning", reasoning);
-    j_obj_set_bool(body, "store", 0);
-    Json *include = j_arr();
-    j_arr_push(include, j_str("reasoning.encrypted_content"));
-    j_obj_set(body, "include", include);
+    if (!deepseek) {
+        j_obj_set_bool(body, "store", 0);
+        Json *include = j_arr();
+        j_arr_push(include, j_str("reasoning.encrypted_content"));
+        j_obj_set(body, "include", include);
+    }
     j_obj_set_bool(body, "stream", cfg->stream ? 1 : 0);
-    if (cfg->service_tier && *cfg->service_tier) j_obj_set_str(body, "service_tier", cfg->service_tier);
-    if (cfg->prompt_cache_key && session_id) j_obj_set_str(body, "prompt_cache_key", session_id);
+    if (!deepseek && cfg->service_tier && *cfg->service_tier) {
+        j_obj_set_str(body, "service_tier", cfg->service_tier);
+    }
+    if (!deepseek && cfg->prompt_cache_key && session_id) {
+        j_obj_set_str(body, "prompt_cache_key", session_id);
+    }
     if (cfg->max_output_tokens > 0) j_obj_set_num(body, "max_output_tokens", (double)cfg->max_output_tokens);
     return body;
 }
@@ -722,11 +839,20 @@ static void responses_sse_event(void *ud, const char *event, const char *data) {
             sb_add(&st->delta_text, delta);
             if (st->on_delta) st->on_delta("text", delta, st->delta_ud);
         }
-    } else if (strcmp(kind, "response.reasoning_summary_text.delta") == 0) {
+    } else if (strcmp(kind, "response.reasoning_text.delta") == 0 ||
+               strcmp(kind, "response.reasoning_summary_text.delta") == 0) {
         const char *delta = j_get_str(d, "delta");
         if (delta && *delta) {
             sb_add(&st->reasoning_buf, delta);
             if (st->on_delta) st->on_delta("reasoning", delta, st->delta_ud);
+        }
+    } else if ((strcmp(kind, "response.reasoning_text.done") == 0 ||
+                strcmp(kind, "response.reasoning_summary_text.done") == 0) &&
+               st->reasoning_buf.len == 0) {
+        const char *text = j_get_str(d, "text");
+        if (text && *text) {
+            sb_add(&st->reasoning_buf, text);
+            if (st->on_delta) st->on_delta("reasoning", text, st->delta_ud);
         }
     }
     j_free(d);
@@ -799,7 +925,16 @@ static void responses_consume(const Json *response, const Config *cfg, ModelRepl
             const char *role = j_get_str(it, "role");
             if (t && strcmp(t, "reasoning") == 0) {
                 const char *enc = j_get_str(it, "encrypted_content");
-                if (cfg->keep_reasoning_items && enc) {
+                if (!out->reasoning_text || !*out->reasoning_text) {
+                    char *rt = reasoning_content_text(j_get(it, "content"));
+                    if (rt && *rt) {
+                        free(out->reasoning_text);
+                        out->reasoning_text = rt;
+                    } else {
+                        free(rt);
+                    }
+                }
+                if (cfg->keep_reasoning_items && (enc || reasoning_has_plain_content(it))) {
                     Json *cp = j_obj();
                     static const char *keys[] = {"type", "id", "summary", "encrypted_content", "content", NULL};
                     for (int k = 0; keys[k]; k++) {
@@ -873,7 +1008,7 @@ static int responses_send(const Config *cfg, const char *prompt, const Json *ite
     free(base);
     char *auth = token ? xasprintf("Authorization: Bearer %s", token) : NULL;
     char *sessh = NULL;
-    if (cfg->prompt_cache_key && session_id) {
+    if (!responses_deepseek_compat(cfg) && cfg->prompt_cache_key && session_id) {
         char *uuid = uuid_dashed_from_hex(session_id);
         sessh = xasprintf("session_id: %s", uuid);
         free(uuid);
@@ -998,18 +1133,6 @@ cleanup:
 
 /* ------------------------------------------------------------------ Chat Completions */
 
-static void url_host_lower(const char *url, char *out, size_t n) {
-    out[0] = '\0';
-    if (!url) return;
-    const char *p = strstr(url, "://");
-    p = p ? p + 3 : url;
-    size_t i = 0;
-    while (*p && *p != '/' && *p != ':' && *p != '?' && i + 1 < n) {
-        out[i++] = (char)tolower((unsigned char)*p++);
-    }
-    out[i] = '\0';
-}
-
 static void model_slug_lower(const char *model, char *out, size_t n) {
     const char *s = model ? model : "";
     const char *slash = strrchr(s, '/');
@@ -1019,17 +1142,6 @@ static void model_slug_lower(const char *model, char *out, size_t n) {
         out[i++] = (char)tolower((unsigned char)*s++);
     }
     out[i] = '\0';
-}
-
-static int host_ends_with(const char *host, const char *suffix) {
-    size_t hl = strlen(host), sl = strlen(suffix);
-    return hl >= sl && strcmp(host + hl - sl, suffix) == 0;
-}
-
-static int host_is_domain(const char *host, const char *domain) {
-    size_t hl = strlen(host), dl = strlen(domain);
-    if (hl == dl && strcmp(host, domain) == 0) return 1;
-    return hl > dl && host[hl - dl - 1] == '.' && strcmp(host + hl - dl, domain) == 0;
 }
 
 static int chat_expects_reasoning_back(const Config *cfg, const char *host, const char *slug) {

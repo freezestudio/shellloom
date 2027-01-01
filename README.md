@@ -28,7 +28,7 @@ make tutorial-check   # 运行教程中的两个离线示例
   - 系统提示词与上游 `prompt.md` 一致（含 `{transcript_path}` / `{image_part}` 展开）；
   - 每轮后追加状态行：`[harness] turn N | context X tokens | total in A (cached B) out C | $cost | M min elapsed`；
   - 模型可以直接编辑 `$SESSION/transcript.json`（删除、缩写、重排、追加内容）；框架用 SHA-256 检测文件变化，在下一次请求前采纳，并在 API 拒绝该编辑时自动回退到上次被接受的 transcript。
-- **三家模型协议**：`openai-responses`、`anthropic`（Messages API）、`openai-chat`（Chat Completions，兼容 DeepSeek / Kimi / GLM / MiniMax / Qwen / OpenRouter / Groq / Mistral 等）。支持 SSE 流式与非流式 JSON、工具调用、推理/思考块往返、provider 专属字段映射与重试。
+- **三家模型协议**：`openai-responses`（含 DeepSeek Responses API 兼容）、`anthropic`（Messages API）、`openai-chat`（Chat Completions，兼容 Kimi / GLM / MiniMax / Qwen / OpenRouter / Groq / Mistral 等，也保留 DeepSeek Chat 兼容）。支持 SSE 流式与非流式 JSON、工具调用、推理/思考块往返、provider 专属字段映射与重试。
 - **计量表**：内置 53 个模型的价格表（含长上下文阶梯价）与 62 个模型的上下文窗口表；统计输入/缓存/缓存写/输出/推理 token 与费用，支持 `max_turns`、`max_cost_usd`。
 - **健壮性**：
   - 429 / 408 / 409 / 5xx / 流中断 / 网络失败 / 空回复 / 流内 `error` 事件的重试与退避；
@@ -74,9 +74,10 @@ shellloom login openai --default      # 或 anthropic / deepseek / kimi / openro
 # 也可以只设环境变量：OPENAI_API_KEY / ANTHROPIC_API_KEY / ...
 ```
 
-密钥保存在 `~/.shellloom/auth.json`（权限 `0600`），不会写入日志或 transcript。也支持自定义服务：
+密钥保存在 `~/.shellloom/auth.json`（权限 `0600`），不会写入日志或 transcript。内置 `deepseek` 预设使用官方 Responses API（`https://api.deepseek.com`，`deepseek-flash` / `deepseek-v4-pro`）。也支持自定义服务：
 
 ```bash
+# 仍想走 Chat Completions 的 DeepSeek：
 shellloom --provider openai-chat --api-base https://api.deepseek.com/v1 \
   --api-key-env DEEPSEEK_API_KEY --model deepseek-v4-pro
 ```
@@ -173,10 +174,10 @@ SHELLLOOM_SESSION=/freehand shellloom
 | `{"type":"message","role":"assistant","id":...,"content":[{"type":"output_text","text":"..."}]}` | 助手文本 |
 | `{"type":"function_call","id":...,"call_id":"...","name":"bash","arguments":"{...}"}` | 工具调用 |
 | `{"type":"function_call_output","call_id":"...","output":"..."}` | 工具结果 |
-| `{"type":"reasoning","id":...,"summary":[...],"encrypted_content":"..."}` | Responses 加密推理；Anthropic 的思考块保存在同一类型条目的 `anthropic_thinking` 字段中 |
+| `{"type":"reasoning","id":...,"summary":[...],"encrypted_content":"..."}` | Responses 推理：OpenAI 使用 `summary`/`encrypted_content`，DeepSeek 使用纯文本 `content`（`reasoning_text` 块）；Anthropic 的思考块保存在同一类型条目的 `anthropic_thinking` 字段中 |
 | assistant 消息的 `reasoning_content` 字段 | Chat Completions 推理模型的思考内容（可回传给 DeepSeek/Kimi 等要求的服务） |
 
-发送给 Anthropic 或 Chat 时实时转换（工具 ID 规范化、消息合并、thinking 签名回填、`reasoning_content` 回传等），收到回复后再转换回规范条目。这意味着：**`transcript.json` 始终是唯一可编辑的上下文来源**，模型删改任何条目都会在下次请求中生效；但手工构造非 Responses 原生的条目时，需要遵循以上规范形状。上游的 `freehand` 会话目录**不能**直接当作 ShellLoom 会话读取。
+发送给 DeepSeek、Anthropic 或 Chat 时实时转换（省略 DeepSeek Responses 不支持的字段、工具 ID 规范化、消息合并、thinking 签名回填、`reasoning_content` 回传等），收到回复后再转换回规范条目。这意味着：**`transcript.json` 始终是唯一可编辑的上下文来源**，模型删改任何条目都会在下次请求中生效；但手工构造非 Responses 原生的条目时，需要遵循以上规范形状。上游的 `freehand` 会话目录**不能**直接当作 ShellLoom 会话读取。
 
 ---
 
@@ -191,7 +192,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 循环与停止条件 | `max_turns`、`max_cost_usd`、`stopped_refusal`、`context_full`、`stopped_usage_limit`、空回复最多重试 3 次、不完整输出（`length`/`max_tokens`）继续 |
 | 计量 | 53 个模型价格 + 长上下文阶梯价、`pricing_per_token` 覆盖、缓存读/写 token、推理 token、provider 上报费用、状态行格式化 |
 | 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
-| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返；Anthropic thinking/signature 往返；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化 |
+| 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Anthropic thinking/signature 往返；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化 |
 | 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
 | 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
 | CLI 与凭据 | `login`/`logout`/`status`/`sessions`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`）；`--model/--effort/--provider/--api-base/--api-key-env` |
@@ -238,7 +239,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   90 项单元检查
-  run_tests.sh  323 项端到端检查
+  run_tests.sh  353 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -256,13 +257,14 @@ tutorials/
 make test
 ```
 
-当前基线：**90 项单元检查全部通过；323 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 322 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**90 项单元检查全部通过；353 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 352 项）。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
 - 项目信任与 `AGENTS.md` 加载、容器式会话目录（含缺失目录/文件快速失败）、非流式 JSON、`--json` 事件流（会话/回合/文本/工具/重试/用量/结果、错误退出、续跑/分叉、stderr 干净）、UTF-8 安全截断与会话标题、`/model` journal 字段、`login/status/doctor/logout`；
+- DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、纯文本 reasoning 与 `response.reasoning_text.delta` 往返）；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。
 

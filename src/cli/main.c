@@ -34,7 +34,7 @@ static const Service SERVICES[] = {
     {"openrouter", "OpenRouter", SL_PROVIDER_CHAT, "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5"},
     {"aimlapi", "AI/ML API", SL_PROVIDER_CHAT, "AIMLAPI_API_KEY", "https://api.aimlapi.com/v1", "anthropic/claude-opus-5.5"},
     {"gemini", "Google Gemini", SL_PROVIDER_CHAT, "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-4-neon"},
-    {"deepseek", "DeepSeek", SL_PROVIDER_CHAT, "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", "deepseek-flash"},
+    {"deepseek", "DeepSeek", SL_PROVIDER_RESPONSES, "DEEPSEEK_API_KEY", "https://api.deepseek.com", "deepseek-flash"},
     {"kimi", "Moonshot Kimi", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.ai/v1", "kimi-k3.1-pro"},
     {"kimi-cn", "Moonshot Kimi (CN)", SL_PROVIDER_CHAT, "MOONSHOT_API_KEY", "https://api.moonshot.cn/v1", "kimi-k3.1-pro"},
     {"qwen", "Alibaba Qwen", SL_PROVIDER_CHAT, "DASHSCOPE_API_KEY", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen3.8-max"},

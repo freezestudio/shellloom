@@ -82,10 +82,10 @@ main()
 | `message`（`user`/`developer`/`assistant`） | 用户消息、harness 状态行/提示、助手文本；内容为 `input_text`/`output_text` 等 part 数组 |
 | `function_call` | 工具调用：`call_id`、`name`、`arguments` |
 | `function_call_output` | 工具结果：`call_id`、`output` |
-| `reasoning` | Responses 加密推理；Anthropic 思考块保存在同一类型条目的 `anthropic_thinking` 字段 |
+| `reasoning` | Responses 推理（OpenAI 为 `summary`/`encrypted_content`，DeepSeek 为纯文本 `content` / `reasoning_text`）；Anthropic 思考块保存在同一类型条目的 `anthropic_thinking` 字段 |
 | assistant 的 `reasoning_content` | Chat Completions 推理模型的思考文本（供 DeepSeek/Kimi 等回传） |
 
-发送给 Anthropic 或 Chat Completions 时，`provider.c` 实时转换（工具 ID 规范化、消息合并、thinking 签名回填、`reasoning_content` 回传等），收到回复后再转回规范条目。
+发送给 DeepSeek、Anthropic 或 Chat Completions 时，`provider.c` 实时转换（DeepSeek Responses 省略不兼容字段、纯文本 reasoning 回传、工具 ID 规范化、消息合并、thinking 签名回填、`reasoning_content` 回传等），收到回复后再转回规范条目。
 
 ## 6. 上下文编辑协议
 

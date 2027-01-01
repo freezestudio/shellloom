@@ -44,7 +44,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 
 ## 3. OpenAI Responses（`openai-responses`）
 
-请求：`POST {api_base}/responses`，头包含 `Authorization: Bearer <token>`；开启 `prompt_cache_key` 时还会带 `session_id: <uuid>` 头。
+请求：`POST {api_base}/responses`，头包含 `Authorization: Bearer <token>`；开启 `prompt_cache_key` 时还会带 `session_id: <uuid>` 头（DeepSeek 兼容模式不发这个头）。
 
 请求体由 `responses_body()` 构造：
 
@@ -52,23 +52,26 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 |---|---|
 | `model` | 配置的模型名（经过 `deployment_name()` 处理账户前缀） |
 | `instructions` | 展开占位符后的 `prompt.md` |
-| `input` | 规范条目经 `responses_wire_items()`：去掉 `id` 与 `reasoning_content`；`reasoning` 条目只在有 `encrypted_content` 时发送，并去掉 `anthropic_thinking` |
+| `input` | 规范条目经 `responses_wire_items()`：去掉 `id` 与 `reasoning_content`；`reasoning` 条目在 OpenAI 下只有带 `encrypted_content` 才发送，在 DeepSeek 下发送纯文本 `content`（`reasoning_text` 块）；都去掉 `anthropic_thinking` |
 | `tools` | `provider_tools_spec()` 生成的 bash 工具（函数名、描述、JSON Schema） |
-| `parallel_tool_calls` | 配置开关，默认 true |
-| `reasoning` | `{"effort": <reasoning_effort>, "summary": <reasoning_summary>}`；`persistent` 回退为 `high` |
-| `store` | 固定 `false` |
-| `include` | `["reasoning.encrypted_content"]` |
+| `parallel_tool_calls` | 配置开关，默认 true（DeepSeek 省略） |
+| `reasoning` | OpenAI：`{"effort": <reasoning_effort>, "summary": <reasoning_summary>}`；DeepSeek：只发送 `effort`；`persistent` 回退为 `high` |
+| `store` | 固定 `false`（DeepSeek 省略） |
+| `include` | `["reasoning.encrypted_content"]`（DeepSeek 省略） |
 | `stream` | 配置项，默认 true |
-| `prompt_cache_key` | 开启时等于会话 id |
+| `prompt_cache_key` | 开启时等于会话 id（DeepSeek 省略） |
 | `max_output_tokens` | 大于 0 时发送 |
-| `service_tier` | 配置了才发送 |
+| `service_tier` | 配置了才发送（DeepSeek 省略） |
 
 响应解析（`responses_sse_event` / `responses_consume`）：
 
-- 流式事件中 `response.output_item.done` 收集输出条目，`response.completed` 给出完整 response（含 usage）；失败事件设置 `failed`；
-- `output` 中的 `message`、`function_call`、`reasoning` 转成规范条目；`reasoning` 在 `keep_reasoning_items` 为真且带 `encrypted_content` 时保留；
+- 流式事件中 `response.output_item.done` 收集输出条目，`response.completed` / `response.incomplete` 给出完整 response（含 usage），`response.failed` 设置 `failed`；不依赖 `data: [DONE]`；
+- 流式文本 `response.output_text.delta` 与思考文本 `response.reasoning_text.delta` / `response.reasoning_summary_text.delta`（以及无 delta 时的 `.done` 文本）会被聚合与转发；
+- `output` 中的 `message`、`function_call`、`reasoning` 转成规范条目；`reasoning` 在 `keep_reasoning_items` 为真且带 `encrypted_content` 或纯文本 `content` 时保留；
 - 助手消息里的 `refusal` 标记为拒绝；文本聚合为 `reply`；
 - usage：`input_tokens`、`input_tokens_details.cached_tokens`、`cache_write_tokens`、`output_tokens`、`output_tokens_details.reasoning_tokens` 等归一化。
+
+**DeepSeek Responses 兼容**：当 `api_base` 主机是 `deepseek.com`（含子域），或模型名（去掉 `provider/` 前缀后）以 `deepseek-` 开头时，`responses_body()` 按 DeepSeek 官方兼容表省略 `include`、`store`、`parallel_tool_calls`、`service_tier`、`prompt_cache_key`、`reasoning.summary`，也不发送 `session_id` 头。DeepSeek 的 `reasoning` 条目使用纯文本 `content`（`reasoning_text` 块）而不是 `summary`/`encrypted_content`；回传前会把消息里的 `phase` 与 `output_text` 的 `annotations`/`logprobs` 去掉，只保留 `type`/`text` 文本块。官方地址是 `https://api.deepseek.com`（`POST /responses`，不带 `/v1`），支持 `deepseek-flash` 与 `deepseek-v4-pro`；API 无状态，ShellLoom 每次发送完整 `input` 历史，正好匹配。
 
 ## 4. OpenAI Chat Completions（`openai-chat`）
 

@@ -12,7 +12,7 @@ ShellLoom 只实现三种请求格式，用 `--provider` 或会话配置里的 `
 | `anthropic` | `https://api.anthropic.com` | `POST {api_base}/v1/messages` | `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
 | `openai-chat` | 无（必须显式指定） | `POST {api_base}/chat/completions` | 无（用 `--api-key-env` 指定） | 无（必须用 `--model` 指定） |
 
-`openai-chat` 兼容大多数 OpenAI Chat Completions 风格的服务（DeepSeek、Kimi、GLM、MiniMax、Qwen、OpenRouter、Groq、Mistral 等）。模型名称必须与服务商一致。
+`openai-responses` 兼容 DeepSeek 官方 Responses API（`https://api.deepseek.com`，详见第 7 章）；`openai-chat` 兼容大多数 OpenAI Chat Completions 风格的服务（Kimi、GLM、MiniMax、Qwen、OpenRouter、Groq、Mistral 等，也仍可用于 DeepSeek）。模型名称必须与服务商一致。
 
 ## 2. 保存 API key：`login` / `logout` / `status`
 
@@ -45,7 +45,7 @@ shellloom logout deepseek        # 删除已保存的 DeepSeek key；不带参�
 | `openrouter` | openai-chat | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | `anthropic/claude-opus-5.5` |
 | `aimlapi` | openai-chat | `AIMLAPI_API_KEY` | `https://api.aimlapi.com/v1` | `anthropic/claude-opus-5.5` |
 | `gemini` | openai-chat | `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-4-neon` |
-| `deepseek` | openai-chat | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1` | `deepseek-flash` |
+| `deepseek` | openai-responses | `DEEPSEEK_API_KEY` | `https://api.deepseek.com` | `deepseek-flash` |
 | `kimi` | openai-chat | `MOONSHOT_API_KEY` | `https://api.moonshot.ai/v1` | `kimi-k3.1-pro` |
 | `kimi-cn` | openai-chat | `MOONSHOT_API_KEY` | `https://api.moonshot.cn/v1` | `kimi-k3.1-pro` |
 | `qwen` | openai-chat | `DASHSCOPE_API_KEY` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `qwen3.8-max` |
@@ -58,20 +58,24 @@ shellloom logout deepseek        # 删除已保存的 DeepSeek key；不带参�
 | `groq` | openai-chat | `GROQ_API_KEY` | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` |
 | `mistral` | openai-chat | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | `mistral-large-4` |
 
-预设只是方便起步；服务商更新模型后，用 `--model` 或会话里的 `/model` 换成你账号可用的名称即可。
+预设只是方便起步；服务商更新模型后，用 `--model` 或会话里的 `/model` 换成你账号可用的名称即可。DeepSeek 预设使用官方 Responses API：请求 `POST https://api.deepseek.com/responses`，文档模型为 `deepseek-flash` 与 `deepseek-v4-pro`（注意地址不带 `/v1`）。ShellLoom 会自动省略 DeepSeek 不支持的字段并适配纯文本 reasoning。
 
 ## 4. 通过 CLI 选择协议与模型
 
 新建会话时可直接覆盖：
 
 ```bash
-# 自定义 OpenAI 兼容服务（DeepSeek 示例）
+# DeepSeek（官方 Responses API；内置 deepseek 预设已使用此配置）
 SHELLLOOM_HOME=/tmp/sl-demo-home DEEPSEEK_API_KEY=sk-... \
-  ./shellloom --provider openai-chat \
-    --api-base https://api.deepseek.com/v1 \
+  ./shellloom --provider openai-responses \
+    --api-base https://api.deepseek.com \
     --api-key-env DEEPSEEK_API_KEY \
     --model deepseek-flash \
     -p "列出当前目录的文件"
+
+# 仍想走 Chat Completions：
+# ./shellloom --provider openai-chat --api-base https://api.deepseek.com/v1 \
+#   --api-key-env DEEPSEEK_API_KEY --model deepseek-v4-pro ...
 ```
 
 可用参数：
@@ -122,7 +126,7 @@ kill $ANTH_PID
 
 - 默认是 `high`；`--effort low`、`/effort xhigh` 等可调整。
 - 上游的 `persistent` 在本实现中会回退为 `high`。
-- Responses 协议把 effort 写入 `reasoning.effort`；Chat 协议按主机与模型映射到各厂商字段；Anthropic 协议在本实现中不发送 effort / thinking 配置（只回传模型返回的 thinking 块）。细节在 `src/provider/provider.c`。
+- Responses 协议把 effort 写入 `reasoning.effort`（DeepSeek 接受 `none`/`low`/`high`/`max`，并把 `medium`/`xhigh` 映射到 `high`）；Chat 协议按主机与模型映射到各厂商字段；Anthropic 协议在本实现中不发送 effort / thinking 配置（只回传模型返回的 thinking 块）。细节在 `src/provider/provider.c`。
 
 ## 7. 费用、上下文窗口与限额
 

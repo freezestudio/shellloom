@@ -61,6 +61,10 @@ shellloom status
 
 `openai-chat` 没有默认模型。加上 `--model`（交互会话用 `/model NAME` 切换，但创建前仍需先给出模型）。
 
+### DeepSeek 使用哪个协议与地址？
+
+内置 `shellloom login deepseek` 使用官方 Responses API：`provider: openai-responses`、`api_base: https://api.deepseek.com`（请求 `POST /responses`，不要加 `/v1`）、模型 `deepseek-flash` 或 `deepseek-v4-pro`。ShellLoom 会对 DeepSeek 自动省略不支持的字段并按纯文本 reasoning 内容往返；如果手动指定的地址带了 `/v1`，请改为不带 `/v1` 的官方地址。仍想使用 Chat Completions 时显式传 `--provider openai-chat --api-base https://api.deepseek.com/v1` 即可。
+
 ### 明明保存了 key 还是 401 / 认证失败
 
 环境变量优先于 `auth.json`：检查当前 shell 是否设置了一个旧/错误的同名变量（如 `DEEPSEEK_API_KEY`）；用 `shellloom status` 看密钥来源；必要时 `shellloom logout <service>` 后重新 `login`。同时确认 `--api-base` 与 `--provider` 匹配该服务。

@@ -384,6 +384,38 @@ check_not_has "$REQ2" '"id":"rs_1"' "reasoning item id stripped on send"
 check_not_has "$REQ2" '"id":"fc_r"' "function call id stripped on send"
 stop_server
 
+# ------------------------------------------------------------------ 15b. DeepSeek Responses API 兼容
+new_case deepseek_responses deepseek_reasoning_once
+MODEL=deepseek-flash
+run_resp "think deepseek then act"
+check_eq "$RC" "0" "deepseek responses exit code"
+check_file_eq "$CASE/stdout" "Reasoning round trip done." "deepseek responses stdout"
+check_file_eq "$WORK/ds.txt" "ds-reasoned" "deepseek responses tool ran"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" '"type": "reasoning"' "deepseek reasoning kept in transcript"
+check_file_has "$SD/transcript.json" '"type": "reasoning_text"' "deepseek reasoning content kept in transcript"
+check_file_has "$SD/.state/meta.json" '"reasoning_tokens": 5' "deepseek reasoning tokens recorded"
+REQ1="$(req_chunk 1 "$REQLOG")"
+check_has "$REQ1" 'POST /v1/responses HTTP/1.1' "deepseek responses endpoint"
+check_has "$REQ1" '"reasoning":{"effort":"high"}' "deepseek reasoning effort sent"
+check_has "$REQ1" '"stream":true' "deepseek streaming requested"
+check_not_has "$REQ1" '"include"' "deepseek request omits include"
+check_not_has "$REQ1" '"store"' "deepseek request omits store"
+check_not_has "$REQ1" '"parallel_tool_calls"' "deepseek request omits parallel_tool_calls"
+check_not_has "$REQ1" '"prompt_cache_key"' "deepseek request omits prompt_cache_key"
+check_not_has "$REQ1" 'session_id:' "deepseek request omits session_id header"
+check_not_has "$REQ1" '"summary"' "deepseek request omits reasoning summary"
+REQ2="$(req_chunk 2 "$REQLOG")"
+check_has "$REQ2" '"type":"reasoning"' "deepseek reasoning item sent back"
+check_has "$REQ2" '"type":"reasoning_text","text":"DeepSeek thinking."' "deepseek plain-text reasoning content sent back"
+check_not_has "$REQ2" '"id":"rs_ds"' "deepseek reasoning id stripped"
+check_not_has "$REQ2" '"encrypted_content"' "deepseek request omits encrypted_content"
+check_not_has "$REQ2" '"summary"' "deepseek request omits reasoning summary on resend"
+check_not_has "$REQ2" '"phase"' "deepseek message phase stripped"
+check_not_has "$REQ2" '"annotations"' "deepseek message annotations stripped"
+check_not_has "$REQ2" '"logprobs"' "deepseek message logprobs stripped"
+stop_server
+
 # ------------------------------------------------------------------ 16. 采纳手工编辑的 transcript
 new_case edit basic
 run_resp "first task"
@@ -573,6 +605,18 @@ check_eq "$RC" "0" "logout exit code"
 check_not_has "$(cat "$HOME_DIR/auth.json")" "sk-test-123" "logout removed saved key"
 client logout openai
 check_has "$(cat "$CASE/stdout")" "No saved key" "second logout reports nothing saved"
+
+new_bare_case deepseek_preset
+GRC=0
+printf 'sk-ds-123\n' | env SHELLLOOM_HOME="$HOME_DIR" "$BIN" login deepseek --default > "$CASE/stdout" 2> "$CASE/stderr" || GRC=$?
+check_eq "$GRC" "0" "deepseek login exit code"
+check_file_has "$HOME_DIR/config.json" '"openai-responses"' "deepseek preset uses Responses API"
+check_file_has "$HOME_DIR/config.json" '"https://api.deepseek.com"' "deepseek preset uses official base URL"
+check_file_has "$HOME_DIR/config.json" '"deepseek-flash"' "deepseek preset model"
+check_file_has "$HOME_DIR/auth.json" '"DEEPSEEK_API_KEY": "sk-ds-123"' "deepseek key saved"
+( cd "$WORK" && env -u DEEPSEEK_API_KEY SHELLLOOM_HOME="$HOME_DIR" "$BIN" status > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "deepseek status exit code"
+check_has "$(cat "$CASE/stdout")" "openai-responses · deepseek-flash · https://api.deepseek.com" "deepseek status shows Responses defaults"
 
 # ------------------------------------------------------------------ 23. 交互式（管道输入）
 new_case repl basic
