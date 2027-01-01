@@ -9,11 +9,12 @@ endif
 CFLAGS ?= -O2 -g
 # 源码按职责分层（见 README“代码结构”），头文件按模块目录加入包含路径。
 INCLUDES := -Isrc/core -Isrc/config -Isrc/provider -Isrc/runtime -Isrc/ui -Isrc/cli -Isrc/generated
-CFLAGS += -std=c11 -Wall -Wextra $(INCLUDES) $(CURL_CFLAGS)
+CFLAGS += -std=c11 -Wall -Wextra -MMD -MP $(INCLUDES) $(CURL_CFLAGS)
 LDLIBS += $(CURL_LIBS) -lm
 
 SRC := $(sort $(wildcard src/*/*.c))
 OBJ := $(patsubst src/%.c,build/%.o,$(SRC))
+DEPS := $(OBJ:.o=.d)
 BIN := shellloom
 
 all: $(BIN)
@@ -29,7 +30,7 @@ tests/fake_server: tests/fake_server.c
 	$(CC) -O2 -Wall -Wextra -o $@ $<
 
 # 单元测试只链接库式模块，不链接 CLI、终端界面与会话循环。
-UNIT_EXCLUDE := build/cli/main.o build/ui/repl.o build/ui/lineedit.o build/runtime/session.o build/runtime/agent.o
+UNIT_EXCLUDE := build/cli/main.o build/ui/repl.o build/ui/lineedit.o build/runtime/session.o build/runtime/agent.o build/runtime/events.o
 tests/test_unit: tests/test_unit.c $(OBJ)
 	$(CC) $(CFLAGS) -o $@ tests/test_unit.c $(filter-out $(UNIT_EXCLUDE),$(OBJ)) $(LDLIBS)
 
@@ -44,5 +45,7 @@ tutorial-check: $(BIN) tests/fake_server
 
 clean:
 	rm -rf build $(BIN) tests/fake_server tests/test_unit
+
+-include $(DEPS)
 
 .PHONY: all test tutorial-check clean

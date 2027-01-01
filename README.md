@@ -22,7 +22,7 @@ make tutorial-check   # 运行教程中的两个离线示例
 
 ## 特性速览
 
-- **纯 C11 实现**：约 9,700 行 C；运行期只依赖 libc/POSIX 与 libcurl（HTTPS + SSE）。JSON 解析/序列化、SHA-256、行编辑器、SSE 解析均为自带实现。
+- **纯 C11 实现**：约 9,900 行 C；运行期只依赖 libc/POSIX 与 libcurl（HTTPS + SSE）。JSON 解析/序列化、SHA-256、行编辑器、SSE 解析均为自带实现。
 - **和上游一致的核心哲学**：
   - 唯一工具 `bash`：`bash -lc` 在 `workdir` 中运行，模型按调用传 `timeout_s`，超时杀整个进程组；
   - 系统提示词与上游 `prompt.md` 一致（含 `{transcript_path}` / `{image_part}` 展开）；
@@ -38,6 +38,7 @@ make tutorial-check   # 运行教程中的两个离线示例
   - 同一会话的跨进程锁（`flock`）；
   - `SIGINT` 终止模型流与子进程组，收尾 transcript 并返回 130。
 - **会话与导出**：完整保留上游布局（`prompt.md`、`config.json`、`task.md`、`transcript.json`、`log/journal.jsonl`、`log/harness.log`、`log/outputs/`、`log/result.md`、`.state/meta.json`、`.state/transcript.last_good.json`），支持 `sessions` 列表/导出 Markdown 或 HTML/删除、`-c` 续跑、`--resume`、`--fork`。
+- **无界面 JSON 事件流**：`shellloom --json -p ...`（或配合 `SHELLLOOM_SESSION`）在 stdout 逐行输出 JSON 事件（`session`、`turn_start`、`text_delta` / `reasoning_delta`、`usage`、`tool_call`、`tool_result`、`retry`、`result`），适合脚本与外部 UI 消费；该模式下 stderr 不输出人类可读日志。
 - **上下文块**：环境信息、用户级 `~/.shellloom/AGENTS.md`、项目级 `AGENTS.md`/`CLAUDE.md`（带信任机制）、技能列表（`~/.agents/skills`、`~/.shellloom/skills`、项目技能目录）。
 - **交互界面**：自带的终端行编辑器（历史、方向键、Ctrl-A/E/K/U/C/D、UTF-8 退格、真实 PTY 已验证）、流式输出、工具调用预览、`/help` `/model` `/provider` `/effort` `/context` `/export` `/cost` `/status` `/quit`。
 
@@ -84,9 +85,26 @@ shellloom --provider openai-chat --api-base https://api.deepseek.com/v1 \
 
 ```bash
 shellloom -p "fix the failing test"      # 过程输出到 stderr，最终总结输出到 stdout
+shellloom --json -p "fix the failing test"  # stdout 输出 JSON Lines 事件流
 shellloom -p - < task.txt                # 从标准输入读取任务
 shellloom -c -p "now add a test"         # 继续当前目录的最近会话
 ```
+
+### JSON 事件流
+
+在无界面模式（`-p` 或 `SHELLLOOM_SESSION`）加 `--json` 时，stdout 每一行是一个完整的 JSON 对象，涵盖会话信息、回合开始、流式文本/推理、用量、工具调用/结果、重试以及最终结果。常见事件形状：
+
+```json
+{"type":"session","session_id":"20270101-073000-abc123","session_dir":"...","model":"...","provider":"openai-responses","resumed":false,"interactive":false}
+{"type":"turn_start","turn":1}
+{"type":"text_delta","turn":1,"text":"I will create the file."}
+{"type":"usage","turn":1,"context_tokens":100,"input_tokens":100,"cached_tokens":20,"cache_write_tokens":0,"output_tokens":15,"reasoning_tokens":0,"cost_usd":0,"cost_known":false}
+{"type":"tool_call","turn":1,"name":"bash","arguments":{"command":"echo hello"},"output_path":".../log/outputs/t001_c1.txt"}
+{"type":"tool_result","turn":1,"name":"bash","arguments":{"command":"echo hello"},"output":"hello\n[exit 0, 0.0s]"}
+{"type":"result","session_id":"...","status":"done","summary":"All done.","exit_code":0,"turns":2,"model_calls":2,"input_tokens":250,"cached_tokens":50}
+```
+
+`result` 始终是最后一条事件（包括失败与提前退出的情况），其中 `status` / `summary` / `exit_code` 与进程退出码对应。交互模式不接受 `--json`。
 
 ### 3. 交互运行
 
@@ -193,7 +211,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 斜杠命令展开（`/init`、`/review`、技能命令）、`!command` 快捷上下文 | 未实现 | 仅保留交互斜杠命令子集 |
 | `shell_environment_policy` 环境过滤 | 部分 | 字段被解析但不生效；bash 继承当前环境并额外设置 `SHELLLOOM_SESSION` |
 | `reasoning_effort: "persistent"`、Responses timing 条目 | 未实现 | 会回退为 `high`；不发送 clock 工具 |
-| `print` 的 `--json` 事件流、`--worktree` 等 | 未实现 | 无结构化事件输出 |
+| `print` 的 `--worktree` 等 | 未实现 | 无 worktree 管理；结构化事件流已通过 `--json` 提供 |
 | 原生 Windows | 未实现 | 仅 macOS / Linux |
 | transcript 图片“查看”编辑的专用 journal 字段 | 简化 | 会采纳图片追加，但不会额外统计 `viewed_images` |
 | 工具输出截断单位 | 差异 | 按字节截断（上游按 Unicode 字符）；完整输出仍保留在 `log/outputs/` |
@@ -208,7 +226,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 src/
   cli/          main.c              CLI 与子命令（login/status/sessions/doctor/运行模式）
   ui/           repl.c lineedit.c   交互式终端界面、斜杠命令、流式展示、raw-mode 行编辑器
-  runtime/      agent.c session.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出
+  runtime/      agent.c session.c events.c  循环、状态/transcript、bash 工具、账本、重试、锁；会话目录、上下文块、技能扫描、导出；JSON 事件流
   provider/     provider.c         Responses / Anthropic / Chat 的请求构造、SSE/JSON 解析与转换
   config/       config.c auth.c    会话配置、全局设置、信任、价格/窗口查询；auth.json 密钥存储与隐藏输入
   core/         util.c json.c sha256.c http.c   动态字符串与文件/路径工具、JSON DOM、SHA-256、libcurl POST/流式回调/取消
@@ -216,7 +234,7 @@ src/
 tests/
   fake_server.c 本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
   test_unit.c   86 项单元检查
-  run_tests.sh  254 项端到端检查
+  run_tests.sh  289 项端到端检查
   test_pty.py   可选的真实 PTY 行编辑测试（仅测试阶段使用 Python）
 docs/
   architecture.md 模块分层、调用链、数据格式与扩展点
@@ -234,13 +252,13 @@ tutorials/
 make test
 ```
 
-当前基线：**86 项单元检查全部通过；254 项端到端检查全部通过**。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**86 项单元检查全部通过；289 项端到端检查全部通过**。端到端测试使用 `tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
-- 项目信任与 `AGENTS.md` 加载、容器式会话目录、非流式 JSON、`login/status/doctor/logout`；
+- 项目信任与 `AGENTS.md` 加载、容器式会话目录、非流式 JSON、`--json` 事件流（会话/回合/文本/工具/重试/用量/结果、错误退出、容器模式）、`login/status/doctor/logout`；
 - 交互式管道输入与真实 PTY 行编辑（退格、上箭头历史、Ctrl-C、Ctrl-U、`/cost`、`/quit`）；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。
 

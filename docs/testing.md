@@ -10,7 +10,7 @@
 | 端到端测试 | `tests/run_tests.sh` | `./tests/run_tests.sh` | 为每个用例创建临时 `HOME` 与工作目录，启动 `tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
 | PTY 测试 | `tests/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里验证行编辑（退格、历史、Ctrl-C/Ctrl-U、斜杠命令） |
 
-`make test` 依次构建并运行以上全部测试。当前基线：**86 项单元检查、254 项端到端检查**，全部通过。
+`make test` 依次构建并运行以上全部测试。当前基线：**86 项单元检查、289 项端到端检查**，全部通过。
 
 ## 2. 假模型服务 `tests/fake_server`
 

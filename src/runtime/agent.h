@@ -12,12 +12,14 @@
 typedef struct Agent Agent;
 
 typedef struct {
+    void (*session_start)(int resumed, void *ud);
     void (*log)(const char *message, void *ud);
     void (*model_call)(long turn, void *ud);
     void (*delta)(const char *kind, const char *text, void *ud);
     void (*tool_start)(const char *name, const Json *args, const char *output_path, void *ud);
     void (*tool_end)(const char *name, const Json *args, const char *result, void *ud);
     void (*retry)(const char *reason, double wait_s, int attempt, int max_attempts, void *ud);
+    void (*usage)(long turn, const Json *meta, void *ud);
     void *ud;
 } AgentCallbacks;
 
@@ -42,6 +44,8 @@ struct Agent {
     int state_loaded;
     int interactive;
     int log_stderr;
+    int quiet_stderr;          /* JSON 事件模式：不向 stderr 写人类可读日志 */
+    int resumed;               /* 最近一次 agent_start() 是否恢复了已有状态 */
     char *shell_user;
     AgentCallbacks cb;
     int lock_fd;

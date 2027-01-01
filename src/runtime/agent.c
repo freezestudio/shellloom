@@ -98,7 +98,7 @@ void agent_log(Agent *a, const char *fmt, ...) {
         fclose(f);
     }
     free(path);
-    if (a->log_stderr) {
+    if (a->log_stderr && !a->quiet_stderr) {
         fprintf(stderr, "%s\n", line);
         fflush(stderr);
     }
@@ -368,6 +368,7 @@ static void load_config(Agent *a) {
 
 int agent_start(Agent *a) {
     int resumed = load_state(a);
+    a->resumed = resumed;
     a->state_loaded = 1;
     load_config(a);
     agent_reload_prompt(a);
@@ -1442,6 +1443,7 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
         meta_set_bool(a->meta, "transcript_edit_pending", 0);
         j_obj_del(a->meta, "transcript_edit_tail");
         account_reply(a, &reply);
+        if (a->cb.usage) a->cb.usage(meta_long(a->meta, "turn"), a->meta, a->cb.ud);
         if (reply.refused) {
             char *msg;
             if (reply.refusal_category) {
@@ -1722,6 +1724,7 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
     } else {
         agent_log(a, "resumed at turn %ld (%zu items)", meta_long(a->meta, "turn"), j_len(a->items));
     }
+    if (a->cb.session_start) a->cb.session_start(resumed, a->cb.ud);
     char *status = NULL, *summary = NULL;
     run_turn(a, 0, &status, &summary);
     if (!status) status = xstrdup("error");
@@ -1794,9 +1797,10 @@ int agent_run_headless_message(Agent *a, const char *task, char **status_out, ch
         return 1;
     }
     a->log_stderr = 1;
-    if (!a->state_loaded) agent_start(a);
+    int resumed = a->state_loaded ? a->resumed : agent_start(a);
     agent_log(a, "start: model=%s effort=%s api=%s", a->cfg.model ? a->cfg.model : "",
               a->cfg.reasoning_effort ? a->cfg.reasoning_effort : "", a->cfg.api_base ? a->cfg.api_base : "");
+    if (a->cb.session_start) a->cb.session_start(resumed, a->cb.ud);
     char *status = NULL, *summary = NULL;
     agent_submit(a, task, 0, &status, &summary);
     if (!status) status = xstrdup("error");

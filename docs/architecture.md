@@ -16,7 +16,7 @@
 src/
 ├── cli/          main.c             命令行入口、子命令、会话选择
 ├── ui/           repl.c lineedit.c  交互界面与终端行编辑
-├── runtime/      agent.c session.c  智能体循环、工具执行、会话目录与上下文块
+├── runtime/      agent.c session.c events.c  智能体循环、工具执行、会话目录与上下文块、JSON 事件流
 ├── provider/     provider.c         三种模型协议的请求构造、响应解析与格式转换
 ├── config/       config.c auth.c    会话/全局配置、价格表查询、API key 存储
 ├── core/         util.c json.c sha256.c http.c   通用工具、JSON、哈希、HTTP POST
@@ -40,6 +40,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、bash 工具、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
+| 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件：挂接 `AgentCallbacks`，输出 `session`/`turn_start`/`text_delta`/`reasoning_delta`/`usage`/`tool_call`/`tool_result`/`retry`/`result` |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类 |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
@@ -70,7 +71,7 @@ main()
  └─ 写 log/result.md，打印最终回复（stdout）与过程（stderr）
 ```
 
-交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。
+交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件，并关闭 stderr 日志。
 
 ## 5. Transcript 的规范格式
 

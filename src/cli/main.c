@@ -3,6 +3,7 @@
 #include "agent.h"
 #include "auth.h"
 #include "config.h"
+#include "events.h"
 #include "http.h"
 #include "lineedit.h"
 #include "repl.h"
@@ -81,6 +82,7 @@ static void print_help(FILE *f) {
         "  --provider NAME     openai-responses | anthropic | openai-chat (new sessions)\n"
         "  --api-base URL      API base address (new sessions)\n"
         "  --api-key-env VAR   environment variable holding the API key\n"
+        "  --json              headless only: emit JSON Lines events on stdout\n"
         "  -h, --help          show this help\n"
         "  --version           show version\n"
         "\n"
@@ -481,15 +483,19 @@ static void apply_overrides_agent(Agent *a, const Json *ov) {
     if (changed) agent_save_config(a);
 }
 
-static int run_headless_new(const char *cwd, Json *cfgjson, const char *task) {
+static int headless_fail(int json_mode, const char *message, int code) {
+    fprintf(stderr, "%s\n", message);
+    if (json_mode) events_result(NULL, "error", message, code);
+    return code;
+}
+
+static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, int json_mode) {
     if (!task || !*task) {
-        fprintf(stderr, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.\n");
-        return 1;
+        return headless_fail(json_mode, "No task: give it after -p, or use `shellloom -p -` and write it to standard input.", 1);
     }
     char *dir = session_create(cwd, 0, cfgjson);
     if (!dir) {
-        fprintf(stderr, "Could not create a session directory.\n");
-        return 1;
+        return headless_fail(json_mode, "Could not create a session directory.", 1);
     }
     Config check;
     memset(&check, 0, sizeof(check));
@@ -499,6 +505,7 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task) {
     config_free(&check);
     if (problem) {
         fprintf(stderr, "%s\n", problem);
+        if (json_mode) events_result(NULL, "error", problem, 1);
         free(problem);
         rm_rf(dir);
         free(dir);
@@ -522,9 +529,13 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task) {
     write_file_atomic(tpath, taskmd, strlen(taskmd), 0644);
     free(tpath); free(taskmd); free(context);
     Agent *a = agent_new(dir, 0);
+    EventStream *events = json_mode ? events_attach(a) : NULL;
     char *status = NULL, *summary = NULL;
     int rc = agent_run_headless(a, &status, &summary);
-    if (summary && *summary) {
+    if (json_mode) {
+        events_result(a, status, summary, rc);
+        events_free(events);
+    } else if (summary && *summary) {
         FILE *out = rc == 0 ? stdout : stderr;
         fprintf(out, "%s\n", summary);
     }
@@ -635,7 +646,7 @@ int main(int argc, char **argv) {
     int start = 1;
     if (argc >= 2 && strcmp(argv[1], "run") == 0) start = 2;
 
-    int has_print = 0, cont = 0, fork_flag = 0, has_resume = 0;
+    int has_print = 0, cont = 0, fork_flag = 0, has_resume = 0, json_mode = 0;
     const char *print_task = NULL;
     const char *resume_id = NULL;
     Json *ov = overrides_new();
@@ -663,6 +674,8 @@ int main(int argc, char **argv) {
             resume_id = argv[++i];
         } else if (strcmp(arg, "--fork") == 0) {
             fork_flag = 1;
+        } else if (strcmp(arg, "--json") == 0) {
+            json_mode = 1;
         } else if (strcmp(arg, "--model") == 0 || strcmp(arg, "--effort") == 0 || strcmp(arg, "--provider") == 0 ||
                    strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); return 2; }
@@ -689,6 +702,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Unknown provider %s; choose openai-responses, anthropic or openai-chat.\n", prov_override);
         return 2;
     }
+    const char *env_session = getenv("SHELLLOOM_SESSION");
+    int container_mode = !has_print && !cont && !has_resume && npos == 0 && env_session && *env_session;
+    if (json_mode && !has_print && !container_mode) {
+        fprintf(stderr, "--json is only supported in headless mode (with -p, or with SHELLLOOM_SESSION).\n");
+        return 2;
+    }
 
     char cwdbuf[PATH_MAX];
     if (!getcwd(cwdbuf, sizeof(cwdbuf))) {
@@ -699,12 +718,17 @@ int main(int argc, char **argv) {
     char *cwd = xstrdup(realpath(cwdbuf, resolved) ? resolved : cwdbuf);
 
     /* 容器式运行：SHELLLOOM_SESSION 指定目录且没有给出任务 */
-    const char *env_session = getenv("SHELLLOOM_SESSION");
-    if (!has_print && !cont && !has_resume && npos == 0 && env_session && *env_session) {
+    if (container_mode) {
         Agent *a = agent_new(env_session, 0);
+        EventStream *events = json_mode ? events_attach(a) : NULL;
         char *status = NULL, *summary = NULL;
         int rc = agent_run_headless(a, &status, &summary);
-        if (summary && *summary) fprintf(rc == 0 ? stdout : stderr, "%s\n", summary);
+        if (json_mode) {
+            events_result(a, status, summary, rc);
+            events_free(events);
+        } else if (summary && *summary) {
+            fprintf(rc == 0 ? stdout : stderr, "%s\n", summary);
+        }
         free(status); free(summary);
         agent_free(a);
         free(cwd);
@@ -759,9 +783,15 @@ int main(int argc, char **argv) {
             Agent *a = agent_new(selected, 0);
             agent_start(a);
             apply_overrides_agent(a, ov);
+            EventStream *events = json_mode ? events_attach(a) : NULL;
             char *status = NULL, *summary = NULL;
             int rc = agent_run_headless_message(a, headless_task, &status, &summary);
-            if (summary && *summary) fprintf(rc == 0 ? stdout : stderr, "%s\n", summary);
+            if (json_mode) {
+                events_result(a, status, summary, rc);
+                events_free(events);
+            } else if (summary && *summary) {
+                fprintf(rc == 0 ? stdout : stderr, "%s\n", summary);
+            }
             free(status); free(summary);
             agent_free(a);
             free(selected); free(headless_task); free(cwd); j_free(ov); free(pos);
@@ -770,12 +800,13 @@ int main(int argc, char **argv) {
         Json *settings = settings_read();
         Json *cfgjson = config_new_session_json(cwd, 0, settings, ov);
         if (!j_get_str(cfgjson, "model")) {
-            fprintf(stderr, "A chat-completions session needs a model: pass --model NAME (for example "
-                            "`shellloom --provider openai-chat --api-base URL --api-key-env VAR --model MODEL -p TASK`).\n");
+            const char *msg = "A chat-completions session needs a model: pass --model NAME (for example "
+                              "`shellloom --provider openai-chat --api-base URL --api-key-env VAR --model MODEL -p TASK`).";
+            headless_fail(json_mode, msg, 1);
             j_free(cfgjson); j_free(settings); free(headless_task); free(cwd); j_free(ov); free(pos);
             return 1;
         }
-        int rc = run_headless_new(cwd, cfgjson, headless_task);
+        int rc = run_headless_new(cwd, cfgjson, headless_task, json_mode);
         j_free(cfgjson); j_free(settings);
         free(headless_task); free(cwd); j_free(ov); free(pos);
         return rc;

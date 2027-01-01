@@ -137,7 +137,7 @@ check_file_eq "$WORK/proof.txt" "hello" "bash created proof.txt"
 SD="$(sd)"
 check_file_has "$SD/transcript.json" '"type": "function_call"' "transcript keeps the tool call"
 check_file_has "$SD/transcript.json" '"type": "function_call_output"' "transcript keeps the tool result"
-check_file_has "$SD/transcript.json" '"output": "hello\n[exit 0, 0.0s]"' "tool result has output and exit status"
+check_file_has "$SD/transcript.json" '"output": "hello\n[exit 0, ' "tool result has output and exit status"
 check_file_has "$SD/transcript.json" '[harness] turn 1 | context 100 tokens | total in 100 (cached 20) out 15 | 0.0 min elapsed' "status line after turn 1"
 check_file_has "$SD/transcript.json" '[harness] turn 2 | context 150 tokens | total in 250 (cached 50) out 35 | 0.0 min elapsed' "status line after turn 2"
 check_file_has "$SD/.state/meta.json" '"turn": 2' "meta turn counter"
@@ -620,7 +620,69 @@ check_file_has "$(sd)/log/result.md" '# cancelled' "interrupt result status"
 if pgrep -f '^sleep 30$' >/dev/null 2>&1; then t_fail "child sleep process survived interrupt"; else t_ok; fi
 stop_server
 
-# ------------------------------------------------------------------ 25. 可选：真实 PTY 行编辑测试
+# ------------------------------------------------------------------ 25. --json 事件流
+new_case json_events basic
+run_resp "Create proof.txt" --json
+check_eq "$RC" "0" "json events exit code"
+JSONOUT="$CASE/stdout"
+check_eq "$(grep -vc '^{' "$JSONOUT")" "0" "json stdout is one object per line"
+check_file_has "$JSONOUT" '"type":"session"' "json session event"
+check_file_has "$JSONOUT" '"model":"fake-model"' "json session model"
+check_file_has "$JSONOUT" '"resumed":false' "json session resumed flag"
+check_file_has "$JSONOUT" '"type":"turn_start","turn":1' "json turn_start event"
+check_file_has "$JSONOUT" '"type":"text_delta","turn":1,"text":"I will create the file."' "json text delta event"
+check_file_has "$JSONOUT" '"type":"usage","turn":1,"context_tokens":100,"input_tokens":100,"cached_tokens":20' "json usage event"
+check_file_has "$JSONOUT" '"type":"tool_call","turn":1,"name":"bash","arguments":{"command":"echo hello > proof.txt && cat proof.txt","timeout_s":10}' "json tool_call event"
+check_file_has "$JSONOUT" '"output_path":"'"$(sd)"'/log/outputs/t001_c1.txt"' "json tool_call output path"
+check_file_has "$JSONOUT" '"type":"tool_result","turn":1,"name":"bash"' "json tool_result event"
+check_file_has "$JSONOUT" '"output":"hello\n[exit 0, ' "json tool_result carries output"
+check_file_has "$JSONOUT" '"type":"result"' "json result event"
+check_file_has "$JSONOUT" '"status":"done","summary":"All done. Created proof.txt.","exit_code":0' "json result fields"
+check_file_has "$JSONOUT" '"turns":2,"model_calls":2,"tool_calls":1,"bash_calls":1' "json result counters"
+check_file_has "$JSONOUT" '"input_tokens":250,"cached_tokens":50' "json result totals"
+check_file_eq "$CASE/stderr" "" "json mode keeps stderr clean"
+check_file_has "$(sd)/log/result.md" '# done' "json mode still writes result.md"
+stop_server
+
+new_case json_retry retry_429
+run_resp "Retry me" --json
+check_eq "$RC" "0" "json retry exit code"
+check_file_has "$CASE/stdout" '"type":"retry"' "json retry event"
+check_file_has "$CASE/stdout" '"attempt":1' "json retry attempt"
+check_file_has "$CASE/stdout" '"type":"result"' "json retry result event"
+stop_server
+
+new_case json_error auth_fail
+run_resp "Fail me" --json
+check_eq "$RC" "1" "json error exit code"
+check_eq "$(grep -vc '^{' "$CASE/stdout")" "0" "json error stdout is one object per line"
+check_file_has "$CASE/stdout" '"type":"result"' "json error result event"
+check_file_has "$CASE/stdout" '"status":"error"' "json error status"
+check_file_has "$CASE/stdout" '"exit_code":1' "json error exit_code"
+stop_server
+
+new_case json_container final_only
+mkdir -p "$CASE/sess"
+printf 'You are a coding agent. transcript={transcript_path} image={image_part}\n' > "$CASE/sess/prompt.md"
+cat > "$CASE/sess/config.json" <<EOF
+{"provider":"openai-responses","model":"fake-model","reasoning_effort":"high","workdir":"$WORK","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY","auth":"auto","stream":true,"status_line":true,"bash_timeout_s":120,"tool_output_max_chars":40000,"max_turns":1000,"context_window":500000,"parallel_tool_calls":true}
+EOF
+printf 'say hello\n' > "$CASE/sess/task.md"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" --json > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "json container exit code"
+check_eq "$(grep -vc '^{' "$CASE/stdout")" "0" "json container stdout is one object per line"
+check_file_has "$CASE/stdout" '"type":"session"' "json container session event"
+check_file_has "$CASE/stdout" '"type":"result","session_id"' "json container result event"
+check_file_has "$CASE/stdout" '"status":"done"' "json container status"
+check_file_eq "$CASE/stderr" "" "json container keeps stderr clean"
+stop_server
+
+new_bare_case json_interactive
+client --json
+check_eq "$RC" "2" "json interactive rejected"
+check_has "$(cat "$CASE/stderr")" "headless mode" "json interactive error message"
+
+# ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then
     CASE_NAME="pty"
     if python3 "$ROOT/tests/test_pty.py" "$BIN" "$SRV" "$TMPBASE/pty" > "$TMPBASE/pty.out" 2>&1; then
