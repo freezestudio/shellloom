@@ -79,9 +79,9 @@ static void print_help(FILE *f) {
         "Options:\n"
         "  --model NAME        model sent to the API\n"
         "  --effort LEVEL      reasoning effort: none|low|medium|high|xhigh|max\n"
-        "  --provider NAME     openai-responses | anthropic | openai-chat (new sessions)\n"
-        "  --api-base URL      API base address (new sessions)\n"
-        "  --api-key-env VAR   environment variable holding the API key\n"
+        "  --provider NAME     openai-responses | anthropic | openai-chat (new sessions only)\n"
+        "  --api-base URL      API base address (new sessions only)\n"
+        "  --api-key-env VAR   environment variable holding the API key (new sessions only)\n"
         "  --json              headless only: emit JSON Lines events on stdout\n"
         "  -h, --help          show this help\n"
         "  --version           show version\n"
@@ -99,7 +99,7 @@ static void print_help(FILE *f) {
         "\n"
         "Environment:\n"
         "  SHELLLOOM_HOME     profile directory (default ~/.shellloom)\n"
-        "  SHELLLOOM_SESSION  run task.md headlessly inside this session directory when no task is given\n",
+        "  SHELLLOOM_SESSION  existing session directory to run task.md headlessly when no task is given\n",
         SL_VERSION);
 }
 
@@ -284,15 +284,16 @@ static char *session_title_of(const char *dir, const SessionInfo *info) {
                 const char *text = j_get_str(rec, "text");
                 if (kind && strcmp(kind, "user") == 0 && text && *text) {
                     text = session_strip_context_prefix(text);
+                    char *prefix = utf8_truncate_dup(text, 64);
                     StrBuf sb;
                     sb_init(&sb);
-                    int count = 0;
-                    for (const char *p = text; *p && count < 64; p++, count++) {
+                    for (const char *p = prefix; *p; p++) {
                         char c = *p;
                         if (c == '\n' || c == '\r' || c == '\t') c = ' ';
                         sb_addch(&sb, c);
                     }
                     title = sb_detach(&sb);
+                    free(prefix);
                     j_free(rec);
                     break;
                 }
@@ -307,7 +308,7 @@ static char *session_title_of(const char *dir, const SessionInfo *info) {
         free(tpath);
         if (task) {
             char *trimmed = trim_dup(task);
-            title = xstrndup(trimmed, 64);
+            title = utf8_truncate_dup(trimmed, 64);
             free(trimmed); free(task);
         }
     }
@@ -484,8 +485,8 @@ static void apply_overrides_agent(Agent *a, const Json *ov) {
 }
 
 static int headless_fail(int json_mode, const char *message, int code) {
-    fprintf(stderr, "%s\n", message);
     if (json_mode) events_result(NULL, "error", message, code);
+    else fprintf(stderr, "%s\n", message);
     return code;
 }
 
@@ -504,12 +505,11 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
     char *problem = agent_credentials_problem(&check);
     config_free(&check);
     if (problem) {
-        fprintf(stderr, "%s\n", problem);
-        if (json_mode) events_result(NULL, "error", problem, 1);
+        int rc = headless_fail(json_mode, problem, 1);
         free(problem);
         rm_rf(dir);
         free(dir);
-        return 1;
+        return rc;
     }
     int tr = settings_trust(cwd);
     int trusted = tr == 1;
@@ -518,7 +518,7 @@ static int run_headless_new(const char *cwd, Json *cfgjson, const char *task, in
         char **files = session_project_files(cwd, &nf);
         for (int i = 0; i < nf; i++) free(files[i]);
         free(files);
-        if (nf > 0) {
+        if (nf > 0 && !json_mode) {
             fprintf(stderr, "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                             "run `shellloom` here once and trust the folder.\n");
         }
@@ -719,6 +719,24 @@ int main(int argc, char **argv) {
 
     /* 容器式运行：SHELLLOOM_SESSION 指定目录且没有给出任务 */
     if (container_mode) {
+        char *cfg_path = path_join(env_session, "config.json");
+        char *task_path = path_join(env_session, "task.md");
+        char *problem = NULL;
+        if (!is_dir(env_session)) {
+            problem = xasprintf("SHELLLOOM_SESSION is not a session directory: %s", env_session);
+        } else if (!file_exists(cfg_path)) {
+            problem = xasprintf("SHELLLOOM_SESSION is missing config.json: %s", cfg_path);
+        } else if (!file_exists(task_path)) {
+            problem = xasprintf("SHELLLOOM_SESSION is missing task.md: %s", task_path);
+        }
+        free(cfg_path);
+        free(task_path);
+        if (problem) {
+            int rc = headless_fail(json_mode, problem, 1);
+            free(problem);
+            free(cwd);
+            return rc;
+        }
         Agent *a = agent_new(env_session, 0);
         EventStream *events = json_mode ? events_attach(a) : NULL;
         char *status = NULL, *summary = NULL;
@@ -751,29 +769,38 @@ int main(int argc, char **argv) {
             int matches = 0;
             selected = session_resolve(resume_id, &matches);
             if (!selected) {
-                fprintf(stderr, "No single session matches '%s' (see `shellloom sessions --all`).\n", resume_id);
+                char *msg = xasprintf("No single session matches '%s' (see `shellloom sessions --all`).", resume_id);
+                if (has_print && json_mode) headless_fail(1, msg, 1);
+                else fprintf(stderr, "%s\n", msg);
+                free(msg);
                 free(cwd); return 1;
             }
         } else {
             selected = session_for_cwd(cwd, has_print ? 0 : 1);
             if (!selected) {
-                fprintf(stderr, "No earlier session in this directory to resume.\n");
+                const char *msg = "No earlier session in this directory to resume.";
+                if (has_print && json_mode) headless_fail(1, msg, 1);
+                else fprintf(stderr, "%s\n", msg);
                 free(cwd); return 1;
             }
         }
     } else if (cont) {
         selected = session_for_cwd(cwd, has_print ? 0 : 1);
-        if (!selected) {
+        if (!selected && !(has_print && json_mode)) {
             fprintf(stderr, "No earlier session in this directory; starting a new one.\n");
         }
     }
     if (selected && fork_flag) {
         char *copy = session_fork(selected);
         if (!copy) {
-            fprintf(stderr, "Could not fork %s\n", selected);
+            char *msg = xasprintf("Could not fork %s", selected);
+            if (has_print && json_mode) headless_fail(1, msg, 1);
+            else fprintf(stderr, "%s\n", msg);
+            free(msg);
             free(selected); free(cwd); return 1;
         }
-        fprintf(stderr, "Forked %s into %s.\n", path_basename(selected), path_basename(copy));
+        if (!(has_print && json_mode))
+            fprintf(stderr, "Forked %s into %s.\n", path_basename(selected), path_basename(copy));
         free(selected);
         selected = copy;
     }
@@ -781,9 +808,9 @@ int main(int argc, char **argv) {
     if (has_print) {
         if (selected) {
             Agent *a = agent_new(selected, 0);
+            EventStream *events = json_mode ? events_attach(a) : NULL;
             agent_start(a);
             apply_overrides_agent(a, ov);
-            EventStream *events = json_mode ? events_attach(a) : NULL;
             char *status = NULL, *summary = NULL;
             int rc = agent_run_headless_message(a, headless_task, &status, &summary);
             if (json_mode) {

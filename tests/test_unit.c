@@ -24,6 +24,15 @@ static void test_util(void) {
     char *s = xstrndup("abc", 100);
     CHECK(strcmp(s, "abc") == 0, "xstrndup stops at NUL when n is larger than the string");
     free(s);
+    char *zh = utf8_truncate_dup("中文测试", 4);
+    CHECK(strcmp(zh, "中") == 0, "utf8_truncate_dup does not cut a character (4 bytes)");
+    free(zh);
+    char *zh2 = utf8_truncate_dup("中文测试", 6);
+    CHECK(strcmp(zh2, "中文") == 0, "utf8_truncate_dup keeps whole characters (6 bytes)");
+    free(zh2);
+    char partial[] = {'a', (char)0xE4, (char)0xB8, '\0'};
+    CHECK(utf8_truncate_len(partial, 3) == 1, "utf8_truncate_len trims an incomplete trailing sequence");
+    CHECK(utf8_trim_len(partial, 3) == 1, "utf8_trim_len trims an incomplete trailing sequence");
     char *r = str_replace_all("a{b}c{d}", "{", "[");
     CHECK(strcmp(r, "a[b}c[d}") == 0, "str_replace_all");
     free(r);

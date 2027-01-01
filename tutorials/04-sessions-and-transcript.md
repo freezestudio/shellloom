@@ -184,6 +184,7 @@ shellloom sessions delete <ID>        # 移入 $SHELLLOOM_HOME/sessions/.trash/
 - 导出保留用户/助手消息、工具调用命令与截断后的输出（Markdown 默认每段输出最多 60 行）。
 - 删除是移到 `.trash/`，不会立即销毁；只能删除位于会话目录下的会话。
 - 交互会话里也可以 `/export out.md` 或 `/export out.html`。
+- 会话标题取自首条用户消息或 `task.md`，按 UTF-8 字符边界截断（最多约 64 字节），中文等多字节标题不会出现截断乱码。
 
 ## 7. 容器式会话目录（无 CLI 会话管理）
 
@@ -193,7 +194,7 @@ shellloom sessions delete <ID>        # 移入 $SHELLLOOM_HOME/sessions/.trash/
 SHELLLOOM_SESSION=/path/to/session shellloom
 ```
 
-这适合把准备好的会话目录复制进任务容器或沙箱环境。注意 `task.md` 不会自动生成，需要你或你的工具写好。
+这适合把准备好的会话目录复制进任务容器或沙箱环境。目标目录必须已经存在，且至少包含 `config.json` 与 `task.md`（`prompt.md` 缺失时会写入默认提示词）；`task.md` 不会自动生成，需要你或你的工具写好。若目录或必需文件缺失，ShellLoom 会立即报错退出，不会创建新目录或发起网络请求；加 `--json` 时错误通过 `result` 事件返回且 stderr 保持为空。
 
 ## 8. 本章验收与练习
 

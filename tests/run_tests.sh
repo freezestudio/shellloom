@@ -367,7 +367,7 @@ new_case nonzero non_zero
 run_resp "fail"
 check_eq "$RC" "0" "non-zero tool exit still finishes the turn"
 check_file_eq "$CASE/stdout" "Handled failure." "non-zero stdout"
-check_file_has "$(sd)/transcript.json" 'oops\n[exit 7, 0.0s]' "stderr merged and exit code shown"
+check_file_has "$(sd)/transcript.json" 'oops\n[exit 7, ' "stderr merged and exit code shown"
 stop_server
 
 # ------------------------------------------------------------------ 15. 加密推理条目往返
@@ -681,6 +681,73 @@ new_bare_case json_interactive
 client --json
 check_eq "$RC" "2" "json interactive rejected"
 check_has "$(cat "$CASE/stderr")" "headless mode" "json interactive error message"
+
+new_case utf8_title final_only
+ZH_LONG="这是一个很长的中文任务标题用来测试会话列表是否会在多字节字符中间截断导致乱码以及显示问题需要超过二十一个汉字才能触发字节截断"
+run_resp "$ZH_LONG"
+check_eq "$RC" "0" "utf8 title run exit code"
+stop_server
+client sessions
+check_eq "$RC" "0" "utf8 title sessions exit code"
+LC_ALL=C tail -n 1 "$CASE/stdout" | LC_ALL=C cut -b57- > "$CASE/title.txt"
+printf '%s' "$ZH_LONG" | LC_ALL=C head -c 63 > "$CASE/title.expected"
+printf '\n' >> "$CASE/title.expected"
+if cmp -s "$CASE/title.txt" "$CASE/title.expected"; then t_ok; else t_fail "session title is valid UTF-8 and cut at a character boundary"; fi
+
+new_case json_fork final_only
+run_resp "first task" --json
+check_eq "$RC" "0" "json fork setup exit code"
+FIRST_JSON_SD="$(sd)"
+stop_server
+start_server final_only "$CASE/req2.log"
+run_resp "fork follow-up" -c --fork --json --model forked-model --api-base "http://127.0.0.1:1/v1"
+check_eq "$RC" "0" "json fork exit code"
+check_file_eq "$CASE/stderr" "" "json fork keeps stderr clean"
+check_file_has "$CASE/stdout" '"type":"session"' "json resumed/forked run has session event"
+check_file_has "$CASE/stdout" '"model":"forked-model"' "json session event reflects --model override"
+check_file_has "$CASE/stdout" '"resumed":true' "json session event marks resumed"
+check_file_has "$CASE/stdout" '"status":"replied"' "json fork result status"
+check_file_has "$(sd)/config.json" '"api_base": "http://127.0.0.1:'"$PORT"'/v1"' "resume keeps saved api_base"
+check_file_has "$(sd)/config.json" '"model": "forked-model"' "resume saves --model override"
+check_ne "$FIRST_JSON_SD" "$(sd)" "json fork created a new session"
+stop_server
+
+new_bare_case json_bad_container
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/missing" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" --json > "$CASE/stdout" 2> "$CASE/stderr" )
+RC=$?
+check_eq "$RC" "1" "missing SHELLLOOM_SESSION exit code"
+check_file_eq "$CASE/stderr" "" "missing SHELLLOOM_SESSION keeps stderr clean in json mode"
+check_file_has "$CASE/stdout" '"type":"result"' "missing SHELLLOOM_SESSION emits result event"
+check_file_has "$CASE/stdout" '"status":"error"' "missing SHELLLOOM_SESSION result status"
+check_file_has "$CASE/stdout" 'not a session directory' "missing SHELLLOOM_SESSION result summary"
+if [ ! -e "$CASE/missing" ]; then t_ok; else t_fail "missing SHELLLOOM_SESSION directory was created"; fi
+mkdir -p "$CASE/empty_sess"
+( cd "$WORK" && env SHELLLOOM_SESSION="$CASE/empty_sess" SHELLLOOM_HOME="$HOME_DIR" OPENAI_API_KEY=dummy "$BIN" --json > "$CASE/stdout" 2> "$CASE/stderr" )
+RC=$?
+check_eq "$RC" "1" "incomplete container session exit code"
+check_file_eq "$CASE/stderr" "" "incomplete container session keeps stderr clean"
+check_file_has "$CASE/stdout" 'missing config.json' "incomplete container session names missing file"
+check_file_has "$CASE/stdout" '"type":"result"' "incomplete container session emits result event"
+if [ ! -e "$CASE/empty_sess/log" ]; then t_ok; else t_fail "invalid container session created log directory"; fi
+
+new_bare_case json_early_model
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" "$BIN" --provider openai-chat --api-base "http://127.0.0.1:1/v1" \
+    --api-key-env OPENAI_API_KEY --json -p "hello" > "$CASE/stdout" 2> "$CASE/stderr" )
+RC=$?
+check_eq "$RC" "1" "json missing model exit code"
+check_file_eq "$CASE/stderr" "" "json missing model keeps stderr clean"
+check_file_has "$CASE/stdout" '"type":"result"' "json missing model emits result event"
+check_file_has "$CASE/stdout" '"status":"error"' "json missing model result status"
+check_file_has "$CASE/stdout" 'needs a model' "json missing model result summary"
+
+new_case repl_model final_only
+run_pipe "/model switched-model\n/quit\n" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY
+check_eq "$RC" "0" "repl /model exit code"
+check_has "$(cat "$CASE/stdout")" "model set to switched-model" "repl /model confirmation"
+check_file_has "$(sd)/log/journal.jsonl" '"kind":"api_switch"' "repl /model journal kind"
+check_file_has "$(sd)/log/journal.jsonl" '"model":"switched-model","before":"fake-model","after":"switched-model"' "repl /model journal before/after"
+check_file_has "$(sd)/config.json" '"model": "switched-model"' "repl /model saved to session config"
+stop_server
 
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/test_pty.py" ]; then

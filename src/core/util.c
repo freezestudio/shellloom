@@ -62,6 +62,46 @@ char *xstrndup(const char *s, size_t n) {
     return p;
 }
 
+static size_t utf8_char_width(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+size_t utf8_trim_len(const char *s, size_t len) {
+    if (!s || len == 0) return 0;
+    size_t back = 1;
+    while (back <= 4 && back <= len) {
+        unsigned char c = (unsigned char)s[len - back];
+        if ((c & 0xC0) != 0x80) {
+            size_t w = utf8_char_width(c);
+            if (back < w) return len - back;
+            return len;
+        }
+        back++;
+    }
+    return len;
+}
+
+size_t utf8_truncate_len(const char *s, size_t max_bytes) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    size_t i = 0;
+    while (i < len) {
+        size_t w = utf8_char_width((unsigned char)s[i]);
+        if (i + w > max_bytes || i + w > len) break;
+        i += w;
+    }
+    return i;
+}
+
+char *utf8_truncate_dup(const char *s, size_t max_bytes) {
+    if (!s) s = "";
+    return xstrndup(s, utf8_truncate_len(s, max_bytes));
+}
+
 char *xasprintf(const char *fmt, ...) {
     va_list ap, ap2;
     va_start(ap, fmt);

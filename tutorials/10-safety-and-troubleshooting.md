@@ -34,7 +34,7 @@
 | 原生 Windows 不支持 | 需要 macOS 或 Linux |
 | transcript 为规范 Responses 格式 | 上游 FreeHand 的会话目录不能直接读取 |
 | `unbounded_connection_retries` 已解析但当前未生效 | 连接重试仍受 `request_max_retries` / `stream_max_retries` 限制 |
-| 工具输出按字节截断 | 可能切断 UTF-8 字符；完整输出在 `log/outputs/` |
+| 工具输出按字节上限截断 | 截断会回退到 UTF-8 字符边界，不切断多字节字符；完整输出在 `log/outputs/` |
 
 更完整的“与上游 FreeHand 的差异”对照见 [根 README](../README.md)。
 
@@ -72,6 +72,18 @@ shellloom status
 ### `This session is being used by another shellloom process.`
 
 同一会话目录被另一个进程加了 `flock` 锁（可能是并发的 shellloom）。等待它结束，或确认进程状态后再操作；不要直接删除 `.state/lock`。
+
+### `SHELLLOOM_SESSION is not a session directory` / `missing config.json` / `missing task.md`
+
+容器式运行要求 `SHELLLOOM_SESSION` 指向已经存在的会话目录，并且其中至少有 `config.json` 与 `task.md`（`prompt.md` 缺失时会自动写入默认提示词）。缺失时 ShellLoom 会立即失败而不是创建目录或发起网络请求；在 `--json` 下错误通过 `result` 事件报告且 stderr 为空。请先把所需文件复制进该目录，再重新运行。
+
+### 续跑后仍然连到旧地址，或 `--api-base` 不生效
+
+`-c` / `--resume` / `--fork` 选中已有会话时会沿用会话 `config.json` 中的 `provider`、`api_base`、`api_key_env`；续跑时命令行只有 `--model` 和 `--effort` 会覆盖并写回。要切换协议或 API 地址，请在交互里用 `/provider`、直接编辑会话配置，或新建会话。
+
+### `--json` 的 stderr 有输出，或者没有看到 `result` 事件
+
+无界面运行中的错误（认证失败、缺少模型、无效 `SHELLLOOM_SESSION`、续跑找不到会话等）只输出 `result` 事件，stderr 保持为空；`--fork` 的提示也不会打印到 stderr。命令行参数用法错误，以及在交互模式下使用 `--json`，仍按普通 CLI 错误打印到 stderr 并返回 2，不产生 JSON 事件。
 
 ### `No earlier session in this directory to resume.` / `sessions` 列表为空
 

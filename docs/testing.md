@@ -6,11 +6,11 @@
 
 | 层 | 位置 | 运行方式 | 说明 |
 |---|---|---|---|
-| 单元测试 | `tests/test_unit.c` | `./tests/test_unit` | 只链接 `core`、`config`、`provider` 的对象（不含 CLI/UI/session/agent）；覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数 |
+| 单元测试 | `tests/test_unit.c` | `./tests/test_unit` | 只链接 `core`、`config`、`provider` 的对象（不含 CLI/UI/session/agent）；覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断 |
 | 端到端测试 | `tests/run_tests.sh` | `./tests/run_tests.sh` | 为每个用例创建临时 `HOME` 与工作目录，启动 `tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
 | PTY 测试 | `tests/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里验证行编辑（退格、历史、Ctrl-C/Ctrl-U、斜杠命令） |
 
-`make test` 依次构建并运行以上全部测试。当前基线：**86 项单元检查、289 项端到端检查**，全部通过。
+`make test` 依次构建并运行以上全部测试。当前基线：**90 项单元检查、323 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 用例，端到端为 322 项）。
 
 ## 2. 假模型服务 `tests/fake_server`
 
@@ -59,6 +59,7 @@ curl -sN -X POST http://127.0.0.1:18765/v1/responses \
 - 通过环境变量控制重试等待：`SHELLLOOM_RETRY_BASE_MS=2`，测试不必真的等待指数退避。
 - 测试脚本内的辅助函数：`run_resp`（Responses 无界面）、`run_chat`（Chat）、`run_anth`（Anthropic）、`run_pipe`（管道输入交互模式）、`client`（子命令）、`req_chunk N`（取第 N 个请求）等。
 - `tests/run_tests.sh` 以 `set -u` 运行，结束时清理临时目录与假服务进程。
+- 回归用例覆盖 `--json` 续跑/分叉（`session` 事件、`--model` 覆盖、删除 stderr 噪音）、无界面早期错误（缺少模型、无效 `SHELLLOOM_SESSION`）只输出 `result`、续跑保留会话 `api_base`、UTF-8 会话标题截断、`/model` 的 `api_switch` journal 字段等真实运行中发现的问题。
 
 ## 4. 增加一项测试
 

@@ -36,7 +36,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
-| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION` |
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions/export/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`、容器式 `SHELLLOOM_SESSION`（校验已有目录与 `config.json`/`task.md`） |
 | TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、流式输出、Ctrl-C；raw-mode 行编辑与历史 |
 | 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、bash 工具、预算/停止条件、重试与退避、会话锁、计量 |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/前缀查找、分叉与回收站、上下文块（环境/指令/技能）、Markdown/HTML 导出 |
@@ -44,7 +44,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具调用、推理块、usage；错误分类 |
 | 配置 | `src/config/config.c` | 默认值、`~/.shellloom/config.json` 与 `~/.shellloom/sessions/<id>/config.json`、信任决定、价格与上下文窗口查询 |
 | 凭据 | `src/config/auth.c` | 读取环境变量或 `auth.json`；保存密钥（`0600`）；隐藏输入 |
-| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
+| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256；libcurl 封装的 POST/流式回调/取消 |
 | 生成物 | `src/generated/*` | 内置系统提示词、默认配置及 `_doc`、模型价格与上下文窗口表 |
 
 ## 4. 一次无界面运行的调用链
@@ -71,7 +71,7 @@ main()
  └─ 写 log/result.md，打印最终回复（stdout）与过程（stderr）
 ```
 
-交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件，并关闭 stderr 日志。
+交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件，并关闭 stderr 日志。续跑与容器模式在 `agent_start()` 之前挂接事件流，因此 `session` 事件带有 `resumed` 标记和最终生效的模型；无界面运行中的错误（缺少模型、无效 `SHELLLOOM_SESSION`、续跑找不到会话等）也只输出 `result` 事件而不写 stderr（CLI 参数用法错误仍返回 2 并打印到 stderr）。
 
 ## 5. Transcript 的规范格式
 
@@ -100,7 +100,7 @@ main()
 - 工具 schema 由 `provider_tools_spec()` 生成，只有一个 `bash`：`command`（必填）、`timeout_s`（1–86400，默认取会话 `bash_timeout_s`，默认 120）。
 - 子进程在 `workdir`（新会话默认创建时的当前目录）中执行 `bash -lc <command>`；stdin 为 `/dev/null`，stdout/stderr 合并写入 `log/outputs/tNNN_cK.txt`。
 - 超时先 `SIGTERM` 再 `SIGKILL` 整个进程组；`SIGINT` 取消时同样终止模型流与子进程组。
-- 返回给模型的输出按字节从中间截断到 `tool_output_max_chars`（默认 40000），并附上完整输出文件路径；完整文件大于 4MB 时保留头尾各 2MB。
+- 返回给模型的输出按字节上限从中间截断到 `tool_output_max_chars`（默认 40000），并附上完整输出文件路径；截断会回退到 UTF-8 字符边界，不会切断多字节字符。完整文件大于 4MB 时保留头尾各 2MB，边界同样对齐 UTF-8。
 - 每次模型回复后追加一条 developer 状态行：`[harness] turn N | context X tokens | total in A (cached B) out C | $cost | M min elapsed`（未知价格省略成本）。
 
 ## 8. 配置与状态来源
@@ -108,7 +108,7 @@ main()
 1. 代码内默认值（`config_init_defaults`）；
 2. 用户全局设置 `~/.shellloom/config.json`（新建会话时合并）；
 3. 会话自己的 `config.json`（交互里 `/model`、`/provider`、`/effort` 会写回）；
-4. 命令行覆盖项（新建会话时写入；续跑时 `--model`/`--effort` 立即生效并保存）。
+4. 命令行覆盖项（新建会话时写入；续跑已有会话时只有 `--model`/`--effort` 立即生效并保存，`--provider`/`--api-base`/`--api-key-env` 不覆盖已有会话配置，沿用 `config.json` 中的值）。
 
 会话状态在 `.state/meta.json`（回合数、token、费用、transcript 哈希、状态），运行过程在 `log/journal.jsonl` 与 `log/harness.log`。
 

@@ -8,7 +8,7 @@
 src/
 ├── cli/          main.c             命令行、子命令、模式与会话选择
 ├── ui/           repl.c lineedit.c  交互循环、斜杠命令、行编辑
-├── runtime/      agent.c session.c  回合循环、工具、会话、上下文块、导出
+├── runtime/      agent.c session.c events.c  回合循环、工具、会话、上下文块、导出、JSON 事件流
 ├── provider/     provider.c         三种协议的请求/响应与格式转换
 ├── config/       config.c auth.c    配置合并、凭据、价格与窗口表查询
 ├── core/         util.c json.c sha256.c http.c
@@ -29,9 +29,9 @@ cli → ui → runtime → provider → config → core
 `main()` 做了几件事：
 
 1. 解析子命令（`login`/`logout`/`status`/`sessions`/`export`/`doctor`/`version`/`help`）；
-2. 解析运行参数：`-p`（无界面）、`-c`/`--continue`、`--resume [ID]`、`--fork`、`--session`，以及 `--model`/`--effort`/`--provider`/`--api-base`/`--api-key-env` 覆盖项；
+2. 解析运行参数：`-p`（无界面）、`-c`/`--continue`、`--resume [ID]`、`--fork`、`--session`、`--json`（无界面 JSON 事件流），以及 `--model`/`--effort`/`--provider`/`--api-base`/`--api-key-env` 覆盖项；
 3. 决定运行模式：
-   - `SHELLLOOM_SESSION=<目录>` 且无任务参数时，直接在该会话目录里按 `task.md` 跑一次无界面回合；
+   - `SHELLLOOM_SESSION=<目录>` 且无任务参数时，先校验目标目录存在并包含 `config.json` 与 `task.md`，再在该会话目录里按 `task.md` 跑一次无界面回合；缺失时立即失败，不创建目录或发请求；
    - `-p` 无界面：有选中会话则续跑（`agent_run_headless_message`），否则新建；
    - 否则交互模式：`repl_run()`。
 
@@ -58,6 +58,8 @@ cli → ui → runtime → provider → config → core
 - `agent_new()` 根据会话目录拼出 `log/`、`.state/`、`log/outputs/` 等路径，初始化默认配置；
 - `agent_start()` 加载配置、`prompt.md`、`.state/meta.json`、`transcript.json`，并修复未配对的工具调用；会话锁由运行入口（`agent_run_headless`、`agent_run_headless_message`、`agent_submit`）在启动前获取。
 - 第一次无界面运行（没有 transcript）会把 `task.md` 全文作为第一条 `user` 消息写入 transcript；
+- 续跑时只有 `--model`/`--effort` 覆盖会话配置，`--provider`/`--api-base`/`--api-key-env` 保持会话配置里的值；
+- `--json` 模式下事件流在 `agent_start()` 之前挂接，因此续跑也会输出带 `resumed` 的 `session` 事件；
 - 系统提示词中的 `{transcript_path}` 与 `{image_part}` 占位符在 `agent_reload_prompt()` 加载 `prompt.md` 时按当前协议展开（切换协议时重新加载，各有不同的图片 part 名称）。
 
 ## 4. 回合循环：`run_turn`（核心）

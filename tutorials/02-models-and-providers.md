@@ -79,12 +79,14 @@ SHELLLOOM_HOME=/tmp/sl-demo-home DEEPSEEK_API_KEY=sk-... \
 | 参数 | 作用 |
 |---|---|
 | `--provider NAME` | `openai-responses`、`anthropic`、`openai-chat`（仅用于新会话） |
-| `--api-base URL` | API 基础地址（新会话写入配置） |
+| `--api-base URL` | API 基础地址（仅用于新会话，写入会话配置） |
 | `--model NAME` | 模型名；续跑时也会覆盖并保存到会话配置 |
 | `--effort LEVEL` | `none`/`low`/`medium`/`high`/`xhigh`/`max`；续跑时同样生效并保存 |
-| `--api-key-env VAR` | 从哪个环境变量读取 key |
+| `--api-key-env VAR` | 从哪个环境变量读取 key（仅用于新会话） |
 
 > 自定义 `--api-base` 时，请显式传入 `--api-key-env`：默认的提供方环境变量只在官方地址下自动生效，避免把官方 key 发到第三方地址。
+
+> **续跑时的覆盖范围**：`-c`、`--resume`、`--fork` 选中已有会话时会沿用会话 `config.json` 中保存的 `provider`、`api_base` 与 `api_key_env`，命令行只有 `--model` 与 `--effort` 会覆盖并写回会话配置。如果会话里记录的地址已经失效（例如之前指向临时端口），用 `--api-base` 不会改变它；请在交互里用 `/provider` 切换，或直接编辑该会话的 `config.json`，也可以新建会话。
 
 ## 5. 离线验证三种协议
 

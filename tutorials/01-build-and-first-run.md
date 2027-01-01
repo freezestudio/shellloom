@@ -37,12 +37,12 @@ make clean         # 删除 build/、二进制与测试产物
 `make test` 先运行单元测试，再运行端到端测试（使用假模型服务）：
 
 ```text
-86 checks, 0 failures
+90 checks, 0 failures
 
-passed: 289, failed: 0
+passed: 323, failed: 0
 ```
 
-> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 289 项；没有 `python3` 时该项被跳过，为 288 项。
+> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 323 项；没有 `python3` 时该项被跳过，为 322 项。
 
 教程自带的两个离线示例可以单独验证：
 
@@ -138,7 +138,7 @@ rm -rf /tmp/sl-demo-home /tmp/sl-demo-work /tmp/sl-demo-requests.log
 | `transcript.json` | 规范条目形式的上下文，模型与人都可以编辑（见第 4 章） |
 | `log/outputs/tNNN_cK.txt` | 每次 bash 调用的完整输出 |
 
-需要机器可读的事件流时，在无界面命令里加 `--json`：stdout 变为逐行 JSON 事件（`session`、`turn_start`、`text_delta`、`usage`、`tool_call`、`tool_result`、`retry`、`result`），stderr 保持安静；字段格式见根 README 的“JSON 事件流”。
+需要机器可读的事件流时，在无界面命令里加 `--json`：stdout 变为逐行 JSON 事件（`session`、`turn_start`、`text_delta`、`usage`、`tool_call`、`tool_result`、`retry`、`result`），stderr 保持安静；无界面运行中的失败也通过最后的 `result` 事件报告（命令行参数用法错误仍打印到 stderr 并返回 2）。字段格式见根 README 的“JSON 事件流”。
 
 上下文路径一般位于 `$SHELLLOOM_HOME/sessions/<YYYYMMDD-HHMMSS>-<6hex>/`。可以先浏览：
 

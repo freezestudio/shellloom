@@ -31,7 +31,7 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 | `shellloom --resume ID` | 按会话 ID 前缀恢复；无参数时在交互模式下取最近交互会话 |
 | `shellloom --resume --fork` | 先把选中的会话复制一份，再在副本里继续（原会话不受影响） |
 
-会话 ID 形如 `20270101-110942-bcfe00`，可以用 `shellloom sessions` 查看，`--resume` 接受唯一前缀。
+会话 ID 形如 `20270101-110942-bcfe00`，可以用 `shellloom sessions` 查看，`--resume` 接受唯一前缀。续跑/恢复/分叉选中已有会话时沿用会话配置里的 `provider`、`api_base` 与 `api_key_env`，命令行只有 `--model` 和 `--effort` 会在续跑时生效；换协议或地址请用 `/provider` 或编辑会话配置（见第 2 章）。
 
 ## 2. 斜杠命令
 
@@ -52,7 +52,7 @@ Type /help for commands, /quit to leave. Ctrl-C interrupts a running turn.
 说明：
 
 - `/status` 里的 `api key:` 显示的是**变量名**（如 `OPENAI_API_KEY`），不会显示密钥本身。
-- 切换模型会写入一条 `[harness] the person switched the model ...` 提示到 transcript，让模型知道配置变了。
+- 切换模型会写入一条 `[harness] the person switched the model ...` 提示到 transcript，让模型知道配置变了；同时 `log/journal.jsonl` 会记录 `api_switch` 事件，其中 `before`/`after` 分别是旧模型名和新模型名（`/provider` 的 `before`/`after` 则是旧/新协议名）。
 - `/provider` 切换协议后 API key 环境变量会被重置；使用自定义地址时请退出后用 `--api-key-env` 重新开始，或在会话配置里设置。
 
 ## 3. 键盘与中断

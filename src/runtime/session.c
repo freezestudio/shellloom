@@ -293,7 +293,9 @@ static char *read_truncated(const char *path, size_t max_chars) {
     char *text = read_file(path, &len);
     if (!text) return NULL;
     if (len > max_chars) {
-        char *cut = xasprintf("%.*s\n…[truncated; full file: %s]", (int)max_chars, text, path);
+        char *prefix = utf8_truncate_dup(text, max_chars);
+        char *cut = xasprintf("%s\n…[truncated; full file: %s]", prefix, path);
+        free(prefix);
         free(text);
         return cut;
     }

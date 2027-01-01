@@ -19,7 +19,7 @@
 - 环境：继承当前环境，并额外设置 `SHELLLOOM_SESSION=<会话目录>`。
 - 输出文件：完整输出写入 `log/outputs/tNNN_cK.txt`（第 N 回合第 K 个调用），开头带 `$ <command>` 前缀。
 - 超时：到期先向进程组发 `SIGTERM`，约 100ms 后 `SIGKILL`；结果末尾追加 `[killed after Ns timeout]`，否则追加 `[exit N, X.Xs]`。
-- 返回给模型：完整输出先由 `read_command_output()` 处理（文件超过 4MB 时只保留头尾各 2MB，中间有省略标记），再按 `tool_output_max_chars`（默认 40000 字节）从中间截断，附上完整输出文件路径。
+- 返回给模型：完整输出先由 `read_command_output()` 处理（文件超过 4MB 时只保留头尾各 2MB，中间有省略标记，头尾边界会对齐 UTF-8 字符），再按 `tool_output_max_chars`（默认 40000 字节上限）从中间截断（同样回退到 UTF-8 字符边界，不会切断多字节字符），附上完整输出文件路径。
 - 取消：`SIGINT` 会终止当前模型流与 bash 进程组；无界面模式退出码 130，未完成的工具调用会以中断说明收尾。
 - 错误调用：参数不是合法 JSON 对象、缺少 `command`、`timeout_s` 越界或调用了未知工具时，不会执行任何命令，而是把错误文本作为工具结果返回给模型。
 
@@ -78,7 +78,7 @@ Instructions the person keeps for particular kinds of task, one file each. Read 
 
 ### 用户级指令：`~/.shellloom/AGENTS.md`
 
-存在时会注入，对所有项目生效。读取时最多取 40000 字符，超出会附截断说明。适合放个人偏好（语言、代码风格、常用命令）。
+存在时会注入，对所有项目生效。读取时最多取 40000 字节（按 UTF-8 字符边界截断），超出会附截断说明。适合放个人偏好（语言、代码风格、常用命令）。
 
 ### 项目级指令：`AGENTS.md` / `CLAUDE.md`
 

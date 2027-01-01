@@ -171,6 +171,11 @@ static void collapse_ws_dup(const char *s, size_t max_len, char *out, size_t out
         }
         if (max_len && sb.len >= max_len) break;
     }
+    if (max_len && sb.data) {
+        size_t keep = utf8_truncate_len(sb.data, sb.len);
+        sb.len = keep;
+        sb.data[keep] = '\0';
+    }
     while (sb.len > 0 && sb.data[sb.len - 1] == ' ') sb.len--;
     if (sb.data) sb.data[sb.len] = '\0';
     snprintf(out, outsz, "%s", sb.data ? sb.data : "");

@@ -837,7 +837,9 @@ static char *invalid_arguments(const char *name, const Json *args) {
         Json *cmd = j_get(args, "command");
         if (!cmd || cmd->type != J_STR) {
             char *recv = j_stringify_compact(args);
-            char *out = xasprintf("bash: missing or invalid argument(s) command; nothing was run. Received: %.500s", recv);
+            char *recv_short = utf8_truncate_dup(recv, 500);
+            char *out = xasprintf("bash: missing or invalid argument(s) command; nothing was run. Received: %s", recv_short);
+            free(recv_short);
             free(recv);
             return out;
         }
@@ -862,16 +864,20 @@ static int has_non_space(const char *s) {
 }
 
 static char *truncate_middle(const char *text, long limit, const char *full_path) {
-    long len = (long)strlen(text);
-    if (limit <= 0 || len <= limit) return xstrdup(text);
-    long head = limit / 2;
-    long tail = limit - head;
-    long removed = len - head - tail;
+    size_t len = strlen(text);
+    if (limit <= 0 || len <= (size_t)limit) return xstrdup(text);
+    size_t head_budget = (size_t)limit / 2;
+    size_t tail_budget = (size_t)limit - head_budget;
+    size_t head_len = utf8_truncate_len(text, head_budget);
+    size_t tail_start = len - tail_budget;
+    while (tail_start < len && ((unsigned char)text[tail_start] & 0xC0) == 0x80) tail_start++;
+    size_t tail_len = len - tail_start;
+    size_t removed = len - head_len - tail_len;
     StrBuf sb;
     sb_init(&sb);
-    sb_addn(&sb, text, (size_t)head);
-    sb_addf(&sb, "\n…[%ld chars truncated; full output: %s]…\n", removed, full_path ? full_path : "");
-    sb_addn(&sb, text + len - tail, (size_t)tail);
+    sb_addn(&sb, text, head_len);
+    sb_addf(&sb, "\n…[%zu chars truncated; full output: %s]…\n", removed, full_path ? full_path : "");
+    sb_addn(&sb, text + tail_start, tail_len);
     return sb_detach(&sb);
 }
 
@@ -919,9 +925,13 @@ static char *read_command_output(const char *path, const char *cmd) {
     char *prefix = xasprintf("$ %s\n", cmd);
     size_t pl = strlen(prefix);
     size_t skip = (hgot >= pl && memcmp(head, prefix, pl) == 0) ? pl : 0;
+    hgot = utf8_trim_len(head, hgot);
+    if (hgot < skip) skip = hgot;
+    size_t tstart = 0;
+    while (tstart < tgot && ((unsigned char)tail[tstart] & 0xC0) == 0x80) tstart++;
     sb_addn(&sb, head + skip, hgot - skip);
     sb_addf(&sb, "\n…[%ld bytes omitted here; full output: %s]…\n", omitted, path);
-    sb_addn(&sb, tail, tgot);
+    sb_addn(&sb, tail + tstart, tgot - tstart);
     free(head); free(tail); free(prefix);
     char *raw = sb_detach(&sb);
     for (char *p = raw; *p; p++) if (*p == '\0') *p = '?';
@@ -1743,7 +1753,7 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
     free(result_path);
     Json *f = j_obj();
     j_obj_set_str(f, "status", status);
-    char *sum_short = xstrndup(summary, 2000);
+    char *sum_short = utf8_truncate_dup(summary, 2000);
     j_obj_set_str(f, "summary", sum_short);
     free(sum_short);
     agent_journal(a, "finish", f);
@@ -1775,7 +1785,7 @@ static void write_headless_finish(Agent *a, const char *status, const char *summ
     free(result_path);
     Json *f = j_obj();
     j_obj_set_str(f, "status", status);
-    char *sum_short = xstrndup(summary, 2000);
+    char *sum_short = utf8_truncate_dup(summary, 2000);
     j_obj_set_str(f, "summary", sum_short);
     free(sum_short);
     agent_journal(a, "finish", f);

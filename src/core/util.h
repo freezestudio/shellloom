@@ -15,6 +15,11 @@ void *xcalloc(size_t n, size_t sz);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 char *xstrndup(const char *s, size_t n);
+/* 返回不超过 max_bytes 且不切断 UTF-8 字符的前缀长度/副本。 */
+size_t utf8_truncate_len(const char *s, size_t max_bytes);
+char *utf8_truncate_dup(const char *s, size_t max_bytes);
+/* 已知前缀长度时，去掉末尾不完整的 UTF-8 序列。 */
+size_t utf8_trim_len(const char *s, size_t len);
 char *xasprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 typedef struct {

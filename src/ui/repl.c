@@ -147,7 +147,7 @@ static int repl_slash(Agent *a, const char *line, ReplUi *ui) {
             Json *f = j_obj();
             j_obj_set_str(f, "model", rest);
             j_obj_set_str(f, "before", old);
-            j_obj_set_str(f, "after", a->cfg.provider ? a->cfg.provider : "");
+            j_obj_set_str(f, "after", rest);
             agent_journal(a, "api_switch", f);
             agent_save_config(a);
             agent_save_transcript(a, 1);
