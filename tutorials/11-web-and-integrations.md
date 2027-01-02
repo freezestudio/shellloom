@@ -37,7 +37,7 @@ shellloom mcp remove fs
 
 - 环境变量与 HTTP header 中的 `${VAR}` 会从运行 `shellloom mcp` 的环境变量展开。
 - 新会话的首次上下文会注入 `<mcp_servers>`，告诉模型有哪些服务器以及如何通过 bash 运行 `shellloom mcp tools/call`；模型不会直接获得 MCP 工具 schema。
-- 当前实现每次 `tools/call` 启动一次 stdio 服务器（`--persistent` 会被保存，但不会启用 Unix socket 守护进程）；HTTP 服务器支持 JSON 与 SSE 响应及 `Mcp-Session-Id`，不包含 OAuth 登录。
+- 当前实现每次 `tools/call` 启动一次 stdio 服务器（`--persistent` 会被保存，但不会启用 Unix socket 守护进程）；HTTP 服务器支持 JSON 与 SSE 响应及 `Mcp-Session-Id`，支持 OAuth 登录（`mcp login`/`logout`，元数据发现 + 动态注册 + PKCE 回调 + 刷新）。
 
 ## 3. ACP 编辑器集成
 

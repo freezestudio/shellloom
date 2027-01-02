@@ -5,11 +5,13 @@
 #include "auth.h"
 #include "config.h"
 #include "eval.h"
+#include "env.h"
 #include "events.h"
 #include "fuzzy.h"
 #include "http.h"
 #include "lineedit.h"
 #include "mcp.h"
+#include "mcp_oauth.h"
 #include "provider.h"
 #include "repl.h"
 #include "rpc.h"
@@ -116,6 +118,7 @@ static void print_help(FILE *f) {
         "  --profile NAME      use a named connection profile from ~/.shellloom/config.json\n"
         "  --region R / --resource R / --project P   fill {region}/{resource}/{project} in api_base\n"
         "  --auth MODE         auto | chatgpt | api_key | google | none (new sessions only)\n"
+        "  --remote-env CMD    run bash tool commands through a remote environment daemon (`shellloom env serve` or ssh)\n"
         "  --worktree[=BRANCH] new sessions only: create a linked git worktree on a new branch\n"
         "  --json              headless only: emit JSON Lines events on stdout\n"
         "  -h, --help          show this help\n"
@@ -137,6 +140,9 @@ static void print_help(FILE *f) {
         "  mcp [list]                    list configured MCP servers\n"
         "  mcp add NAME -- COMMAND [ARGS...] | --url URL [--env K=V] [--header K=V] [--persistent]\n"
         "  mcp remove NAME               remove a configured MCP server\n"
+        "  mcp login NAME [--no-browser] [--timeout SEC]   OAuth sign-in for an HTTP server\n"
+        "  mcp logout NAME               forget a server's OAuth token\n"
+        "  mcp add ... [--scope S] [--client-id ID] [--client-secret SEC]  OAuth client options\n"
         "  mcp tools SERVER [TOOL] [--json]  list a server's tools or show one tool's schema\n"
         "  mcp call SERVER TOOL ['{JSON}']   call a tool from bash\n"
         "  mcp resources SERVER [--templates] [--json]   list a server's resources\n"
@@ -145,6 +151,7 @@ static void print_help(FILE *f) {
         "  mcp get-prompt SERVER NAME ['{JSON}']  render a prompt\n"
         "  acp                           serve Agent Client Protocol v1 over stdio for editors\n"
         "  rpc                           serve JSON Lines RPC over stdio (prompt/steer/follow_up/abort/state)\n"
+        "  env serve                     remote execution environment daemon (framed protocol over stdio)\n"
         "  web [--port N] [--no-open] [--json]      browser interface on 127.0.0.1 only\n"
         "  update                        git pull --ff-only + make in this source checkout\n"
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
@@ -836,6 +843,7 @@ static int cmd_mcp(int argc, char **argv) {
     }
     if (strcmp(action, "add") == 0) {
         const char *name = NULL, *url = NULL;
+        const char *oauth_scope = NULL, *oauth_cid = NULL, *oauth_csec = NULL;
         int persistent = 0;
         int cmd_start = -1;
         Json *env = j_obj();
@@ -845,6 +853,14 @@ static int cmd_mcp(int argc, char **argv) {
             const char *a = argv[i];
             if (strcmp(a, "--") == 0) { cmd_start = i + 1; break; }
             if (strcmp(a, "--persistent") == 0) { persistent = 1; continue; }
+            if (strcmp(a, "--scope") == 0 || strcmp(a, "--client-id") == 0 || strcmp(a, "--client-secret") == 0) {
+                if (i + 1 >= argc) { fprintf(stderr, "mcp add: %s needs a value\n", a); rc = 2; break; }
+                const char *v = argv[++i];
+                if (strcmp(a, "--scope") == 0) oauth_scope = v;
+                else if (strcmp(a, "--client-id") == 0) oauth_cid = v;
+                else oauth_csec = v;
+                continue;
+            }
             if (strcmp(a, "--url") == 0 || strcmp(a, "--env") == 0 || strcmp(a, "--header") == 0) {
                 if (i + 1 >= argc) { fprintf(stderr, "mcp add: %s needs a value\n", a); rc = 2; break; }
                 const char *v = argv[++i];
@@ -880,6 +896,13 @@ static int cmd_mcp(int argc, char **argv) {
             if (url) {
                 j_obj_set_str(spec, "url", url);
                 if (j_len(headers) > 0) j_obj_set(spec, "headers", j_dup(headers));
+                if (oauth_scope || oauth_cid || oauth_csec) {
+                    Json *oa = j_obj();
+                    if (oauth_scope) j_obj_set_str(oa, "scope", oauth_scope);
+                    if (oauth_cid) j_obj_set_str(oa, "client_id", oauth_cid);
+                    if (oauth_csec) j_obj_set_str(oa, "client_secret", oauth_csec);
+                    j_obj_set(spec, "oauth", oa);
+                }
             } else {
                 j_obj_set_str(spec, "command", argv[cmd_start]);
                 Json *args = j_arr();
@@ -933,9 +956,52 @@ static int cmd_mcp(int argc, char **argv) {
         return 0;
     }
     if (strcmp(action, "login") == 0 || strcmp(action, "logout") == 0) {
-        fprintf(stderr, "MCP OAuth sign-in is not included in this pure-C build; use server headers or env for tokens.\n");
+        const char *name = NULL;
+        int no_browser = 0;
+        double timeout = 300.0;
+        for (int i = argi; i < argc; i++) {
+            const char *a = argv[i];
+            if (strcmp(a, "--no-browser") == 0) { no_browser = 1; continue; }
+            if (strcmp(a, "--timeout") == 0 && i + 1 < argc) { timeout = atof(argv[++i]); continue; }
+            if (starts_with(a, "--timeout=")) { timeout = atof(a + 10); continue; }
+            if (!name) name = a;
+            else { fprintf(stderr, "mcp %s: unexpected argument %s\n", action, a); j_free(settings); return 1; }
+        }
+        if (!name) {
+            fprintf(stderr, "Usage: shellloom mcp %s NAME [--no-browser] [--timeout SEC]\n", action);
+            j_free(settings);
+            return 1;
+        }
+        if (strcmp(action, "logout") == 0) {
+            int had = mcp_oauth_logout(name);
+            j_free(settings);
+            if (had) printf("Forgot OAuth sign-in for %s.\n", name);
+            else printf("No OAuth sign-in saved for %s.\n", name);
+            return 0;
+        }
+        const Json *spec = mcp_server_spec(settings, name);
+        if (!spec) {
+            fprintf(stderr, "No MCP server is called %s.\n", name);
+            j_free(settings);
+            return 2;
+        }
+        const char *url = j_get_str(spec, "url");
+        if (!url || !*url) {
+            fprintf(stderr, "%s is a stdio server and does not use OAuth.\n", name);
+            j_free(settings);
+            return 2;
+        }
+        char *err = NULL;
+        int rc = mcp_oauth_login(name, url, spec, no_browser, timeout, &err);
         j_free(settings);
-        return 1;
+        if (rc != 0) {
+            fprintf(stderr, "%s: %s\n", name, err ? err : "OAuth sign-in failed");
+            free(err);
+            return 1;
+        }
+        printf("Signed in to %s.\n", name);
+        free(err);
+        return 0;
     }
     if (strcmp(action, "resources") == 0 || strcmp(action, "read-resource") == 0 ||
         strcmp(action, "prompts") == 0 || strcmp(action, "get-prompt") == 0) {
@@ -2432,7 +2498,7 @@ int main(int argc, char **argv) {
             if (strcmp(a, "--model") == 0 || strcmp(a, "--effort") == 0 || strcmp(a, "--provider") == 0 ||
                 strcmp(a, "--api-base") == 0 || strcmp(a, "--api-key-env") == 0 || strcmp(a, "--profile") == 0 ||
                 strcmp(a, "--region") == 0 || strcmp(a, "--resource") == 0 || strcmp(a, "--project") == 0 ||
-                strcmp(a, "--auth") == 0) {
+                strcmp(a, "--auth") == 0 || strcmp(a, "--remote-env") == 0) {
                 if (k + 1 >= ai) { fprintf(stderr, "%s needs a value\n", a); bad = 1; break; }
                 val = argv[++k];
                 if (strcmp(a, "--model") == 0) override_set(acp_ov, "model", val);
@@ -2444,6 +2510,7 @@ int main(int argc, char **argv) {
                 else if (strcmp(a, "--region") == 0) override_set(acp_ov, "region", val);
                 else if (strcmp(a, "--resource") == 0) override_set(acp_ov, "resource", val);
                 else if (strcmp(a, "--project") == 0) override_set(acp_ov, "project", val);
+                else if (strcmp(a, "--remote-env") == 0) override_set(acp_ov, "remote_env", val);
                 else override_set(acp_ov, "auth", val);
             } else if (starts_with(a, "--model=")) override_set(acp_ov, "model", a + 8);
             else if (starts_with(a, "--effort=")) override_set(acp_ov, "effort", a + 9);
@@ -2454,6 +2521,7 @@ int main(int argc, char **argv) {
             else if (starts_with(a, "--region=")) override_set(acp_ov, "region", a + 9);
             else if (starts_with(a, "--resource=")) override_set(acp_ov, "resource", a + 11);
             else if (starts_with(a, "--project=")) override_set(acp_ov, "project", a + 10);
+            else if (starts_with(a, "--remote-env=")) override_set(acp_ov, "remote_env", a + 13);
             else if (starts_with(a, "--auth=")) override_set(acp_ov, "auth", a + 7);
             else { fprintf(stderr, "Unknown option %s before %s\n", a, is_rpc ? "rpc" : "acp"); bad = 1; }
         }
@@ -2499,6 +2567,7 @@ int main(int argc, char **argv) {
             j_free(ov);
             return rc;
         }
+        if (strcmp(cmd, "env") == 0) return env_daemon_main(argc - 2, argv + 2);
         if (strcmp(cmd, "web") == 0) return web_run(argc - 2, argv + 2);
         if (strcmp(cmd, "update") == 0) return cmd_update(argc - 2, argv + 2);
         if (strcmp(cmd, "export") == 0) {
@@ -2572,7 +2641,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--model") == 0 || strcmp(arg, "--effort") == 0 || strcmp(arg, "--provider") == 0 ||
                    strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0 ||
                    strcmp(arg, "--region") == 0 || strcmp(arg, "--resource") == 0 ||
-                   strcmp(arg, "--project") == 0 || strcmp(arg, "--auth") == 0) {
+                   strcmp(arg, "--project") == 0 || strcmp(arg, "--auth") == 0 ||
+                   strcmp(arg, "--remote-env") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); return 2; }
             const char *val = argv[++i];
             if (strcmp(arg, "--model") == 0) override_set(ov, "model", val);
@@ -2583,6 +2653,7 @@ int main(int argc, char **argv) {
             else if (strcmp(arg, "--region") == 0) override_set(ov, "region", val);
             else if (strcmp(arg, "--resource") == 0) override_set(ov, "resource", val);
             else if (strcmp(arg, "--project") == 0) override_set(ov, "project", val);
+            else if (strcmp(arg, "--remote-env") == 0) override_set(ov, "remote_env", val);
             else override_set(ov, "auth", val);
         } else if (starts_with(arg, "--model=")) override_set(ov, "model", arg + 8);
         else if (starts_with(arg, "--effort=")) override_set(ov, "effort", arg + 9);
@@ -2592,6 +2663,7 @@ int main(int argc, char **argv) {
         else if (starts_with(arg, "--region=")) override_set(ov, "region", arg + 9);
         else if (starts_with(arg, "--resource=")) override_set(ov, "resource", arg + 11);
         else if (starts_with(arg, "--project=")) override_set(ov, "project", arg + 10);
+        else if (starts_with(arg, "--remote-env=")) override_set(ov, "remote_env", arg + 13);
         else if (starts_with(arg, "--auth=")) override_set(ov, "auth", arg + 7);
         else if (arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "Unknown option %s (see `shellloom --help`).\n", arg);

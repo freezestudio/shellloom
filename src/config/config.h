@@ -22,6 +22,7 @@ typedef struct {
     char *service_tier;
     char *workdir;
     char *send_reasoning;
+    char *remote_env;            /* 远程执行环境命令（如 shellloom env serve 或 ssh host ...）；NULL 表示本地 */
     int stream;
     int prompt_cache_key;
     int parallel_tool_calls;

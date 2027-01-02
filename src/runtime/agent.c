@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include "agent.h"
 #include "auth.h"
+#include "env.h"
 #include "http.h"
 #include "prompt_text.h"
 #include "provider.h"
@@ -224,6 +225,7 @@ static void agent_clear_contents(Agent *a) {
     j_free(a->meta);
     free(a->shell_user);
     j_free(a->inbox);
+    if (a->env_client) { env_client_close((EnvClient *)a->env_client); a->env_client = NULL; }
     pthread_mutex_destroy(&a->inbox_lock);
 }
 
@@ -2320,6 +2322,21 @@ void agent_session_end(Agent *a) {
     hooks_event_simple(a, "on_session_end", NULL, NULL);
 }
 
+typedef struct {
+    Agent *a;
+    int fd;
+} RemoteBashCtx;
+
+static void remote_bash_chunk(const char *data, size_t len, void *ud) {
+    RemoteBashCtx *ctx = ud;
+    if (!ctx || !data || len == 0) return;
+    if (ctx->fd >= 0) {
+        ssize_t w = write(ctx->fd, data, len);
+        (void)w;
+    }
+    if (ctx->a && ctx->a->cb.tool_output) ctx->a->cb.tool_output("bash", data, len, ctx->a->cb.ud);
+}
+
 /* 返回 malloc 的结果文本；*cancelled 置 1 表示被用户取消（此时返回 NULL）。 */
 static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     *cancelled = 0;
@@ -2357,6 +2374,44 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     }
     if (write(fd, prefix, strlen(prefix)) < 0) { /* 忽略写入失败，后续命令输出仍会尝试 */ }
     fflush(NULL);
+    int status = 0, rc = -1, killed = 0;
+    int did_remote = 0;
+    if (a->cfg.remote_env && *a->cfg.remote_env) {
+        EnvClient *ec = (EnvClient *)a->env_client;
+        if (!ec) {
+            char *serr = NULL;
+            ec = env_client_spawn(a->cfg.remote_env, NULL, 20.0, &serr);
+            if (!ec) {
+                close(fd);
+                char *r = xasprintf("bash: remote environment unavailable: %s", serr ? serr : "spawn failed");
+                free(serr);
+                free(outfile); free(prefix);
+                return r;
+            }
+            a->env_client = ec;
+        }
+        /* 在远程执行并流式写入本地输出文件 */
+        EnvExecResult er;
+        char *eerr = NULL;
+        RemoteBashCtx rctx = {.a = a, .fd = fd};
+        int erc = env_client_exec(ec, cmd, cwd, timeout, remote_bash_chunk, &rctx, &er, &eerr);
+        if (erc != 0) {
+            close(fd);
+            char *r = xasprintf("bash: remote environment error: %s", eerr ? eerr : "request failed");
+            free(eerr);
+            env_client_close(ec);
+            a->env_client = NULL;
+            free(outfile); free(prefix);
+            return r;
+        }
+        close(fd);
+        rc = er.exit_code;
+        killed = er.timed_out;
+        free(er.out);
+        free(eerr);
+        did_remote = 1;
+    }
+    if (!did_remote) {
     pid_t pid = fork();
     if (pid < 0) {
         close(fd);
@@ -2386,7 +2441,6 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     g_child_pgid = pid;
     int rfd = open(outfile, O_RDONLY);
     off_t roff = (off_t)strlen(prefix);
-    int status = 0, rc = -1, killed = 0;
     double deadline = mono_now() + (double)timeout;
     double next_ka = 0;
     int ka_count = 0;
@@ -2471,6 +2525,7 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
             break;
         }
         close(rfd);
+    }
     }
     if (*cancelled) {
         free(outfile); free(prefix);

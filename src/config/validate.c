@@ -127,6 +127,7 @@ Json *config_schema_build(void) {
     prop_type(props, "_doc", "object");
     prop_type(props, "project_instructions", "boolean");
     prop_type(props, "snapshots", "boolean");
+    prop_nullable(props, "remote_env", "string");
 
     Json *schema = j_obj();
     j_obj_set_str(schema, "$schema", "https://json-schema.org/draft/2020-12/schema");

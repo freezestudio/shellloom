@@ -2160,6 +2160,26 @@ wait "$RPC_PID"
 check_eq "$?" "0" "rpc queue exit code"
 stop_server
 
+# ------------------------------------------------------------------ 25k. 远程执行环境（framed protocol + --remote-env）
+new_case remote_env basic
+run_resp "Create proof.txt" --remote-env "$BIN env serve"
+check_eq "$RC" "0" "remote env run exit code"
+check_file_eq "$CASE/stdout" "All done. Created proof.txt." "remote env stdout"
+check_file_eq "$WORK/proof.txt" "hello" "remote env bash created proof.txt"
+SD="$(sd)"
+check_file_has "$SD/config.json" '"remote_env":' "remote env stored in session config"
+check_file_has "$SD/log/outputs/t001_c1.txt" 'hello' "remote env full output saved"
+check_file_has "$SD/transcript.json" '[exit 0, ' "remote env result includes exit status"
+stop_server
+
+new_case remote_env_fail basic
+run_resp "Create proof.txt" --remote-env "false"
+check_eq "$RC" "0" "failed remote env still lets model see tool error"
+SD="$(sd)"
+check_file_has "$SD/transcript.json" 'remote environment unavailable' "failed remote env error returned to model"
+check_file_not_has "$SD/transcript.json" '"output": "hello' "failed remote env did not run command"
+stop_server
+
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/e2e/test_pty.py" ]; then
     CASE_NAME="pty"
@@ -2169,6 +2189,17 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/e2e/test_pty.py" ]; t
         FAIL=$((FAIL + 1))
         echo "FAIL [pty] see output:" >&2
         cat "$TMPBASE/pty.out" >&2
+    fi
+fi
+
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/tests/e2e/test_mcp_oauth.py" ]; then
+    CASE_NAME="mcp_oauth"
+    if python3 "$ROOT/tests/e2e/test_mcp_oauth.py" "$BIN" "$SRV" "$TMPBASE/mcp-oauth" > "$TMPBASE/mcp-oauth.out" 2>&1; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+        echo "FAIL [mcp_oauth] see output:" >&2
+        cat "$TMPBASE/mcp-oauth.out" >&2
     fi
 fi
 

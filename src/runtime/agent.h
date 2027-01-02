@@ -61,6 +61,7 @@ struct Agent {
     int got_text_delta;
     pthread_mutex_t inbox_lock;
     Json *inbox;               /* 运行中排队的用户文本（steer），在下一模型步骤前插入 */
+    void *env_client;          /* 可选的远程执行环境 EnvClient（cfg.remote_env） */
 };
 
 /* 全局取消状态与信号处理 */

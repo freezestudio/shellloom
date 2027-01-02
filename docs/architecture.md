@@ -60,11 +60,12 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 |---|---|---|
 | CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`/`mcp`/`acp`/`web`/`update`/`export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`/`--fork-session`、`--worktree[=BRANCH]`、`--profile`、`--auth`、`--region/--resource/--project`、容器式 `SHELLLOOM_SESSION` |
 | TUI | `src/ui/tui.c`、`repl.c`、`lineedit.c` | TTY 下由 `repl_run` 分派到全屏 TUI：差分行渲染、标题栏、可滚动对话区、多行输入、底部状态栏；交替屏幕/raw-mode/SIGWINCH/挂起恢复/Kitty 键盘/SGR 鼠标/OSC 11 背景探测；工作线程执行回合（主线程持续渲染与处理键，回调加锁更新块与统计），`AgentCallbacks.user_input` 把结构化提问转成问题卡片，`tool_output` 实时追加 bash 输出；Markdown 表格/行内样式/语法高亮；模糊过滤的选择器、`/settings`、`keybindings.json` 动作重映射、历史搜索、`Ctrl-F` 搜索面板、gitignore 感知 `@` 补全、steer + follow-up 队列、会话切换（`/resume` `/new` `/fork` `/tree` `/compact` `/reload`）；`repl.c` 保留管道模式、斜杠命令/`!command` 与截图辅助函数供 TUI 复用，`lineedit.c` 用于非 TTY 管道兼容 |
-| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略（工具输出实时回调 `tool_output`）、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量、Persistent reasoning 处理、`next_question` 建议请求、`agent_reopen` 会话切换、`agent_dequeue_steer`、手动压缩 `agent_compact_now` |
+| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略（工具输出实时回调 `tool_output`；`remote_env` 时走远程环境客户端）、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量、Persistent reasoning 处理、`next_question` 建议请求、`agent_reopen` 会话切换、`agent_dequeue_steer`、手动压缩 `agent_compact_now` |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能/MCP 服务器说明）、用户/项目命令与内联技能展开、Markdown/HTML 导出 |
 | 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合前/后检查点、`snapshots.json`（记录 transcript 条目数、`after` 提交）；`/undo` 恢复并检测回合后外部修改冲突（`--force` 覆盖），`/rewind` 同时裁剪 transcript（依赖系统 git，`snapshots: false` 可关闭） |
 | Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支、校验、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
-| MCP | `src/integrations/mcp.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`、`resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`；MCP 服务器配置读取与 `mcp` 子命令（会话上下文中的服务器列表由 `session.c` 从 settings 读取注入） |
+| MCP | `src/integrations/mcp.c`、`mcp_oauth.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`、`resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`；HTTP OAuth 元数据发现、动态客户端注册、PKCE loopback 登录、令牌刷新与 `mcp login/logout`；MCP 服务器配置读取与 `mcp` 子命令（会话上下文中的服务器列表由 `session.c` 从 settings 读取注入） |
+| 远程环境 | `src/integrations/env.c` | stdio 帧协议客户端与 `shellloom env serve` daemon；`--remote-env CMD` 时 bash 工具在远程环境执行并流式回传输出；支持 exec/stat/read_file/write_file/mkdir/remove/rename |
 | ACP | `src/integrations/acp.c` | stdio 换行 JSON-RPC 的 ACP v1 服务：`initialize`、`session/new`/`load`（历史回放）、`session/prompt` 事件流、`session/cancel` 路由、图片/资源块 |
 | RPC | `src/integrations/rpc.c` | stdio JSONL RPC 服务：工作线程执行 prompt，主线程处理 `steer`/`follow_up`/`abort`/`clear_queue`/`bash`/状态与模型/会话命令；流式输出 `session`/`agent_start`/`text`/`tool_*`/`usage`/`result`/`agent_end`/`queue_update` 事件，响应带 `rpc_response` 与可选 `id` |
 | 评测 | `src/cli/eval.c` | `shellloom eval`：cases × variants × runs 子进程运行 `-p`，支持 expected/contains/not_contains/regex 评分、超时与 JSON 报告 |
@@ -157,4 +158,4 @@ main()
 
 ## 10. 已知边界
 
-ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。当前开发重点是终端 TUI；Web/桌面、Copilot provider、Google ADC 及其关联能力放到以后开发，现有实现保留但不再扩展。其他已知差异（WebSocket 实时 steer、原生 Windows、MCP OAuth/持久守护等）见根 [README.md](../README.md)。
+ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。当前开发重点是终端 TUI；Web/桌面、Copilot provider、Google ADC 及其关联能力放到以后开发，现有实现保留但不再扩展。其他已知差异（WebSocket 实时 steer、原生 Windows、MCP 持久守护、MCP OAuth 持久守护等）见根 [README.md](../README.md)。

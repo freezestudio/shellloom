@@ -8,7 +8,7 @@ tests/
 │   └── test_unit.c      单元测试（120 项检查）
 ├── e2e/
 │   ├── fake_server.c    本机假模型服务源码（编译到 build/tests/fake_server）
-│   ├── run_tests.sh     端到端测试脚本（916 项检查，含可选 PTY）
+│   ├── run_tests.sh     端到端测试脚本（926 项检查，含可选 PTY 与 MCP OAuth）
 │   └── test_pty.py      可选的真实 PTY 全屏 TUI 测试（编辑/补全/多行 paste/主题/设置/快捷键/搜索/Markdown/实时输出/提问卡片/队列/会话切换/中断；需要 python3，仅测试阶段使用）
 ├── fixtures/
 │   └── mcp_stub.sh      端到端测试用的最小 stdio MCP 服务器

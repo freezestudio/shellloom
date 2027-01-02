@@ -63,6 +63,7 @@ void config_free(Config *cfg) {
     free(cfg->model); free(cfg->api_base); free(cfg->provider); free(cfg->api_key_env);
     free(cfg->auth); free(cfg->reasoning_effort); free(cfg->reasoning_summary);
     free(cfg->service_tier); free(cfg->workdir); free(cfg->send_reasoning);
+    free(cfg->remote_env);
     j_free(cfg->pricing_per_token); j_free(cfg->request_extra); j_free(cfg->accounts);
     j_free(cfg->compaction); j_free(cfg->shell_environment_policy); j_free(cfg->gateway);
     j_free(cfg->model_defaults); j_free(cfg->model_options);
@@ -145,6 +146,8 @@ static void apply_json(Config *cfg, const Json *data) {
     if ((s = j_get_str(data, "service_tier"))) set_str(&cfg->service_tier, s);
     if ((s = j_get_str(data, "workdir"))) set_str(&cfg->workdir, s);
     if ((s = j_get_str(data, "send_reasoning"))) set_str(&cfg->send_reasoning, s);
+    if ((s = j_get_str(data, "remote_env"))) set_str(&cfg->remote_env, s);
+    else if (j_get(data, "remote_env") && j_is_null(j_get(data, "remote_env"))) set_str(&cfg->remote_env, NULL);
     if (j_get(data, "stream")) cfg->stream = j_get_bool(data, "stream", 1);
     if (j_get(data, "prompt_cache_key")) cfg->prompt_cache_key = j_get_bool(data, "prompt_cache_key", 1);
     if (j_get(data, "parallel_tool_calls")) cfg->parallel_tool_calls = j_get_bool(data, "parallel_tool_calls", 1);
@@ -257,6 +260,8 @@ int config_save_session(const Config *cfg, const char *session_dir) {
     else j_obj_set_null(raw, "shell_environment_policy");
     j_obj_set_str(raw, "workdir", cfg->workdir ? cfg->workdir : "/app");
     j_obj_set_str(raw, "send_reasoning", cfg->send_reasoning ? cfg->send_reasoning : "auto");
+    if (cfg->remote_env && *cfg->remote_env) j_obj_set_str(raw, "remote_env", cfg->remote_env);
+    else j_obj_del(raw, "remote_env");
     j_obj_set_bool(raw, "stream", cfg->stream);
     j_obj_set_bool(raw, "prompt_cache_key", cfg->prompt_cache_key);
     j_obj_set_bool(raw, "parallel_tool_calls", cfg->parallel_tool_calls);
@@ -1379,7 +1384,7 @@ static const char *USER_SETTING_KEYS[] = {
     "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
     "request_user_input", "next_question", "send_reasoning", "image_max_bytes", "context_window",
     "max_output_tokens", "model_options", "service_tier", "cache_keepalive_s", "cache_keepalive_max",
-    "snapshots",
+    "snapshots", "remote_env",
     "parallel_tool_calls", NULL};
 
 static const char *PROVIDER_SETTING_KEYS[] = {
@@ -1598,6 +1603,7 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     j_free(places);
     if (!j_get_str(cfg, "reasoning_effort")) j_obj_set_str(cfg, "reasoning_effort", "high");
     j_obj_set_str(cfg, "workdir", cwd);
+    if (j_get_str(overrides, "remote_env")) j_obj_set_str(cfg, "remote_env", j_get_str(overrides, "remote_env"));
     if (j_get_str(overrides, "auth")) j_obj_set_str(cfg, "auth", j_get_str(overrides, "auth"));
     else if (gw_route && j_get_str(gw_route, "auth")) j_obj_set_str(cfg, "auth", j_get_str(gw_route, "auth"));
     else if (!j_get_str(cfg, "auth")) j_obj_set_str(cfg, "auth", "auto");

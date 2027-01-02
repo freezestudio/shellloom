@@ -46,7 +46,8 @@ make tutorial-check   # 运行教程中的两个离线示例
 - **会话与导出**：完整保留上游布局（`prompt.md`、`config.json`、`task.md`、`transcript.json`、`log/journal.jsonl`、`log/harness.log`、`log/outputs/`、`log/result.md`、`.state/meta.json`、`.state/transcript.last_good.json`），支持 `sessions` 列表/导出 Markdown 或 HTML/删除、`-c` 续跑、`--resume`、`--fork`。
 - **Git worktree 会话**：`--worktree[=BRANCH]` 在新的交互或无界面会话中创建 `~/.shellloom/worktrees/<repo>/` 下的链接工作树与新分支（缺省分支名 `shellloom-<时间>-<随机>`），会话记录 `project` 与 `worktree` 元数据并按项目目录查找；`shellloom worktree merge [ID]` 或交互 `/worktree merge` 把已提交分支合并回主目录（脏工作区拒绝、冲突自动 abort），`worktree remove [ID] [--force]` 移除工作树并保留分支。
 - **Web UI（仅本机）**：`shellloom web [--port N] [--no-open] [--json]` 在 `127.0.0.1` 提供单页浏览器界面：会话列表/新建、流式文本与工具卡片（SSE）、文件 `/undo`、删除会话、连接 profile 保存/切换、`next_question` 后续问题建议；复用同一套 Agent 与会话目录，不引入 Node/Electron。
-- **MCP 与 ACP**：`shellloom mcp` 管理 `~/.shellloom/config.json` 中的 `mcp_servers`（stdio 子进程与 Streamable HTTP），提供 `list/add/remove/tools/call/resources/read-resource/prompts/get-prompt` 并将服务器列表注入上下文，模型通过 bash 调用 `shellloom mcp tools/call`；`shellloom acp` 提供 stdio 换行分隔 JSON-RPC 的 ACP v1（`initialize`/`session/new`/`session/load`/`session/prompt`/`session/cancel`，支持文本、资源链接与图片块）。
+- **MCP 与 ACP**：`shellloom mcp` 管理 `~/.shellloom/config.json` 中的 `mcp_servers`（stdio 子进程与 Streamable HTTP），提供 `list/add/remove/tools/call/resources/read-resource/prompts/get-prompt` 并将服务器列表注入上下文，模型通过 bash 调用 `shellloom mcp tools/call`；HTTP MCP 服务器支持 OAuth：`mcp login NAME [--no-browser]` 自动完成 RFC 9728 资源元数据发现、RFC 8414 授权服务器元数据、RFC 7591 动态客户端注册、授权码 + PKCE + loopback 回调与令牌刷新（`mcp-oauth.json` 权限 0600），`mcp logout NAME` 清除令牌，遇到 401 时自动用保存的/刷新的令牌重试，未登录且未关闭 `SHELLLOOM_MCP_AUTOLOGIN` 时会自动发起登录；`mcp add` 支持 `--scope`/`--client-id`/`--client-secret`。`shellloom acp` 提供 stdio 换行分隔 JSON-RPC 的 ACP v1（`initialize`/`session/new`/`session/load`/`session/prompt`/`session/cancel`，支持文本、资源链接与图片块）。
+- **远程执行环境**：`shellloom env serve` 通过 stdio 帧协议（magic `SLEV`，请求/响应/事件/hello，支持 exec 流式输出与 stat/read_file/write_file/mkdir/remove/rename）提供远程执行 daemon；配置/CLI `--remote-env "CMD"`（例如 `shellloom env serve` 或 `ssh host shellloom env serve`）后，`bash` 工具命令在远程环境执行并流式回传输出，会话与日志仍保存在本地。
 - **RPC JSONL 模式**：`shellloom rpc` 在 stdio 上按行收发 JSON 命令与事件流。命令覆盖 `prompt`（运行中支持 `streamingBehavior: steer|follow_up`）、`steer`、`follow_up`、`abort`、`clear_queue`、`bash`、`get_state`、`get_messages`、`get_last_assistant_text`、`get_session_stats`、`get_available_models`、`set_model`、`set_thinking_level`、`cycle_thinking_level`、`get_available_thinking_levels`、`new_session`、`switch_session`、`fork_session`/`clone_session`、`set_session_name`、`compact`、`set_auto_compaction`、`set_auto_retry`、`export_html`、`get_commands`；事件类型包括 `session`/`agent_start`/`user`/`model_call`/`text`/`reasoning`/`tool_start`/`tool_end`/`tool_output`/`usage`/`retry`/`context_edit`/`compaction_*`/`result`/`agent_end`/`queue_update`。响应统一为 `{"type":"rpc_response","id":...,"command":"...","success":bool,...}`。
 - **配置校验、诊断与服务命令**：`doctor` 使用内置 JSON Schema（draft-7/2020-12 常用关键字、JSON Pointer 错误路径）校验全局设置并报告出错路径；`auth check [--provider P] [--json] [--credentials]`（ready/not_ready/invalid 与退出码 0/1/2）、`auth print-api-key`、`auth print-bearer-token`；`models [SEARCH] [--json]` 支持模糊筛选与 JSON 目录输出（价格、长上下文阶梯价、上下文窗口）；`eval --suite FILE [--runs N] [--out FILE] [--cwd DIR] [--case NAME]` 运行 cases × variants × runs 评测套件，支持 `expected`、`expect_contains`、`expect_not_contains`、`expect_regex` 评分并输出 JSON 报告。
 - **登录方式**：ChatGPT OAuth（浏览器 PKCE + 本地回调 + token 刷新，`shellloom login chatgpt`）、Google Cloud ADC `authorized_user` 凭证（`shellloom login vertex` / `vertex-claude` 与 `auth: "google"`；Vertex Chat 与 Claude 端点）、Bedrock/Azure 服务预设与 `{region}`/`{resource}`/`{project}` 占位符展开、API key 服务预设。
@@ -168,6 +169,8 @@ shellloom login vertex --project my-proj --default   # Google ADC（gcloud auth 
 shellloom login bedrock --region us-west-2
 shellloom mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
 shellloom mcp list && shellloom mcp tools files
+shellloom mcp login docs              # HTTP MCP 服务器 OAuth 登录
+shellloom env serve                   # 远程执行环境 daemon（配合 --remote-env 使用）
 shellloom update                          # 在源码检出目录 git pull --ff-only 后 make
 ```
 
@@ -201,6 +204,7 @@ shellloom auth check [--provider P] [--json] [--credentials]  # 凭据就绪检�
 shellloom auth print-api-key --provider P
 shellloom eval --suite suite.json [--runs N] [--out report.json]
 shellloom rpc                      # JSON Lines RPC over stdio
+shellloom env serve                # remote execution daemon
 shellloom doctor
 shellloom version
 ```
@@ -301,7 +305,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 |---|---|---|
 | ChatGPT OAuth / Google Vertex / GitHub Copilot 登录 | 以后开发 | ChatGPT OAuth（PKCE 浏览器登录、本地回调、token 刷新、`auth: "chatgpt"`）与 Google Cloud ADC `authorized_user`（`auth: "google"`，Vertex Chat/Claude）现有实现保留；Copilot provider、Google ADC 后续扩展（service account 等）及关联图形化配置放到以后开发 |
 | Web UI / 桌面 Electron 应用 | 以后开发 | 现有 `shellloom web` 本地单页 Web UI 保留（会话、流式聊天、工具卡片、撤销、删除、profiles、后续问题建议）；桌面 Electron 包装、完整工作台与回复中的 Markdown 图片渲染约定暂缓，当前不继续扩展 |
-| ACP、MCP 客户端 | 部分 | MCP 支持 stdio 与 Streamable HTTP、`list/add/remove/tools/call` 与上下文注入；ACP 支持 stdio v1 的 `initialize`/`session/new`/`session/load`/`session/prompt`/`session/cancel`；MCP OAuth 登录、MCP 持久守护进程、ACP 并发多会话/运行中取消读取与客户端注入 MCP 未实现 |
+| ACP、MCP 客户端 | 部分 | MCP 支持 stdio 与 Streamable HTTP、`list/add/remove/tools/call/resources/read-resource/prompts/get-prompt` 与上下文注入，HTTP OAuth 登录/刷新/登出已实现；ACP 支持 stdio v1 的 `initialize`/`session/new`/`session/load`/`session/prompt`/`session/cancel`；MCP 持久守护进程、ACP 并发多会话/运行中取消读取与客户端注入 MCP 未实现 |
 | worktree、冲突检查 | 部分 | `--worktree[=BRANCH]`、会话元数据、`worktree merge`/`remove`、`/worktree` 与 `/undo`/`/rewind` 外部修改冲突检测（`--force` 覆盖）已实现；Web Git 工作台的分支选择器/文件面板未实现 |
 | 模型目录自动同步 | 完成 | `models --sync` 与后台每日自动同步（失败后 1 小时重试、可关闭）已实现；`update` 在源码检出中执行 `git pull --ff-only` 与 `make`（不包含 PyPI 每日版本检查与回滚） |
 | 连接 profile UI、服务预设的 `{region}` 等占位符 | 部分 | 命名 profiles、`--profile`、`/profile`、Web UI 保存/切换与 Bedrock/Azure/Vertex 预设及 `{region}/{resource}/{project}` 校验展开已实现；完整图形化高级连接编辑器（模型列表加载、图标等）未实现 |
@@ -324,7 +328,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 src/
   cli/          main.c eval.c      CLI 与子命令（login/auth/status/sessions/worktree/mcp/acp/rpc/web/update/doctor/models/check/eval/运行模式）
   ui/           repl.c lineedit.c tui.c web.c  交互循环与斜杠命令、管道模式行编辑器、全屏 TUI（布局/输入/补全/选择器/提问卡片/滚动/主题）、本机 Web 服务
-  integrations/ acp.c rpc.c mcp.c  ACP v1 stdio 服务、RPC JSONL 服务与 MCP 客户端（独立于核心 runtime 的外部集成）
+  integrations/ acp.c rpc.c mcp.c mcp_oauth.c env.c  ACP v1 stdio 服务、RPC JSONL 服务、MCP 客户端与 OAuth、远程执行环境协议/daemon
   runtime/      agent.c session.c events.c snapshot.c worktree.c  循环、会话、上下文、bash 工具、账本、重试、锁、steer 队列、next_question；JSON 事件流；快照/undo/rewind；worktree
   provider/     provider.c         Responses / Anthropic / Chat 的请求构造、SSE/JSON 解析与转换（含 Persistent、Vertex Claude）
   config/       config.c auth.c validate.c  会话配置、全局设置、信任、连接 profiles、价格/窗口/effort 元数据、服务预设占位符、JSON Schema 校验；auth.json API key、ChatGPT OAuth/刷新与 Google ADC
@@ -338,7 +342,8 @@ tests/
   README.md                       测试目录说明
   unit/test_unit.c                120 项单元检查
   e2e/fake_server.c               本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
-  e2e/run_tests.sh                916 项端到端检查
+  e2e/run_tests.sh                926 项端到端检查
+  e2e/test_mcp_oauth.py           可选的 MCP OAuth 端到端测试（需要 python3）
   e2e/test_pty.py                 可选的真实 PTY 全屏 TUI 测试（编辑/补全/多行 paste/主题/提问卡片/steer/中断；仅测试阶段使用 Python）
   fixtures/mcp_stub.sh            端到端测试用的最小 stdio MCP 服务器
 docs/
@@ -357,7 +362,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；916 项端到端检查全部通过**（无 `python3` 时跳过 PTY 用例，为 915 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；926 项端到端检查全部通过**（无 `python3` 时跳过 PTY 与 MCP OAuth 用例，为 924 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
@@ -369,7 +374,7 @@ make test
 - 交互式管道输入与真实 PTY 全屏 TUI（标题/状态栏、退格与历史、Ctrl-C、`/cost`、`?` 快捷键弹窗、`/` 命令与 `@` 文件/quoted 补全、bracketed paste 多行输入、`/theme`/`/thinking` 与 `/settings` 持久化、自定义快捷键、模糊选择器、`Ctrl-F` 搜索面板、Markdown 表格/代码、bash 实时输出、结构化提问卡片、steer 取回与 follow-up 队列、`/fork`/`/new`/`/tree`/`/resume` 会话切换、运行中中断）；
 - 连接 profiles（`active_profile`、`--profile`、`/profile list|NAME|save`）与服务预设占位符（Bedrock region、Azure resource/deployment、Vertex project）、逐轮文件快照与 `/undo`/`/rewind`（含外部修改冲突与 `--force`）、Git worktree 会话（`--worktree` 创建/错误/自动分支名、`worktree merge`/`remove`、冲突自动 abort、`/worktree`）；
 - 登录与集成：ChatGPT OAuth 登录/刷新/登出、Google ADC 与 Vertex Chat/Claude、MCP stdio/HTTP（add/list/tools/call/remove/上下文）、ACP v1（initialize/new/prompt/load）、Web UI（页面/会话/SSE/撤销/删除/profiles/`next_question` 缓存）、模型目录后台自动同步、`update` 提示与运行中插话 PTY 测试；
-- 新命令：`doctor` 设置 Schema 校验、`auth check/print-api-key/print-bearer-token`、`models --json`/搜索、`eval` 评测套件、`mcp resources/read-resource/prompts/get-prompt`、`rpc` 的 prompt/steer/follow_up/queue/state/bash/export/解析错误与事件流；
+- 新命令：`doctor` 设置 Schema 校验、`auth check/print-api-key/print-bearer-token`、`models --json`/搜索、`eval` 评测套件、`mcp resources/read-resource/prompts/get-prompt`、MCP OAuth 登录/刷新/登出、远程环境 `--remote-env`/`env serve`、`rpc` 的 prompt/steer/follow_up/queue/state/bash/export/解析错误与事件流；
 - `SIGINT` 中断运行中的 bash 子进程组并收尾 transcript。
 
 `.github/workflows/ci.yml` 会在 push / pull request 时运行 `make test` 与 `make tutorial-check`。教程中的两个离线示例也可以通过 `make tutorial-check` 运行；测试分层、假模型服务场景与扩展方法见 [docs/testing.md](docs/testing.md) 与教程第 8 章。

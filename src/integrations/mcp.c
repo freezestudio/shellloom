@@ -3,6 +3,7 @@
 #define _DARWIN_C_SOURCE
 #include "mcp.h"
 #include "http.h"
+#include "mcp_oauth.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -37,6 +38,7 @@ struct McpClient {
     char *url;
     char *session_id;
     char *protocol_version;
+    char *auth_token;
 };
 
 static void set_err(char **err_out, char *msg) {
@@ -350,74 +352,127 @@ static const char *header_value(const char *headers, const char *name, char *out
     return NULL;
 }
 
+static int headers_have_authorization(const Json *hs) {
+    if (!hs || hs->type != J_OBJ) return 0;
+    for (size_t i = 0; i < hs->u.obj.len; i++) {
+        if (strcasecmp(hs->u.obj.mem[i].key, "Authorization") == 0) return 1;
+    }
+    return 0;
+}
+
 static Json *http_request(McpClient *c, const Json *msg, int wanted_id, int is_notification, char **err_out) {
     char *payload = j_stringify_compact(msg);
     if (!payload) {
         set_err(err_out, xstrdup("could not serialize MCP message"));
         return NULL;
     }
-    char **headers = NULL;
-    int nh = 0, cap = 0;
-    headers = xrealloc(headers, (size_t)(cap = 8) * sizeof(char *));
-    headers[nh++] = xstrdup("Content-Type: application/json");
-    headers[nh++] = xstrdup("Accept: application/json, text/event-stream");
-    if (c->session_id) headers[nh++] = xasprintf("Mcp-Session-Id: %s", c->session_id);
-    if (c->protocol_version) headers[nh++] = xasprintf("MCP-Protocol-Version: %s", c->protocol_version);
-    Json *hs = j_get(c->spec, "headers");
-    if (hs && hs->type == J_OBJ) {
-        for (size_t i = 0; i < hs->u.obj.len; i++) {
-            const char *k = hs->u.obj.mem[i].key;
-            Json *v = hs->u.obj.mem[i].val;
-            if (!k || !v || v->type != J_STR || !v->u.str) continue;
-            char *ev = expand_env(v->u.str);
+    Json *result = NULL;
+    int did_auth_retry = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        char **headers = xcalloc(12, sizeof(char *));
+        int nh = 0, cap = 12;
+        headers[nh++] = xstrdup("Content-Type: application/json");
+        headers[nh++] = xstrdup("Accept: application/json, text/event-stream");
+        if (c->session_id) headers[nh++] = xasprintf("Mcp-Session-Id: %s", c->session_id);
+        if (c->protocol_version) headers[nh++] = xasprintf("MCP-Protocol-Version: %s", c->protocol_version);
+        Json *hs = j_get(c->spec, "headers");
+        int has_auth = headers_have_authorization(hs);
+        if (hs && hs->type == J_OBJ) {
+            for (size_t i = 0; i < hs->u.obj.len; i++) {
+                const char *k = hs->u.obj.mem[i].key;
+                Json *v = hs->u.obj.mem[i].val;
+                if (!k || !v || v->type != J_STR || !v->u.str) continue;
+                char *ev = expand_env(v->u.str);
+                if (nh + 2 > cap) {
+                    cap *= 2;
+                    headers = xrealloc(headers, (size_t)cap * sizeof(char *));
+                }
+                headers[nh++] = xasprintf("%s: %s", k, ev);
+                free(ev);
+            }
+        }
+        if (!has_auth && c->auth_token && *c->auth_token) {
             if (nh + 2 > cap) {
                 cap *= 2;
                 headers = xrealloc(headers, (size_t)cap * sizeof(char *));
             }
-            headers[nh++] = xasprintf("%s: %s", k, ev);
-            free(ev);
+            headers[nh++] = xasprintf("Authorization: Bearer %s", c->auth_token);
         }
+        headers[nh] = NULL;
+        HttpResult hr;
+        long timeout = (long)(c->timeout_s > 0 ? c->timeout_s : MCP_DEFAULT_TIMEOUT);
+        int rc = http_post(c->url, (const char *const *)headers, payload, strlen(payload),
+                           "shellloom/" SL_VERSION, timeout, NULL, NULL, &hr);
+        for (int i = 0; i < nh; i++) free(headers[i]);
+        free(headers);
+        if (rc != 0) {
+            char *e = mcp_err("could not reach %s (%s)", c->url, hr.error[0] ? hr.error : "transport error");
+            http_result_free(&hr);
+            free(payload);
+            set_err(err_out, e);
+            return NULL;
+        }
+        char sid[256];
+        if (header_value(hr.headers, "Mcp-Session-Id", sid, sizeof(sid)) && *sid) {
+            free(c->session_id);
+            c->session_id = xstrdup(sid);
+        }
+        if (hr.status == 401 && !did_auth_retry && !has_auth) {
+            http_result_free(&hr);
+            did_auth_retry = 1;
+            char *nerr = NULL;
+            char *ntok = NULL;
+            if (c->auth_token && *c->auth_token) {
+                ntok = mcp_oauth_token(c->name, c->url, 1, &nerr);
+                free(nerr);
+                nerr = NULL;
+            }
+            if (!ntok && mcp_oauth_autologin_enabled()) {
+                char *lerr = NULL;
+                if (mcp_oauth_login(c->name, c->url, c->spec, 0, 300.0, &lerr) == 0) {
+                    ntok = mcp_oauth_token(c->name, c->url, 0, &nerr);
+                }
+                free(lerr);
+                free(nerr);
+                nerr = NULL;
+            }
+            if (ntok) {
+                free(c->auth_token);
+                c->auth_token = ntok;
+                continue;
+            }
+            free(nerr);
+            free(payload);
+            set_err(err_out, xstrdup("MCP server requires authentication; run `shellloom mcp login NAME`."));
+            return NULL;
+        }
+        if (hr.status == 401) {
+            http_result_free(&hr);
+            free(payload);
+            set_err(err_out, xstrdup("MCP server rejected the OAuth token; run `shellloom mcp login NAME` to sign in again."));
+            return NULL;
+        }
+        if (hr.status < 200 || hr.status >= 300) {
+            char *detail = hr.body ? trim_dup(hr.body) : xstrdup("");
+            if (strlen(detail) > 300) detail[300] = '\0';
+            char *e = mcp_err("MCP server answered HTTP %d%s%s", hr.status, *detail ? ": " : "", detail);
+            free(detail);
+            http_result_free(&hr);
+            free(payload);
+            set_err(err_out, e);
+            return NULL;
+        }
+        if (is_notification) {
+            http_result_free(&hr);
+            result = j_obj();
+            break;
+        }
+        result = parse_response_body(hr.body ? hr.body : "", hr.body_len, wanted_id, err_out);
+        http_result_free(&hr);
+        break;
     }
-    headers[nh] = NULL;
-    HttpResult hr;
-    long timeout = (long)(c->timeout_s > 0 ? c->timeout_s : MCP_DEFAULT_TIMEOUT);
-    int rc = http_post(c->url, (const char *const *)headers, payload, strlen(payload),
-                       "shellloom/" SL_VERSION, timeout, NULL, NULL, &hr);
-    for (int i = 0; i < nh; i++) free(headers[i]);
-    free(headers);
     free(payload);
-    if (rc != 0) {
-        char *e = mcp_err("could not reach %s (%s)", c->url, hr.error[0] ? hr.error : "transport error");
-        http_result_free(&hr);
-        set_err(err_out, e);
-        return NULL;
-    }
-    char sid[256];
-    if (header_value(hr.headers, "Mcp-Session-Id", sid, sizeof(sid)) && *sid) {
-        free(c->session_id);
-        c->session_id = xstrdup(sid);
-    }
-    if (hr.status == 401) {
-        http_result_free(&hr);
-        set_err(err_out, xstrdup("MCP server requires authentication; OAuth sign-in is not included in this build"));
-        return NULL;
-    }
-    if (hr.status < 200 || hr.status >= 300) {
-        char *detail = hr.body ? trim_dup(hr.body) : xstrdup("");
-        if (strlen(detail) > 300) detail[300] = '\0';
-        char *e = mcp_err("MCP server answered HTTP %d%s%s", hr.status, *detail ? ": " : "", detail);
-        free(detail);
-        http_result_free(&hr);
-        set_err(err_out, e);
-        return NULL;
-    }
-    if (is_notification) {
-        http_result_free(&hr);
-        return j_obj();
-    }
-    Json *res = parse_response_body(hr.body ? hr.body : "", hr.body_len, wanted_id, err_out);
-    http_result_free(&hr);
-    return res;
+    return result;
 }
 
 static Json *mcp_request(McpClient *c, const char *method, const Json *params, char **err_out) {
@@ -492,6 +547,9 @@ McpClient *mcp_client_open(const char *name, const Json *spec, double timeout_s,
     if (url && *url) {
         c->http = 1;
         c->url = xstrdup(url);
+        char *terr = NULL;
+        c->auth_token = mcp_oauth_token(name, c->url, 0, &terr);
+        free(terr);
     } else {
         const char *cmd = j_get_str(spec, "command");
         if (!cmd || !*cmd) {
@@ -602,6 +660,7 @@ void mcp_client_close(McpClient *c) {
     free(c->url);
     free(c->session_id);
     free(c->protocol_version);
+    free(c->auth_token);
     free(c);
 }
 

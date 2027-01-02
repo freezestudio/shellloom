@@ -618,6 +618,52 @@ static void handle(int fd, const char *req, size_t reqlen) {
                   "{\"access_token\":\"google-access-1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}");
         return;
     }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/.well-known/oauth-protected-resource") != NULL) {
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "{\"resource\":\"http://%s/mcp_oauth\",\"authorization_servers\":[\"http://%s\"]}",
+                 g_host, g_host);
+        send_json(fd, 200, NULL, body);
+        return;
+    }
+    if (strcmp(method, "GET") == 0 && (strstr(path, "/.well-known/oauth-authorization-server") != NULL ||
+                                       strstr(path, "/.well-known/openid-configuration") != NULL)) {
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "{\"issuer\":\"http://%s\",\"authorization_endpoint\":\"http://%s/oauth/authorize\","
+                 "\"token_endpoint\":\"http://%s/oauth/token\",\"registration_endpoint\":\"http://%s/oauth/register\","
+                 "\"scopes_supported\":[\"mcp\"]}",
+                 g_host, g_host, g_host, g_host);
+        send_json(fd, 200, NULL, body);
+        return;
+    }
+    if (strcmp(method, "POST") == 0 && strstr(path, "/oauth/register") != NULL) {
+        send_json(fd, 200, NULL,
+                  "{\"client_id\":\"mcp-client-1\",\"client_secret\":\"mcp-secret-1\","
+                  "\"redirect_uris\":[\"http://127.0.0.1/callback\"]}");
+        return;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/oauth/authorize") != NULL) {
+        char redirect[1024] = "", state[256] = "";
+        query_get(path, "redirect_uri", redirect, sizeof(redirect));
+        query_get(path, "state", state, sizeof(state));
+        char loc[2048];
+        snprintf(loc, sizeof(loc), "%s?code=mcp-code-1&state=%s", redirect, state);
+        send_redirect(fd, loc);
+        return;
+    }
+    if (strcmp(method, "POST") == 0 && strstr(path, "/oauth/token") != NULL) {
+        if (strstr(body, "grant_type=authorization_code")) {
+            send_json(fd, 200, NULL,
+                      "{\"access_token\":\"mcp-access-1\",\"refresh_token\":\"mcp-refresh-1\","
+                      "\"expires_in\":3600,\"token_type\":\"Bearer\"}");
+        } else {
+            send_json(fd, 200, NULL,
+                      "{\"access_token\":\"mcp-access-2\",\"refresh_token\":\"mcp-refresh-2\","
+                      "\"expires_in\":3600,\"token_type\":\"Bearer\"}");
+        }
+        return;
+    }
     if (strcmp(method, "GET") == 0) {
         send_json(fd, 200, NULL,
                   "{\"testprov\":{\"api\":\"http://127.0.0.1/v1\",\"models\":{\"new-catalog-model\":{"
@@ -627,6 +673,16 @@ static void handle(int fd, const char *req, size_t reqlen) {
         return;
     }
     if (strstr(path, "/mcp") != NULL) {
+        if (strstr(path, "/mcp_oauth") != NULL &&
+            !strstr(req, "Authorization: Bearer mcp-access-1") &&
+            !strstr(req, "Authorization: Bearer mcp-access-2")) {
+            char hdr[1024];
+            snprintf(hdr, sizeof(hdr),
+                     "WWW-Authenticate: Bearer resource_metadata=\"http://%s/.well-known/oauth-protected-resource\"\r\n",
+                     g_host);
+            send_json(fd, 401, hdr, "{\"error\":\"unauthorized\"}");
+            return;
+        }
         int rid = 0;
         const char *idp = body ? strstr(body, "\"id\":") : NULL;
         if (idp) sscanf(idp, "\"id\":%d", &rid);
