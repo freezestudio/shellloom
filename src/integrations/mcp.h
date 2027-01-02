@@ -14,6 +14,12 @@ void mcp_client_close(McpClient *c);
 Json *mcp_client_tools(McpClient *c, char **err_out);
 /* 调用工具，返回 result 对象（调用者 j_free）；失败返回 NULL 并写 err_out。 */
 Json *mcp_client_call(McpClient *c, const char *tool, const Json *arguments, char **err_out);
+/* MCP 资源与提示词：返回结果对象（调用者 j_free）；失败返回 NULL 并写 err_out。 */
+Json *mcp_client_resources(McpClient *c, char **err_out);
+Json *mcp_client_resource_templates(McpClient *c, char **err_out);
+Json *mcp_client_read_resource(McpClient *c, const char *uri, char **err_out);
+Json *mcp_client_prompts(McpClient *c, char **err_out);
+Json *mcp_client_get_prompt(McpClient *c, const char *name, const Json *arguments, char **err_out);
 
 /* 把 tools/call 的 result 转成给模型/终端看的文本（malloc）。 */
 char *mcp_result_text(const Json *result);

@@ -187,8 +187,7 @@ static Json *meta_initial(void) {
     return m;
 }
 
-Agent *agent_new(const char *session_dir, int interactive) {
-    Agent *a = xcalloc(1, sizeof(Agent));
+static void agent_init_fields(Agent *a, const char *session_dir, int interactive) {
     a->root = xstrdup(session_dir);
     a->log_dir = path_join(session_dir, "log");
     a->state_dir = path_join(session_dir, ".state");
@@ -211,10 +210,9 @@ Agent *agent_new(const char *session_dir, int interactive) {
     struct passwd *pw = getpwuid(getuid());
     a->shell_user = xstrdup((pw && pw->pw_name && *pw->pw_name) ? pw->pw_name : "root");
     http_set_cancel_check(cancel_check);
-    return a;
 }
 
-void agent_free(Agent *a) {
+static void agent_clear_contents(Agent *a) {
     if (!a) return;
     if (a->lock_fd >= 0) close(a->lock_fd);
     free(a->root); free(a->log_dir); free(a->state_dir); free(a->out_dir);
@@ -227,7 +225,32 @@ void agent_free(Agent *a) {
     free(a->shell_user);
     j_free(a->inbox);
     pthread_mutex_destroy(&a->inbox_lock);
+}
+
+Agent *agent_new(const char *session_dir, int interactive) {
+    Agent *a = xcalloc(1, sizeof(Agent));
+    agent_init_fields(a, session_dir, interactive);
+    return a;
+}
+
+void agent_free(Agent *a) {
+    if (!a) return;
+    agent_clear_contents(a);
     free(a);
+}
+
+int agent_reopen(Agent *a, const char *session_dir, int interactive) {
+    if (!a || !session_dir || !*session_dir) return 0;
+    AgentCallbacks cb = a->cb;
+    int log_stderr = a->log_stderr;
+    int quiet_stderr = a->quiet_stderr;
+    agent_clear_contents(a);
+    memset(a, 0, sizeof(*a));
+    agent_init_fields(a, session_dir, interactive);
+    a->cb = cb;
+    a->log_stderr = log_stderr;
+    a->quiet_stderr = quiet_stderr;
+    return agent_start(a);
 }
 
 void agent_queue_user_text(Agent *a, const char *text) {
@@ -243,6 +266,47 @@ int agent_queued_count(Agent *a) {
     int n = (int)j_len(a->inbox);
     pthread_mutex_unlock(&a->inbox_lock);
     return n;
+}
+
+char *agent_dequeue_steer(Agent *a) {
+    if (!a) return NULL;
+    pthread_mutex_lock(&a->inbox_lock);
+    size_t n = j_len(a->inbox);
+    char *out = NULL;
+    if (n > 0) {
+        Json *last = a->inbox->u.arr.items[n - 1];
+        if (last && last->type == J_STR && last->u.str) out = xstrdup(last->u.str);
+        a->inbox->u.arr.len = n - 1;
+        j_free(last);
+    }
+    pthread_mutex_unlock(&a->inbox_lock);
+    return out;
+}
+
+Json *agent_steer_queue_json(Agent *a) {
+    Json *arr = j_arr();
+    if (!a) return arr;
+    pthread_mutex_lock(&a->inbox_lock);
+    for (size_t i = 0; i < j_len(a->inbox); i++) {
+        Json *it = j_arr_get(a->inbox, i);
+        if (it && it->type == J_STR && it->u.str) j_arr_push(arr, j_str(it->u.str));
+    }
+    pthread_mutex_unlock(&a->inbox_lock);
+    return arr;
+}
+
+Json *agent_clear_steer_queue(Agent *a) {
+    Json *arr = j_arr();
+    if (!a) return arr;
+    pthread_mutex_lock(&a->inbox_lock);
+    for (size_t i = 0; i < j_len(a->inbox); i++) {
+        Json *it = j_arr_get(a->inbox, i);
+        if (it && it->type == J_STR && it->u.str) j_arr_push(arr, j_str(it->u.str));
+    }
+    j_free(a->inbox);
+    a->inbox = j_arr();
+    pthread_mutex_unlock(&a->inbox_lock);
+    return arr;
 }
 
 void agent_reload_prompt(Agent *a) {
@@ -1514,6 +1578,13 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     return 1;
 }
 
+int agent_compact_now(Agent *a, char **err_out) {
+    if (err_out) *err_out = NULL;
+    int rc = agent_compact(a, 1, "manual");
+    if (!rc && err_out) *err_out = xstrdup("没有可压缩的内容，或摘要请求失败/未减少上下文。");
+    return rc;
+}
+
 static void account_keepalive(Agent *a, long inp, long cached, long written, long out, int hit) {
     double rin = 0, rcached = 0, rwrite = 0, rout = 0;
     int rate_known = 0;
@@ -1627,6 +1698,10 @@ static char *tool_request_user_input(Agent *a, const Json *args) {
             if (strcmp(key, "title") != 0 && strcmp(key, "options") != 0)
                 return xstrdup("request_user_input: each question needs a title and optional options");
         }
+    }
+    if (a && a->cb.user_input) {
+        char *res = a->cb.user_input(args, a->cb.ud);
+        if (res) return res;
     }
     Json *answers = j_arr();
     for (size_t i = 0; i < j_len(qs); i++) {
@@ -2309,11 +2384,21 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     close(fd);
     setpgid(pid, pid);
     g_child_pgid = pid;
+    int rfd = open(outfile, O_RDONLY);
+    off_t roff = (off_t)strlen(prefix);
     int status = 0, rc = -1, killed = 0;
     double deadline = mono_now() + (double)timeout;
     double next_ka = 0;
     int ka_count = 0;
     while (1) {
+        if (rfd >= 0) {
+            char chunk[4096];
+            ssize_t rn = pread(rfd, chunk, sizeof(chunk), roff);
+            if (rn > 0) {
+                roff += rn;
+                if (a->cb.tool_output) a->cb.tool_output("bash", chunk, (size_t)rn, a->cb.ud);
+            }
+        }
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
             rc = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
@@ -2374,6 +2459,19 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
         usleep(10000);
     }
     g_child_pgid = 0;
+    if (rfd >= 0) {
+        for (int drain = 0; drain < 200; drain++) {
+            char chunk[4096];
+            ssize_t rn = pread(rfd, chunk, sizeof(chunk), roff);
+            if (rn > 0) {
+                roff += rn;
+                if (a->cb.tool_output) a->cb.tool_output("bash", chunk, (size_t)rn, a->cb.ud);
+                continue;
+            }
+            break;
+        }
+        close(rfd);
+    }
     if (*cancelled) {
         free(outfile); free(prefix);
         return NULL;

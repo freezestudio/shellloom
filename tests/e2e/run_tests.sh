@@ -1064,6 +1064,22 @@ check_has "$(cat "$CASE/stdout")" "http_tool  HTTP tool" "mcp http tools lists t
 client mcp call docs http_tool '{}'
 check_eq "$RC" "0" "mcp http call exit code"
 check_file_eq "$CASE/stdout" "http-ok" "mcp http call result"
+client mcp resources echo
+check_eq "$RC" "0" "mcp resources exit code"
+check_has "$(cat "$CASE/stdout")" "file:///notes/todo.md" "mcp resources lists resource"
+check_has "$(cat "$CASE/stdout")" "A todo list" "mcp resources shows description"
+client mcp resources echo --templates --json
+check_eq "$RC" "0" "mcp resource templates exit code"
+check_has "$(cat "$CASE/stdout")" '"uriTemplate"' "mcp resources --templates json"
+client mcp read-resource echo file:///notes/todo.md
+check_eq "$RC" "0" "mcp read-resource exit code"
+check_has "$(cat "$CASE/stdout")" 'ship it' "mcp read-resource prints content"
+client mcp prompts echo
+check_eq "$RC" "0" "mcp prompts exit code"
+check_has "$(cat "$CASE/stdout")" "review" "mcp prompts lists prompt"
+client mcp get-prompt echo review '{"path":"README.md"}'
+check_eq "$RC" "0" "mcp get-prompt exit code"
+check_has "$(cat "$CASE/stdout")" 'Please review the changes.' "mcp get-prompt shows messages"
 client mcp remove echo
 check_eq "$RC" "0" "mcp remove exit code"
 check_file_not_has "$HOME_DIR/config.json" '"echo"' "mcp remove deletes server"
@@ -1993,6 +2009,155 @@ check_file_has "$SD/config.json" '"reasoning_effort": "low"' "profile switch upd
 check_file_has "$HOME_DIR/config.json" '"savedp"' "profile saved in settings"
 check_file_has "$HOME_DIR/config.json" '"active_profile": "savedp"' "profile save sets active profile"
 check_file_has "$SD/log/journal.jsonl" '"kind":"profile_switch"' "profile switch journal event"
+stop_server
+
+# ------------------------------------------------------------------ 25f. Schema 校验 /doctor
+new_bare_case doctor_schema
+printf '{"theme":"neon","bash_timeout_s":"bad"}\n' > "$HOME_DIR/config.json"
+client doctor
+check_eq "$RC" "1" "doctor returns nonzero for invalid settings"
+check_has "$(cat "$CASE/stdout")" "[FAIL] settings schema" "doctor reports schema failure"
+check_has "$(cat "$CASE/stdout")" "/theme" "doctor reports theme path"
+check_has "$(cat "$CASE/stdout")" "/bash_timeout_s" "doctor reports bash_timeout_s path"
+printf '{"theme":"light","bash_timeout_s":120}\n' > "$HOME_DIR/config.json"
+client doctor
+check_eq "$RC" "0" "doctor passes valid settings"
+check_has "$(cat "$CASE/stdout")" "settings schema valid" "doctor schema ok line"
+
+# ------------------------------------------------------------------ 25g. auth check / print-api-key / print-bearer-token
+new_bare_case auth_cmd
+( cd "$WORK" && env -u ANTHROPIC_API_KEY SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth check --provider anthropic --json > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "1" "auth check missing key exits 1"
+check_has "$(cat "$CASE/stdout")" '"status": "not_ready"' "auth check reports not_ready"
+( cd "$WORK" && env -u ANTHROPIC_API_KEY SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth check --provider anthropic > "$CASE/stdout" 2> "$CASE/stderr" )
+check_file_eq "$CASE/stdout" "not_ready" "auth check text status"
+( cd "$WORK" && env ANTHROPIC_API_KEY=sk-ant-test SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth check --provider anthropic --json > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "auth check env key exits 0"
+check_has "$(cat "$CASE/stdout")" '"status": "ready"' "auth check reports ready"
+check_has "$(cat "$CASE/stdout")" '"authType": "api_key"' "auth check authType"
+( cd "$WORK" && env ANTHROPIC_API_KEY=sk-ant-test SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth print-api-key --provider anthropic > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "0" "auth print-api-key exit code"
+check_file_eq "$CASE/stdout" "sk-ant-test" "auth print-api-key output"
+( cd "$WORK" && env -u ANTHROPIC_API_KEY SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth print-api-key --provider anthropic > "$CASE/stdout" 2> "$CASE/stderr" )
+check_ne "$?" "0" "auth print-api-key missing fails"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth check --provider nope --json > "$CASE/stdout" 2> "$CASE/stderr" )
+check_eq "$?" "2" "auth check unknown provider exits 2"
+check_has "$(cat "$CASE/stdout")" '"status": "invalid"' "auth check unknown provider invalid"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" HOME="$HOME_DIR" "$BIN" auth print-bearer-token --provider chatgpt > "$CASE/stdout" 2> "$CASE/stderr" )
+check_ne "$?" "0" "auth print-bearer-token missing chatgpt fails"
+
+# ------------------------------------------------------------------ 25h. models --json / 搜索
+new_bare_case models_json
+client models --json
+check_eq "$RC" "0" "models --json exit code"
+check_has "$(cat "$CASE/stdout")" '"priced_models"' "models --json has priced_models"
+check_has "$(cat "$CASE/stdout")" '"context_windows"' "models --json has context_windows"
+check_has "$(cat "$CASE/stdout")" '"gpt-6.1-sol"' "models --json contains gpt-6.1-sol"
+check_has "$(cat "$CASE/stdout")" '"input_per_million"' "models --json pricing fields"
+client models --json opus
+check_eq "$RC" "0" "models --json search exit code"
+check_has "$(cat "$CASE/stdout")" '"claude-opus-5-5"' "models --json search matches opus"
+check_not_has "$(cat "$CASE/stdout")" '"id": "gpt-6.1-sol"' "models --json search filters out others"
+client models opus
+check_eq "$RC" "0" "models search text exit code"
+check_has "$(cat "$CASE/stdout")" "claude-opus-5-5" "models text search lists opus"
+check_not_has "$(cat "$CASE/stdout")" "  gpt-6.1-sol" "models text search filters"
+
+# ------------------------------------------------------------------ 25i. eval 套件
+new_case eval_suite final_only
+cat > "$CASE/suite.json" <<EOF
+{"name":"smoke","cases":[{"name":"hello","task":"hi","expected":"Responses reply."},{"name":"contains","task":"hi","expect_contains":["Responses"]}],"variants":[{"name":"v1","model":"fake-model","provider":"openai-responses","api_base":"http://127.0.0.1:$PORT/v1","api_key_env":"OPENAI_API_KEY"}]}
+EOF
+client eval --suite "$CASE/suite.json" --out "$CASE/report.json"
+check_eq "$RC" "0" "eval exit code"
+check_has "$(cat "$CASE/stdout")" "v1/hello: 1.00 (1/1)" "eval prints case score"
+check_has "$(cat "$CASE/stdout")" "average score: 1.000" "eval summary average"
+check_file_has "$CASE/report.json" '"average_score": 1' "eval report json"
+check_file_has "$CASE/report.json" '"passed_runs": 2' "eval report passed runs"
+stop_server
+
+# ------------------------------------------------------------------ 25j. RPC JSONL 模式
+new_case rpc_basic final_only
+RPC_IN="$CASE/rpc.in"
+mkfifo "$RPC_IN"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY \
+    rpc < "$RPC_IN" > "$CASE/stdout" 2> "$CASE/stderr" ) &
+RPC_PID=$!
+exec 3> "$RPC_IN"
+printf 'not json\n' >&3
+printf '{"id":1,"command":"get_state"}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":1' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+RPC_OUT="$(cat "$CASE/stdout")"
+check_has "$RPC_OUT" '"type":"rpc_response","id":null' "rpc parse error response"
+check_has "$RPC_OUT" 'parse error' "rpc parse error message"
+check_has "$RPC_OUT" '"command":"get_state","success":true' "rpc get_state response"
+check_has "$RPC_OUT" '"model":"fake-model"' "rpc state has model"
+printf '{"id":2,"command":"prompt","text":"hi"}\n' >&3
+i=0
+while [ "$i" -lt 150 ]; do grep -qF '"type":"agent_end"' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+RPC_OUT="$(cat "$CASE/stdout")"
+check_has "$RPC_OUT" '"type":"user","text":"hi"' "rpc emits user event"
+check_has "$RPC_OUT" '"type":"agent_start"' "rpc emits agent_start"
+check_has "$RPC_OUT" '"type":"result","status":"replied","summary":"Responses reply."' "rpc emits result event"
+check_has "$RPC_OUT" '"type":"agent_end","status":"replied"' "rpc emits agent_end"
+printf '{"id":3,"command":"get_last_assistant_text"}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":3' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+check_has "$(cat "$CASE/stdout")" '"text":"Responses reply."' "rpc last assistant text"
+printf '{"id":4,"command":"set_thinking_level","level":"low"}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":4' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+check_has "$(cat "$CASE/stdout")" '"thinking_level":"low"' "rpc set_thinking_level"
+printf '{"id":5,"command":"bash","command_text":"echo rpc-bash"}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":5' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+check_has "$(cat "$CASE/stdout")" '"output":"rpc-bash' "rpc bash command output"
+printf '{"id":6,"command":"export_html"}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":6' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+check_has "$(cat "$CASE/stdout")" '"html":"<!DOCTYPE html>' "rpc export_html"
+printf '{"id":7,"command":"switch_session","sessionId":"missing"}\n' >&3
+i=0
+while [ "$i" -lt 100 ]; do grep -qF '"id":7' "$CASE/stdout" 2>/dev/null && break; sleep 0.05; i=$((i + 1)); done
+check_has "$(cat "$CASE/stdout")" '"command":"switch_session","success":false' "rpc switch missing session fails"
+exec 3>&-
+wait "$RPC_PID"
+check_eq "$?" "0" "rpc exit code"
+check_file_eq "$CASE/stderr" "" "rpc keeps stderr clean"
+stop_server
+
+new_case rpc_queue slow_output
+RPC_IN="$CASE/rpc.in"
+mkfifo "$RPC_IN"
+( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+    "$BIN" --model fake-model --api-base "http://127.0.0.1:$PORT/v1" --api-key-env OPENAI_API_KEY \
+    rpc < "$RPC_IN" > "$CASE/stdout" 2> "$CASE/stderr" ) &
+RPC_PID=$!
+exec 3> "$RPC_IN"
+printf '{"id":1,"command":"prompt","text":"start task"}\n' >&3
+sleep 0.3
+printf '{"id":2,"command":"get_state"}\n' >&3
+printf '{"id":3,"command":"steer","text":"steer please"}\n' >&3
+printf '{"id":4,"command":"follow_up","text":"after done"}\n' >&3
+i=0
+while [ "$i" -lt 200 ]; do
+    n=$(grep -c '"type":"agent_end"' "$CASE/stdout" 2>/dev/null || true)
+    [ "${n:-0}" -ge 2 ] && break
+    sleep 0.05; i=$((i + 1))
+done
+RPC_OUT="$(cat "$CASE/stdout")"
+check_has "$RPC_OUT" '"running":true' "rpc get_state reports running"
+check_has "$RPC_OUT" '"type":"queue_update"' "rpc emits queue_update"
+check_has "$RPC_OUT" '"followUp":["after done"]' "rpc queue_update lists follow-up"
+check_has "$RPC_OUT" '"type":"tool_output"' "rpc streams bash tool_output"
+check_has "$RPC_OUT" '"summary":"Output done."' "rpc steer turn result"
+check_file_has "$REQLOG" 'steer please' "rpc steer delivered to next model step"
+check_file_has "$REQLOG" 'after done' "rpc follow-up delivered as next turn"
+exec 3>&-
+wait "$RPC_PID"
+check_eq "$?" "0" "rpc queue exit code"
 stop_server
 
 # ------------------------------------------------------------------ 26. 可选：真实 PTY 行编辑测试

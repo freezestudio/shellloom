@@ -102,6 +102,7 @@ int session_read_info(const char *dir, SessionInfo *out) {
         }
         out->created = xstrdup((s = j_get_str(j, "created")) ? s : "");
         out->title = xstrdup((s = j_get_str(j, "title")) ? s : "");
+        out->parent_id = xstrdup((s = j_get_str(j, "parent")) ? s : "");
         out->interactive = j_get_bool(j, "interactive", 0);
         j_free(j);
         return 0;
@@ -112,6 +113,7 @@ int session_read_info(const char *dir, SessionInfo *out) {
     out->project = xstrdup("");
     out->created = xstrdup("");
     out->title = xstrdup("");
+    out->parent_id = xstrdup("");
     return -1;
 }
 
@@ -119,7 +121,7 @@ void session_info_free(SessionInfo *info) {
     if (!info) return;
     free(info->path); free(info->id); free(info->cwd); free(info->project);
     free(info->worktree_branch); free(info->worktree_base);
-    free(info->created); free(info->title);
+    free(info->created); free(info->title); free(info->parent_id);
     memset(info, 0, sizeof(*info));
 }
 
@@ -284,11 +286,18 @@ char *session_fork(const char *dir) {
         free(id); free(dst);
         return NULL;
     }
-    /* 更新 session.json 与 meta.json 的 id */
+    /* 更新 session.json 与 meta.json 的 id，并记录来源会话 */
+    char *parent_path = path_join(dir, "session.json");
+    Json *parent_info = config_read_json(parent_path);
+    const char *parent_id = parent_info ? j_get_str(parent_info, "id") : NULL;
+    char *parent_copy = parent_id ? xstrdup(parent_id) : NULL;
+    j_free(parent_info);
+    free(parent_path);
     char *info_path = path_join(dst, "session.json");
     Json *info = config_read_json(info_path);
     if (info && info->type == J_OBJ) {
         j_obj_set_str(info, "id", id);
+        if (parent_copy && *parent_copy) j_obj_set_str(info, "parent", parent_copy);
         char created[64];
         local_stamp(created, sizeof(created), "%Y-%m-%dT%H:%M:%S%z");
         j_obj_set_str(info, "created", created);
@@ -296,6 +305,7 @@ char *session_fork(const char *dir) {
     }
     j_free(info);
     free(info_path);
+    free(parent_copy);
     char *meta_path = path_join(dst, ".state/meta.json");
     Json *meta = config_read_json(meta_path);
     if (meta && meta->type == J_OBJ) {

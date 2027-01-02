@@ -13,6 +13,7 @@ typedef struct {
     char *worktree_base;
     char *created;
     char *title;
+    char *parent_id;       /* 由 /fork 创建时记录的来源会话 ID */
     int interactive;
 } SessionInfo;
 

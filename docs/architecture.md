@@ -4,7 +4,7 @@
 
 ## 1. 设计约束
 
-- **纯 C11**：运行时只依赖 libc/POSIX（含 pthread）与 libcurl；JSON、SHA-256、行编辑、SSE 解析、WebSocket/HTTP/JSON-RPC 都在仓库内实现；不引入 Python/Node 运行期依赖。
+- **纯 C11**：运行时只依赖 libc/POSIX（含 pthread）与 libcurl；JSON、SHA-256、行编辑、全屏 TUI、SSE 解析、HTTP/JSON-RPC 都在仓库内实现；不引入 Python/Node 运行期依赖。
 - **单进程、主循环单线程**：模型流式输出、工具执行、重试都在主线程里完成；取消靠 `SIGINT` 设置全局标志 `sl_cancel`。真实终端运行中插话使用一个临时 stdin 读取线程把文本排入 `Agent` 的线程安全 `inbox`；`web` 为单端口顺序处理请求；`acp` 同步处理请求。
 - **唯一基础工具 `bash`**：没有文件编辑、搜索等内置工具，所有操作都由模型通过 `bash -lc` 完成；交互式会话可按 `request_user_input` 配置额外提供结构化提问工具。
 - **可编辑的上下文**：`transcript.json` 是唯一的上下文来源，模型或人可以随时改写它，框架在下一次请求前采纳。
@@ -15,8 +15,8 @@
 ```
 src/
 ├── cli/          main.c             命令行入口、子命令、会话选择
-├── ui/           repl.c lineedit.c web.c
-│                                    交互界面、终端行编辑、运行中插话、本机 Web 服务
+├── ui/           repl.c lineedit.c tui.c web.c
+│                                    交互循环、管道模式行编辑、全屏 TUI、本机 Web 服务
 ├── integrations/ acp.c mcp.c        ACP v1 stdio 服务、MCP stdio/HTTP 客户端
 ├── runtime/      agent.c session.c events.c snapshot.c worktree.c
 │                                    智能体循环、工具执行、会话目录与上下文块、JSON 事件流、文件快照、worktree
@@ -45,7 +45,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
  └──► integrations (acp ──► runtime/config/core；mcp ──► config/core)
 ```
 
-`session.c` 依赖 `core` 与 `generated`，不依赖 `integrations/`（MCP 服务器列表在会话上下文里直接读取 settings）；`provider.c` 依赖 `config`、`core`（JSON/HTTP）；`agent.c` 依赖 `provider`、`config`、`core`；`ui/web.c` 依赖 `runtime`、`config`、`core`；`integrations/acp.c` 依赖 `runtime`、`config`、`core`；`integrations/mcp.c` 只依赖 `config/core`。Makefile 通过 `-I` 目录把各模块头文件加入包含路径，并用 `tools/embed.sh` 在 `build/generated/` 生成 Web 页面头文件。
+`session.c` 依赖 `core` 与 `generated`，不依赖 `integrations/`（MCP 服务器列表在会话上下文里直接读取 settings）；`provider.c` 依赖 `config`、`core`（JSON/HTTP）；`agent.c` 依赖 `provider`、`config`、`core`；`ui/tui.c` 依赖 `runtime`/`config`/`repl`/`core`；`ui/web.c` 依赖 `runtime`、`config`、`core`；`integrations/acp.c` 依赖 `runtime`、`config`、`core`；`integrations/mcp.c` 只依赖 `config/core`。Makefile 通过 `-I` 目录把各模块头文件加入包含路径，并用 `tools/embed.sh` 在 `build/generated/` 生成 Web 页面头文件。
 
 ### 构建产物管理
 
@@ -59,19 +59,22 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
 | CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`/`mcp`/`acp`/`web`/`update`/`export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`/`--fork-session`、`--worktree[=BRANCH]`、`--profile`、`--auth`、`--region/--resource/--project`、容器式 `SHELLLOOM_SESSION` |
-| TUI | `src/ui/repl.c`、`lineedit.c` | 交互循环、斜杠命令、`!command`/`!!command`、用户命令与内联技能展开、Tab 补全、bracketed paste、输入图片路径识别与 `Ctrl-V` 剪贴板图片、运行中插话线程（steer inbox）、流式输出、Ctrl-C；raw-mode 行编辑、补全/粘贴回调与历史 |
-| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量、Persistent reasoning 处理、`next_question` 建议请求 |
+| TUI | `src/ui/tui.c`、`repl.c`、`lineedit.c` | TTY 下由 `repl_run` 分派到全屏 TUI：差分行渲染、标题栏、可滚动对话区、多行输入、底部状态栏；交替屏幕/raw-mode/SIGWINCH/挂起恢复/Kitty 键盘/SGR 鼠标/OSC 11 背景探测；工作线程执行回合（主线程持续渲染与处理键，回调加锁更新块与统计），`AgentCallbacks.user_input` 把结构化提问转成问题卡片，`tool_output` 实时追加 bash 输出；Markdown 表格/行内样式/语法高亮；模糊过滤的选择器、`/settings`、`keybindings.json` 动作重映射、历史搜索、`Ctrl-F` 搜索面板、gitignore 感知 `@` 补全、steer + follow-up 队列、会话切换（`/resume` `/new` `/fork` `/tree` `/compact` `/reload`）；`repl.c` 保留管道模式、斜杠命令/`!command` 与截图辅助函数供 TUI 复用，`lineedit.c` 用于非 TTY 管道兼容 |
+| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略（工具输出实时回调 `tool_output`）、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量、Persistent reasoning 处理、`next_question` 建议请求、`agent_reopen` 会话切换、`agent_dequeue_steer`、手动压缩 `agent_compact_now` |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能/MCP 服务器说明）、用户/项目命令与内联技能展开、Markdown/HTML 导出 |
 | 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合前/后检查点、`snapshots.json`（记录 transcript 条目数、`after` 提交）；`/undo` 恢复并检测回合后外部修改冲突（`--force` 覆盖），`/rewind` 同时裁剪 transcript（依赖系统 git，`snapshots: false` 可关闭） |
 | Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支、校验、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
-| MCP | `src/integrations/mcp.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`；MCP 服务器配置读取与 `mcp` 子命令（会话上下文中的服务器列表由 `session.c` 从 settings 读取注入） |
+| MCP | `src/integrations/mcp.c` | stdio 子进程与 Streamable HTTP 的 JSON-RPC 客户端；`initialize` 握手、`tools/list` 分页、`tools/call`、`resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`；MCP 服务器配置读取与 `mcp` 子命令（会话上下文中的服务器列表由 `session.c` 从 settings 读取注入） |
 | ACP | `src/integrations/acp.c` | stdio 换行 JSON-RPC 的 ACP v1 服务：`initialize`、`session/new`/`load`（历史回放）、`session/prompt` 事件流、`session/cancel` 路由、图片/资源块 |
+| RPC | `src/integrations/rpc.c` | stdio JSONL RPC 服务：工作线程执行 prompt，主线程处理 `steer`/`follow_up`/`abort`/`clear_queue`/`bash`/状态与模型/会话命令；流式输出 `session`/`agent_start`/`text`/`tool_*`/`usage`/`result`/`agent_end`/`queue_update` 事件，响应带 `rpc_response` 与可选 `id` |
+| 评测 | `src/cli/eval.c` | `shellloom eval`：cases × variants × runs 子进程运行 `-p`，支持 expected/contains/not_contains/regex 评分、超时与 JSON 报告 |
+| Schema | `src/core/schema.c`、`src/config/validate.c` | JSON Schema 常用关键字校验与 JSON Pointer 错误路径；内置 ShellLoom 设置/会话配置 Schema，`doctor` 报告错误 |
 | Web | `src/ui/web.c`、`assets/web/index.html` | 绑定 `127.0.0.1` 的 HTTP 服务与单页 UI：会话列表/新建/详情/删除、SSE 流式提示、`/undo`、profile 保存/切换、模型/effort 切换、`next_question` 建议缓存；页面模板构建时经 `tools/embed.sh` 生成 `build/generated/web_assets.h` |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`） |
 | 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具 schema、调用、推理块、usage、`input_transformations`；Persistent 请求/Vertex Claude 端点；错误分类；call trace |
-| 配置 | `src/config/config.c` | 默认值、settings 与会话配置、信任决定、价格/窗口/effort 查询、gateway 路由、`models.json` 目录缓存与后台自动同步、`model_defaults`/`model_options`、命名 profiles、服务预设占位符 `config_resolve_api_base` |
+| 配置 | `src/config/config.c`、`validate.c` | 默认值、settings 与会话配置、信任决定、价格/窗口/effort 查询、gateway 路由、`models.json` 目录缓存与后台自动同步、`model_defaults`/`model_options`、命名 profiles、服务预设占位符 `config_resolve_api_base`；`validate.c` 内置设置/会话配置 JSON Schema |
 | 凭据 | `src/config/auth.c` | API key 存储（`0600`）、ChatGPT OAuth PKCE 登录/本地回调/JWT claims 校验/refresh token 轮换、Google ADC `authorized_user` token 刷新、隐藏输入 |
-| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256（hex/raw）；libcurl 封装的 POST/流式回调/取消与响应头保留 |
+| 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256（hex/raw）；libcurl 封装的 POST/流式回调/取消与响应头保留；`fuzzy.c` 模糊匹配与过滤；`schema.c` JSON Schema 校验 |
 | 生成物 | `src/generated/*` | 内置系统提示词、默认配置及 `_doc`、模型价格与上下文窗口表 |
 
 ## 4. 一次无界面运行的调用链
@@ -98,7 +101,7 @@ main()
  └─ 写 log/result.md，打印最终回复（stdout）与过程（stderr）
 ```
 
-交互模式走 `run_interactive()` → `repl_run()`，底层复用同一套 `agent_submit()` 循环。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`context_edit`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件（`schema: 1`），并关闭 stderr 日志。续跑与容器模式在 `agent_start()` 之前挂接事件流，因此 `session` 事件带有 `resumed` 标记和最终生效的模型；无界面运行中的错误（缺少模型、无效 `SHELLLOOM_SESSION`、续跑找不到会话等）也只输出 `result` 事件而不写 stderr（CLI 参数用法错误仍返回 2 并打印到 stderr），启动错误的 `result` 带 `error_code`。
+交互模式走 `run_interactive()` → `repl_run()`：TTY 下分派到 `tui_run()`（工作线程调用 `agent_submit_with_images()`，主线程负责渲染/输入/滚动/弹窗/问题卡片；结构化提问经 `AgentCallbacks.user_input` 回调；bash 输出经 `tool_output` 增量推送）；非 TTY 管道模式仍走内置行编辑循环。两者底层复用同一套 `agent_submit()` 循环。TUI 的 `/resume`、`/new`、`/fork` 通过 `agent_reopen()` 在同一 `Agent` 对象上切换会话目录；`/compact` 调用 `agent_compact_now()`。无界面模式加 `--json` 时，`events.c` 通过 `AgentCallbacks`（`session_start`/`model_call`/`delta`/`usage`/`tool_start`/`tool_end`/`context_edit`/`retry`）把同一循环翻译成 stdout 上的 JSON Lines 事件（`schema: 1`），并关闭 stderr 日志。续跑与容器模式在 `agent_start()` 之前挂接事件流，因此 `session` 事件带有 `resumed` 标记和最终生效的模型；无界面运行中的错误（缺少模型、无效 `SHELLLOOM_SESSION`、续跑找不到会话等）也只输出 `result` 事件而不写 stderr（CLI 参数用法错误仍返回 2 并打印到 stderr），启动错误的 `result` 带 `error_code`。
 
 ## 5. Transcript 的规范格式
 
@@ -144,7 +147,7 @@ main()
 | 想改什么 | 从哪里入手 |
 |---|---|
 | 新增子命令/参数 | `src/cli/main.c`（`print_help`、`main` 参数解析），必要时在 `src/config/config.c` 增加配置字段 |
-| 新增交互斜杠命令 | `src/ui/repl.c` 的命令分派 `run_command` |
+| 新增交互斜杠命令 | 管道模式：`src/ui/repl.c` 的 `repl_slash`；TUI：`src/ui/tui.c` 的 `tui_handle_slash`（内置命令表 `TUI_COMMANDS` 与补全提示同步更新） |
 | 调整工具描述或循环 | `src/provider/provider.c` 的 `provider_tools_spec`，`src/runtime/agent.c` |
 | 新协议适配 | `src/provider/provider.c` 新增 `*_send` 及请求/响应转换，在 `provider_send` 分派，并更新 `provider_valid_name` 与配置默认值 |
 | MCP / ACP 集成 | `src/integrations/mcp.c`、`src/integrations/acp.c`；Makefile 会自动发现 `src/*/*.c`，必要时更新测试排除列表 |
@@ -154,4 +157,4 @@ main()
 
 ## 10. 已知边界
 
-ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。上游 FreeHand 的若干能力在本实现中简化或未包含（WebSocket 实时 steer、Copilot SDK 登录、Electron 桌面应用、Windows 等）；文件快照、`/undo`/`/rewind`、worktree、Web UI、MCP/ACP、ChatGPT OAuth 与 Google ADC 已实现，完整对照见根 [README.md](../README.md)。
+ShellLoom **没有沙箱**：模型执行的命令拥有当前用户的全部权限。当前开发重点是终端 TUI；Web/桌面、Copilot provider、Google ADC 及其关联能力放到以后开发，现有实现保留但不再扩展。其他已知差异（WebSocket 实时 steer、原生 Windows、MCP OAuth/持久守护等）见根 [README.md](../README.md)。

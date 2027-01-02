@@ -3,6 +3,7 @@
 #define SHELLLOOM_CONFIG_H
 
 #include "json.h"
+#include "schema.h"
 #include "tables.h"
 #include "util.h"
 
@@ -67,6 +68,9 @@ int config_load(Config *cfg, const char *session_dir, StrBuf *notes);
 void config_free(Config *cfg);
 /* 把当前配置字段写回 cfg->raw 并保存到会话目录 */
 int config_save_session(const Config *cfg, const char *session_dir);
+/* 构造 ShellLoom 设置/会话配置的 JSON Schema，并校验对象（错误写入 errors）。 */
+Json *config_schema_build(void);
+int config_validate_settings(const Json *obj, SchemaErrors *errors);
 /* 读取/写入完整会话 config.json 对象（CLI 新建会话时用） */
 int config_write_json(const char *path, const Json *obj);
 Json *config_read_json(const char *path);

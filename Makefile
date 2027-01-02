@@ -36,10 +36,12 @@ FAKE_SERVER := $(TEST_DIR)/fake_server
 UNIT_TEST := $(TEST_DIR)/test_unit
 
 CFLAGS ?= -O2 -g
+EXTRA_CFLAGS ?=
+EXTRA_LDFLAGS ?=
 # 头文件按领域模块加入包含路径；生成的 Web 资源头也作为生成物参与构建。
 INCLUDES := -Isrc/core -Isrc/config -Isrc/provider -Isrc/runtime -Isrc/integrations -Isrc/ui -Isrc/cli -Isrc/generated -I$(GENDIR)
-CFLAGS += -std=c11 -Wall -Wextra -MMD -MP -pthread $(INCLUDES) $(CURL_CFLAGS)
-LDLIBS += $(CURL_LIBS) -lm -pthread
+CFLAGS += -std=c11 -Wall -Wextra -MMD -MP -pthread $(INCLUDES) $(CURL_CFLAGS) $(EXTRA_CFLAGS)
+LDLIBS += $(CURL_LIBS) -lm -pthread $(EXTRA_LDFLAGS)
 
 SRC := $(sort $(wildcard src/*/*.c))
 OBJ := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRC))
@@ -70,13 +72,16 @@ $(FAKE_SERVER): tests/e2e/fake_server.c | $(TEST_DIR)
 # 单元测试只链接库式模块，不链接 CLI、终端界面、会话循环与外部集成服务。
 UNIT_EXCLUDE := \
 	$(OBJ_DIR)/cli/main.o \
+	$(OBJ_DIR)/cli/eval.o \
 	$(OBJ_DIR)/ui/repl.o \
+	$(OBJ_DIR)/ui/tui.o \
 	$(OBJ_DIR)/ui/lineedit.o \
 	$(OBJ_DIR)/ui/web.o \
 	$(OBJ_DIR)/runtime/session.o \
 	$(OBJ_DIR)/runtime/agent.o \
 	$(OBJ_DIR)/runtime/events.o \
-	$(OBJ_DIR)/integrations/acp.o
+	$(OBJ_DIR)/integrations/acp.o \
+	$(OBJ_DIR)/integrations/rpc.o
 
 $(UNIT_TEST): tests/unit/test_unit.c $(OBJ) | $(TEST_DIR)
 	$(CC) $(CFLAGS) -o $@ tests/unit/test_unit.c $(filter-out $(UNIT_EXCLUDE),$(OBJ)) $(LDLIBS)
@@ -86,6 +91,10 @@ test-unit: $(UNIT_TEST)
 
 test-e2e: $(BIN) $(FAKE_SERVER)
 	SHELLLOOM_BIN="$(abspath $(BIN))" SHELLLOOM_FAKE_SERVER="$(abspath $(FAKE_SERVER))" bash tests/e2e/run_tests.sh
+
+# 使用 AddressSanitizer + UndefinedBehaviorSanitizer 构建并运行测试（独立 build-asan/ 目录）
+asan:
+	$(MAKE) BUILD_DIR=build-asan EXTRA_CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" EXTRA_LDFLAGS="-fsanitize=address,undefined" test
 
 test: test-unit test-e2e
 	@:
@@ -105,10 +114,10 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/shellloom"
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) build-asan
 	# 兼容清理旧布局遗留产物
 	rm -rf shellloom tests/fake_server tests/test_unit tests/test_unit.d tests/test_unit.dSYM
 
 -include $(DEPS)
 
-.PHONY: all test test-unit test-e2e tutorial-check install uninstall clean
+.PHONY: all test test-unit test-e2e tutorial-check asan install uninstall clean

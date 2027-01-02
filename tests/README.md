@@ -8,8 +8,8 @@ tests/
 │   └── test_unit.c      单元测试（120 项检查）
 ├── e2e/
 │   ├── fake_server.c    本机假模型服务源码（编译到 build/tests/fake_server）
-│   ├── run_tests.sh     端到端测试脚本（848 项检查，含可选 PTY）
-│   └── test_pty.py      可选的真实 PTY 行编辑与运行中插话测试（需要 python3，仅测试阶段使用）
+│   ├── run_tests.sh     端到端测试脚本（916 项检查，含可选 PTY）
+│   └── test_pty.py      可选的真实 PTY 全屏 TUI 测试（编辑/补全/多行 paste/主题/设置/快捷键/搜索/Markdown/实时输出/提问卡片/队列/会话切换/中断；需要 python3，仅测试阶段使用）
 ├── fixtures/
 │   └── mcp_stub.sh      端到端测试用的最小 stdio MCP 服务器
 └── README.md
@@ -21,6 +21,7 @@ tests/
 make test             # 构建并运行单元 + 端到端测试
 make test-unit        # 只运行 build/tests/test_unit
 make test-e2e         # 只构建并运行端到端测试
+make asan             # AddressSanitizer + UBSan 构建并运行测试（build-asan/）
 make build/tests/fake_server
 ./build/tests/fake_server 18765 basic /tmp/requests.log --json &
 ```

@@ -89,6 +89,18 @@ static void on_tool_end(const char *name, const Json *args, const char *result, 
     emit(o);
 }
 
+static void on_tool_output(const char *name, const char *chunk, size_t len, void *ud) {
+    (void)ud;
+    if (!chunk || len == 0) return;
+    Json *o = j_obj();
+    j_obj_set_str(o, "type", "tool_output");
+    j_obj_set_str(o, "name", name ? name : "bash");
+    char *text = xstrndup(chunk, len);
+    j_obj_set_str(o, "delta", text);
+    free(text);
+    emit(o);
+}
+
 static void on_retry(const char *reason, double wait_s, int attempt, int max_attempts, void *ud) {
     EventStream *ev = ud;
     (void)ev;
@@ -158,6 +170,7 @@ EventStream *events_attach(Agent *a) {
     a->cb.delta = on_delta;
     a->cb.tool_start = on_tool_start;
     a->cb.tool_end = on_tool_end;
+    a->cb.tool_output = on_tool_output;
     a->cb.retry = on_retry;
     a->cb.usage = on_usage;
     a->cb.context_edit = on_context_edit;

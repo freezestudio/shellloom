@@ -5,6 +5,7 @@
 #include "config.h"
 #include "lineedit.h"
 #include "session.h"
+#include "tui.h"
 #include "util.h"
 #include "worktree.h"
 
@@ -267,9 +268,10 @@ static int repl_capture_to_file(char *const argv[], const char *path) {
 }
 #endif
 
-/* Ctrl-V：尝试从系统剪贴板读取图片并保存到会话 images/，返回要插入输入框的路径。 */
-static char *repl_clipboard_image(void *ud) {
-    Agent *a = ud;
+/* Ctrl-V：尝试从系统剪贴板读取图片并保存到会话 images/，返回要插入输入框的路径。
+ * 失败时返回 NULL，并在 err_out（若非空）写入原因。 */
+static char *repl_clipboard_image_impl(Agent *a, char **err_out) {
+    if (err_out) *err_out = NULL;
     char *imgdir = path_join(a->root, "images");
     mkdir_p(imgdir, 0700);
     char rnd[9];
@@ -323,13 +325,25 @@ static char *repl_clipboard_image(void *ud) {
     if (!ok) {
         unlink(path);
         free(path);
-        fputs("\r\nNo image on the clipboard.\r\n", stdout);
-        fflush(stdout);
+        if (err_out) *err_out = xstrdup("No image on the clipboard.");
         return NULL;
     }
     char *quoted = repl_quote_path(path);
     free(path);
     return quoted;
+}
+
+static char *repl_clipboard_image(void *ud) {
+    char *err = NULL;
+    char *out = repl_clipboard_image_impl(ud, &err);
+    if (!out && err) {
+        fputs("\r\n", stdout);
+        fputs(err, stdout);
+        fputs("\r\n", stdout);
+        fflush(stdout);
+    }
+    free(err);
+    return out;
 }
 
 static char **repl_completer(const char *line, size_t cursor, void *ud) {
@@ -818,7 +832,31 @@ static void repl_banner(Agent *a) {
     fflush(stdout);
 }
 
+/* ------------------------------------------------------------------ 供 TUI 复用的入口 */
+
+int repl_command_line(Agent *a, const char *line) {
+    ReplUi ui = {.at_line_start = 1, .text_shown = 0};
+    return repl_slash(a, line, &ui);
+}
+
+void repl_shell_line(Agent *a, const char *line) {
+    repl_shell(a, line);
+}
+
+int repl_session_trusted(Agent *a) {
+    return repl_trusted(a);
+}
+
+char **repl_extract_images(const char *cwd, const char *text, int *count_out) {
+    return repl_find_images(cwd, text, count_out);
+}
+
+char *repl_paste_image(Agent *a, char **err_out) {
+    return repl_clipboard_image_impl(a, err_out);
+}
+
 int repl_run(Agent *a, const char *initial_message) {
+    if (is_tty(stdin) && is_tty(stdout)) return tui_run(a, initial_message);
     ReplUi ui = {.at_line_start = 1, .text_shown = 0};
     a->log_stderr = 0;
     a->cb.delta = ui_delta;

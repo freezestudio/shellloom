@@ -19,10 +19,15 @@ typedef struct {
     void (*delta)(const char *kind, const char *text, void *ud);
     void (*tool_start)(const char *name, const Json *args, const char *output_path, void *ud);
     void (*tool_end)(const char *name, const Json *args, const char *result, void *ud);
+    /* bash 运行期间增量输出（已写入 log/outputs 文件的新增字节）。 */
+    void (*tool_output)(const char *name, const char *chunk, size_t len, void *ud);
     void (*retry)(const char *reason, double wait_s, int attempt, int max_attempts, void *ud);
     void (*usage)(long turn, const Json *meta, void *ud);
     void (*context_edit)(const Json *fields, void *ud);
     void (*compaction)(const char *kind, const Json *fields, void *ud);
+    /* 交互界面接管结构化提问：返回 malloc 的结果 JSON（与 request_user_input 工具返回一致）；
+     * 为 NULL 时回退到默认的 stdin 问答。仅交互会话调用。 */
+    char *(*user_input)(const Json *args, void *ud);
     void *ud;
 } AgentCallbacks;
 
@@ -67,6 +72,8 @@ void agent_install_signal_handlers(void);
 
 Agent *agent_new(const char *session_dir, int interactive);
 void agent_free(Agent *a);
+/* 在同一个 Agent 对象上切换到另一个会话目录（保留回调与日志设置），重新加载状态。返回 agent_start 的结果。 */
+int agent_reopen(Agent *a, const char *session_dir, int interactive);
 /* 加载状态/配置/提示词；返回是否恢复了已有会话。 */
 int agent_start(Agent *a);
 /* 恢复会话时修复未配对的工具调用。 */
@@ -85,6 +92,13 @@ int agent_submit_with_images(Agent *a, const char *text, char **images, int nima
 void agent_queue_user_text(Agent *a, const char *text);
 /* 当前排队中的消息数（线程安全）。 */
 int agent_queued_count(Agent *a);
+/* 取回最后一条尚未被消费的排队消息（用于 Alt+Up 恢复输入框）；没有则返回 NULL。 */
+char *agent_dequeue_steer(Agent *a);
+/* 当前 steer 队列文本（JSON 字符串数组，调用者 j_free）与清空（返回被清空的数组）。 */
+Json *agent_steer_queue_json(Agent *a);
+Json *agent_clear_steer_queue(Agent *a);
+/* 手动执行一次强制上下文压缩；返回 1 已压缩，0 未压缩或失败（err_out 可为 NULL）。 */
+int agent_compact_now(Agent *a, char **err_out);
 /* 当前回合被中断后的收尾（关闭未完成的工具调用）。 */
 void agent_interrupted(Agent *a);
 /* transcript.json 编辑采纳；when 为 "before the call" / "mid-turn" / "between turns" */

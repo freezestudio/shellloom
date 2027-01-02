@@ -662,6 +662,84 @@ Json *mcp_client_call(McpClient *c, const char *tool, const Json *arguments, cha
     return res;
 }
 
+static Json *mcp_client_list_paged(McpClient *c, const char *method, const char *key, int max_pages, char **err_out) {
+    if (err_out) *err_out = NULL;
+    Json *found = j_arr();
+    char *cursor = NULL;
+    for (int page_i = 0; page_i < max_pages; page_i++) {
+        Json *params = NULL;
+        if (cursor) {
+            params = j_obj();
+            j_obj_set_str(params, "cursor", cursor);
+        }
+        Json *page = mcp_request(c, method, params, err_out);
+        j_free(params);
+        if (!page) {
+            j_free(found);
+            free(cursor);
+            return NULL;
+        }
+        Json *items = j_get(page, key);
+        if (items && items->type == J_ARR) {
+            for (size_t i = 0; i < j_len(items); i++) {
+                Json *it = j_arr_get(items, i);
+                if (it && it->type == J_OBJ) j_arr_push(found, j_dup(it));
+            }
+        }
+        const char *next = j_get_str(page, "nextCursor");
+        if (!next || !*next) {
+            j_free(page);
+            free(cursor);
+            return found;
+        }
+        if (cursor && strcmp(cursor, next) == 0) {
+            j_free(page);
+            free(cursor);
+            j_free(found);
+            set_err(err_out, xstrdup("MCP server returned a repeated cursor"));
+            return NULL;
+        }
+        free(cursor);
+        cursor = xstrdup(next);
+        j_free(page);
+    }
+    free(cursor);
+    j_free(found);
+    set_err(err_out, xstrdup("MCP list exceeded page limit"));
+    return NULL;
+}
+
+Json *mcp_client_resources(McpClient *c, char **err_out) {
+    return mcp_client_list_paged(c, "resources/list", "resources", 50, err_out);
+}
+
+Json *mcp_client_resource_templates(McpClient *c, char **err_out) {
+    return mcp_client_list_paged(c, "resources/templates/list", "resourceTemplates", 50, err_out);
+}
+
+Json *mcp_client_read_resource(McpClient *c, const char *uri, char **err_out) {
+    if (err_out) *err_out = NULL;
+    Json *params = j_obj();
+    j_obj_set_str(params, "uri", uri ? uri : "");
+    Json *res = mcp_request(c, "resources/read", params, err_out);
+    j_free(params);
+    return res;
+}
+
+Json *mcp_client_prompts(McpClient *c, char **err_out) {
+    return mcp_client_list_paged(c, "prompts/list", "prompts", 50, err_out);
+}
+
+Json *mcp_client_get_prompt(McpClient *c, const char *name, const Json *arguments, char **err_out) {
+    if (err_out) *err_out = NULL;
+    Json *params = j_obj();
+    j_obj_set_str(params, "name", name ? name : "");
+    if (arguments && arguments->type == J_OBJ) j_obj_set(params, "arguments", j_dup(arguments));
+    Json *res = mcp_request(c, "prompts/get", params, err_out);
+    j_free(params);
+    return res;
+}
+
 char *mcp_result_text(const Json *result) {
     StrBuf out;
     sb_init(&out);

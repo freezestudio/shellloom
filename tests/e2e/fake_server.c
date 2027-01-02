@@ -748,6 +748,11 @@ static void handle(int fd, const char *req, size_t reqlen) {
     } else if (strcmp(g_scenario, "slow_tool") == 0) {
         if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"sleep 1.2\\\"}");
         else responses_final(fd, "Steered done.");
+    } else if (strcmp(g_scenario, "markdown_final") == 0) {
+        responses_final(fd, "## Heading\\n\\n**bold** and `code` and [link](https://example.com)\\n\\n```c\\nint main() { return 0; } // ok\\n```\\n\\n| Name | Value |\\n|---|---|\\n| one | 2 |");
+    } else if (strcmp(g_scenario, "slow_output") == 0) {
+        if (g_count == 1) responses_single_call(fd, "bash", "{\\\"command\\\":\\\"for i in 1 2 3; do echo live-$i; sleep 0.35; done\\\"}");
+        else responses_final(fd, "Output done.");
     } else if (strcmp(g_scenario, "persistent_once") == 0) {
         if (g_count == 1) responses_persistent_turn(fd);
         else responses_final(fd, "Persistent done.");
