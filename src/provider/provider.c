@@ -616,6 +616,7 @@ static void reply_init(ModelReply *r) {
     r->reply = xstrdup("");
     r->reasoning_text = xstrdup("");
     r->status = xstrdup("completed");
+    r->first_token_s = -1;
 }
 
 void model_reply_free(ModelReply *r) {
@@ -985,6 +986,7 @@ typedef struct {
     int failed;
     StrBuf delta_text;
     StrBuf reasoning_buf;
+    double t0;
 } ResponsesStream;
 
 static void responses_done_add(ResponsesStream *st, Json *item, int has_index, int index) {
@@ -1019,6 +1021,15 @@ static void responses_sse_event(void *ud, const char *event, const char *data) {
     }
     const char *kind = j_get_str(d, "type");
     if (!kind) kind = event ? event : "";
+    if (st->out && st->out->first_token_s < 0 &&
+        (strcmp(kind, "response.output_item.done") == 0 ||
+         strcmp(kind, "response.output_text.delta") == 0 ||
+         strcmp(kind, "response.reasoning_text.delta") == 0 ||
+         strcmp(kind, "response.reasoning_summary_text.delta") == 0 ||
+         strcmp(kind, "response.reasoning_text.done") == 0 ||
+         strcmp(kind, "response.reasoning_summary_text.done") == 0)) {
+        st->out->first_token_s = mono_now() - st->t0;
+    }
     if (strcmp(kind, "response.output_item.done") == 0) {
         Json *item = j_get(d, "item");
         if (item && item->type == J_OBJ) {
@@ -1277,6 +1288,7 @@ static int responses_send(const Config *cfg, const char *prompt, const Json *ite
     st.err = err;
     st.on_delta = on_delta;
     st.delta_ud = delta_ud;
+    st.t0 = t0;
     sb_init(&st.delta_text);
     sb_init(&st.reasoning_buf);
     int streaming = cfg->stream ? 1 : 0;
@@ -1812,6 +1824,7 @@ typedef struct {
     Json *raw_usage;
     int failed;
     char *model;
+    double t0;
 } ChatStream;
 
 static int json_args_complete(const char *text) {
@@ -1936,6 +1949,9 @@ static void chat_sse_event(void *ud, const char *event, const char *data) {
     }
     Json *choices = j_get(chunk, "choices");
     if (choices && choices->type == J_ARR) {
+        if (st->out && st->out->first_token_s < 0 && choices->u.arr.len > 0) {
+            st->out->first_token_s = mono_now() - st->t0;
+        }
         for (size_t i = 0; i < choices->u.arr.len; i++) {
             Json *ch = choices->u.arr.items[i];
             if (!ch || ch->type != J_OBJ) continue;
@@ -2138,6 +2154,7 @@ static int chat_send(const Config *cfg, const char *prompt, const Json *items, c
         st.err = err;
         st.on_delta = on_delta;
         st.delta_ud = delta_ud;
+        st.t0 = t0;
         sb_init(&st.content);
         sb_init(&st.reasoning);
         if (streaming) sse_init(&st.sse);
@@ -2610,6 +2627,7 @@ typedef struct {
     int stopped;
     int failed;
     int got_message_start;
+    double t0;
 } AnthStream;
 
 static AnthBlock *anth_block_get(AnthStream *st, int index) {
@@ -2648,6 +2666,10 @@ static void anth_sse_event(void *ud, const char *event, const char *data) {
     }
     const char *kind = j_get_str(d, "type");
     if (!kind) kind = event ? event : "";
+    if (st->out && st->out->first_token_s < 0 &&
+        (strcmp(kind, "content_block_start") == 0 || strcmp(kind, "content_block_delta") == 0)) {
+        st->out->first_token_s = mono_now() - st->t0;
+    }
     if (strcmp(kind, "message_start") == 0) {
         st->got_message_start = 1;
         Json *msg = j_get(d, "message");
@@ -2982,6 +3004,7 @@ static int anth_send(Config *cfg, const char *prompt, const Json *items, const J
     st.err = err;
     st.on_delta = on_delta;
     st.delta_ud = delta_ud;
+    st.t0 = t0;
     if (streaming) sse_init(&st.sse);
     long idle = cfg->stream_idle_timeout_ms > 0 ? (cfg->stream_idle_timeout_ms + 999) / 1000 : 300;
     int rc = trace_http_post(cfg, url, headers, payload, SL_NAME "/" SL_VERSION, idle,

@@ -158,6 +158,11 @@ check_file_has "$SD/log/journal.jsonl" '"kind":"assistant"' "journal assistant"
 check_file_has "$SD/log/journal.jsonl" '"kind":"tool_call"' "journal tool_call"
 check_file_has "$SD/log/journal.jsonl" '"kind":"tool_result"' "journal tool_result"
 check_file_has "$SD/log/journal.jsonl" '"kind":"finish"' "journal finish"
+check_file_has "$SD/log/journal.jsonl" '"first_token_s":' "journal model_call first token timing"
+check_file_has "$SD/log/journal.jsonl" '"kind":"tool_result","tool":"bash","exit_code":0' "journal tool_result timing fields"
+check_file_has "$SD/log/journal.jsonl" '"kind":"turn_end","status":"done"' "journal turn_end timing"
+check_file_has "$SD/.state/meta.json" '"tool_time_s":' "meta tool timing"
+check_file_has "$SD/.state/meta.json" '"last_turn_duration_s":' "meta turn timing"
 check_file_has "$SD/log/outputs/t001_c1.txt" 'hello' "full tool output saved under log/outputs"
 check_eq "$(req_count "$REQLOG")" "2" "basic made two model requests"
 REQ1="$(req_chunk 1 "$REQLOG")"
@@ -270,6 +275,8 @@ check_eq "$RC" "0" "empty reply exit code"
 check_file_eq "$CASE/stdout" "Recovered from empty reply." "empty reply retried"
 check_eq "$(req_count "$REQLOG")" "2" "empty reply made two requests"
 check_file_has "$(sd)/.state/meta.json" '"model_calls": 2' "empty attempt counted"
+check_file_has "$(sd)/log/journal.jsonl" '"kind":"model_retry"' "empty reply retry journal"
+check_file_has "$(sd)/log/journal.jsonl" '"reason":"the model sent an empty reply"' "empty reply retry reason"
 check_file_not_has "$(sd)/transcript.json" '"content": []' "empty assistant item not kept"
 stop_server
 
@@ -286,6 +293,8 @@ for SCEN in retry_429 retry_500 stream_fail_once; do
     check_file_eq "$CASE/stdout" "$EXPECT" "$SCEN stdout"
     check_eq "$(req_count "$REQLOG")" "2" "$SCEN made two requests"
     check_file_has "$(sd)/.state/meta.json" '"throttle_waits": 1' "$SCEN wait recorded"
+    check_file_has "$(sd)/log/journal.jsonl" '"kind":"model_retry"' "$SCEN retry journal event"
+    check_file_has "$(sd)/log/journal.jsonl" '"attempt":1' "$SCEN retry journal attempt"
     check_file_has "$(sd)/log/result.md" '# done' "$SCEN finished done"
     stop_server
 done
@@ -598,6 +607,14 @@ check_has "$(cat "$CASE/stdout")" '"input"' "trace request includes input"
 client trace --verify
 check_eq "$RC" "0" "trace verify exit code"
 check_has "$(cat "$CASE/stdout")" "2 of 2 requests match recorded hash" "trace verify succeeds"
+client trace --timeline
+check_eq "$RC" "0" "trace timeline exit code"
+TIMELINE="$(cat "$CASE/stdout")"
+check_has "$TIMELINE" "model.call" "timeline shows model call"
+check_has "$TIMELINE" "first_token" "timeline shows first token timing"
+check_has "$TIMELINE" "tool.result  bash" "timeline shows bash tool result"
+check_has "$TIMELINE" "exit=0" "timeline shows tool exit code"
+check_has "$TIMELINE" "turn_end" "timeline shows turn end"
 printf 'x' >> "$HOME_DIR/trace/$SID/req-0001.json"
 client trace --verify
 check_eq "$RC" "1" "trace verify mismatch exit code"
@@ -655,6 +672,8 @@ check_file_has "$SD/transcript.json" 'compacted into the following summary' "com
 check_file_has "$SD/transcript.json" 'Summary of earlier work.' "compaction summary text kept"
 check_file_has "$SD/log/journal.jsonl" '"kind":"compaction_start"' "compaction_start journal"
 check_file_has "$SD/log/journal.jsonl" '"kind":"compaction"' "compaction journal"
+check_file_has "$SD/.state/meta.json" '"compactions": 1' "compaction counter in meta"
+check_file_has "$SD/.state/meta.json" '"compaction_time_s":' "compaction timing in meta"
 ARCHIVES=$(ls "$SD"/log/outputs/compaction-*.json 2>/dev/null | wc -l | tr -d ' ')
 check_eq "$ARCHIVES" "1" "compaction archive saved"
 check_eq "$(req_count "$REQLOG")" "3" "compaction made summary request then model request"
@@ -1298,6 +1317,9 @@ check_file_has "$JSONOUT" '"resumed":false' "json session resumed flag"
 check_file_has "$JSONOUT" '"type":"model_call","turn":1' "json model_call event"
 check_file_has "$JSONOUT" '"type":"text","delta":"I will create the file."' "json text delta event"
 check_file_has "$JSONOUT" '"type":"usage","turn":1,"context_tokens":100,"input_tokens":100,"cached_tokens":20' "json usage event"
+check_file_has "$JSONOUT" '"model_latency_s":' "json usage carries model latency"
+check_file_has "$JSONOUT" '"last_first_token_s":' "json usage carries first token timing"
+check_file_has "$JSONOUT" '"tool_failures":' "json usage carries tool failure count"
 check_file_has "$JSONOUT" '"type":"tool_start","name":"bash","args":{"command":"echo hello > proof.txt && cat proof.txt","timeout_s":10}' "json tool_start event"
 check_file_has "$JSONOUT" '"output_path":"'"$(sd)"'/log/outputs/t001_c1.txt"' "json tool_start output path"
 check_file_has "$JSONOUT" '"type":"tool_end","name":"bash"' "json tool_end event"
@@ -1546,9 +1568,22 @@ check_eq "$RC" "0" "stats exit code"
 check_has "$(cat "$CASE/stdout")" "Sessions: 1" "stats counts sessions"
 check_has "$(cat "$CASE/stdout")" "Model calls: 2" "stats counts model calls"
 check_has "$(cat "$CASE/stdout")" "input 250 (cached 50), output 35" "stats token totals"
+check_has "$(cat "$CASE/stdout")" "Latency: model avg " "stats latency summary"
+check_has "$(cat "$CASE/stdout")" "| tool avg " "stats tool latency summary"
+check_has "$(cat "$CASE/stdout")" "Reliability: retries 0 | tool failures 0/1 | compactions 0" "stats reliability summary"
 client stats --by-model
 check_eq "$RC" "0" "stats by-model exit code"
 check_has "$(cat "$CASE/stdout")" "fake-model" "stats by-model row"
+check_has "$(cat "$CASE/stdout")" "avg " "stats by-model latency column"
+
+new_case stats_retry retry_429
+run_resp "retry please"
+check_eq "$RC" "0" "stats retry setup exit code"
+stop_server
+client stats
+check_eq "$RC" "0" "stats retry exit code"
+check_has "$(cat "$CASE/stdout")" "Reliability: retries 1 (wait " "stats counts retries"
+check_has "$(cat "$CASE/stdout")" "Latency: model avg " "stats retry latency summary"
 
 new_bare_case gc_cmd
 mkdir -p "$HOME_DIR/sessions/.trash/old-session" "$HOME_DIR/sessions/.trash/new-session" \

@@ -58,9 +58,9 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 
 | 模块 | 关键文件 | 职责 |
 |---|---|---|
-| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`/`mcp`/`acp`/`web`/`update`/`export/trace/skills/stats/gc/models/check/doctor/version` 子命令；`-p` 无界面、交互、`-c`/`--resume`/`--fork`/`--fork-session`、`--worktree[=BRANCH]`、`--profile`、`--auth`、`--region/--resource/--project`、容器式 `SHELLLOOM_SESSION` |
+| CLI | `src/cli/main.c` | 解析参数、`login/logout/status/sessions`（含 `show`）`/worktree`/`mcp`/`acp`/`web`/`update`/`export/trace/skills/stats/gc/models/check/doctor/version` 子命令（`trace --timeline` 时间线、`stats` 延迟/可靠性汇总）；`-p` 无界面、交互、`-c`/`--resume`/`--fork`/`--fork-session`、`--worktree[=BRANCH]`、`--profile`、`--auth`、`--region/--resource/--project`、容器式 `SHELLLOOM_SESSION` |
 | TUI | `src/ui/tui.c`、`repl.c`、`lineedit.c` | TTY 下由 `repl_run` 分派到全屏 TUI：差分行渲染、标题栏、可滚动对话区、多行输入、底部状态栏；交替屏幕/raw-mode/SIGWINCH/挂起恢复/Kitty 键盘/SGR 鼠标/OSC 11 背景探测；工作线程执行回合（主线程持续渲染与处理键，回调加锁更新块与统计），`AgentCallbacks.user_input` 把结构化提问转成问题卡片，`tool_output` 实时追加 bash 输出；Markdown 表格/行内样式/语法高亮；模糊过滤的选择器、`/settings`、`keybindings.json` 动作重映射、历史搜索、`Ctrl-F` 搜索面板、gitignore 感知 `@` 补全、steer + follow-up 队列、会话切换（`/resume` `/new` `/fork` `/tree` `/compact` `/reload`）；`repl.c` 保留管道模式、斜杠命令/`!command` 与截图辅助函数供 TUI 复用，`lineedit.c` 用于非 TTY 管道兼容 |
-| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略（工具输出实时回调 `tool_output`；`remote_env` 时走远程环境客户端）、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量、Persistent reasoning 处理、`next_question` 建议请求、`agent_reopen` 会话切换、`agent_dequeue_steer`、手动压缩 `agent_compact_now` |
+| 运行时 | `src/runtime/agent.c` | 回合循环、transcript 采纳与回退、本地图片冻结、图片/队列消息提交、bash 工具与环境策略（工具输出实时回调 `tool_output`；`remote_env` 时走远程环境客户端）、hooks、进度提醒、预算/停止条件、重试与退避、会话锁、计量与轻量计时（模型/首 token/工具/重试/压缩/回合耗时写入 journal 与 meta）、Persistent reasoning 处理、`next_question` 建议请求、`agent_reopen` 会话切换、`agent_dequeue_steer`、手动压缩 `agent_compact_now` |
 | 会话 | `src/runtime/session.c` | 会话 ID/目录、按 cwd/项目目录/前缀查找、分叉与回收站、`session.json` 的 `project`/`worktree` 元数据、上下文块（环境/指令/技能/MCP 服务器说明）、用户/项目命令与内联技能展开、Markdown/HTML 导出 |
 | 文件快照 | `src/runtime/snapshot.c` | 会话私有影子 git 仓库 `.state/snapshots.git`、每回合前/后检查点、`snapshots.json`（记录 transcript 条目数、`after` 提交）；`/undo` 恢复并检测回合后外部修改冲突（`--force` 覆盖），`/rewind` 同时裁剪 transcript（依赖系统 git，`snapshots: false` 可关闭） |
 | Git worktree | `src/runtime/worktree.c` | 在 `~/.shellloom/worktrees/<repo>/` 创建链接工作树与新分支、校验、合并回主目录（脏工作区拒绝、冲突自动 `merge --abort`）、移除工作树（保留分支） |
@@ -72,7 +72,7 @@ cli ──► ui ──► runtime ──► provider ──► config ──►
 | Schema | `src/core/schema.c`、`src/config/validate.c` | JSON Schema 常用关键字校验与 JSON Pointer 错误路径；内置 ShellLoom 设置/会话配置 Schema，`doctor` 报告错误 |
 | Web | `src/ui/web.c`、`assets/web/index.html` | 绑定 `127.0.0.1` 的 HTTP 服务与单页 UI：会话列表/新建/详情/删除、SSE 流式提示、`/undo`、profile 保存/切换、模型/effort 切换、`next_question` 建议缓存；页面模板构建时经 `tools/embed.sh` 生成 `build/generated/web_assets.h` |
 | 事件流 | `src/runtime/events.c` | `--json` 无界面 JSON Lines 事件（`schema: 1`） |
-| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具 schema、调用、推理块、usage、`input_transformations`；Persistent 请求/Vertex Claude 端点；错误分类；call trace |
+| 提供方 | `src/provider/provider.c` | 规范条目与 Responses/Anthropic/Chat 之间互转；SSE/JSON 解析；工具 schema、调用、推理块、usage、首 token 耗时、`input_transformations`；Persistent 请求/Vertex Claude 端点；错误分类；call trace |
 | 配置 | `src/config/config.c`、`validate.c` | 默认值、settings 与会话配置、信任决定、价格/窗口/effort 查询、gateway 路由、`models.json` 目录缓存与后台自动同步、`model_defaults`/`model_options`、命名 profiles、服务预设占位符 `config_resolve_api_base`；`validate.c` 内置设置/会话配置 JSON Schema |
 | 凭据 | `src/config/auth.c` | API key 存储（`0600`）、ChatGPT OAuth PKCE 登录/本地回调/JWT claims 校验/refresh token 轮换、Google ADC `authorized_user` token 刷新、隐藏输入 |
 | 核心 | `src/core/*` | 动态字符串、路径/文件/进程工具、UTF-8 安全截断；JSON DOM；SHA-256（hex/raw）；libcurl 封装的 POST/流式回调/取消与响应头保留；`fuzzy.c` 模糊匹配与过滤；`schema.c` JSON Schema 校验 |
@@ -141,7 +141,7 @@ main()
 3. 会话自己的 `config.json`（交互里 `/model`、`/provider`、`/effort` 会写回）；
 4. 命令行覆盖项（新建会话时写入；续跑已有会话时只有 `--model`/`--effort` 立即生效并保存，`--provider`/`--api-base`/`--api-key-env` 不覆盖已有会话配置，沿用 `config.json` 中的值）。
 
-会话状态在 `.state/meta.json`（回合数、token、费用、transcript 哈希、状态），运行过程在 `log/journal.jsonl` 与 `log/harness.log`。请求/响应原文与哈希记录在会话目录之外的 `~/.shellloom/trace/<session-id>/`（`requests.jsonl`、`req-NNNN.json`、`resp-NNNN.txt`），上下文编辑也会写入同目录的 `requests.jsonl`；`shellloom trace` 读取这些文件，模型不会把它们当作上下文。
+会话状态在 `.state/meta.json`（回合数、token、费用、transcript 哈希、状态，以及 `model_latency_s`/`last_first_token_s`/`tool_time_s`/`tool_failures`/`compactions`/`last_turn_duration_s` 等轻量计时计数），运行过程在 `log/journal.jsonl` 与 `log/harness.log`。`journal.jsonl` 的计时字段只记录元数据（`model_call` 的 `latency_s` 与 `first_token_s`、`model_retry` 的尝试/等待、`tool_result` 的耗时/退出码/字符数、`compaction*` 的耗时、`turn_end`/`finish` 的回合耗时与计数），不采集 prompt 或命令正文到新字段。请求/响应原文与哈希记录在会话目录之外的 `~/.shellloom/trace/<session-id>/`（`requests.jsonl`、`req-NNNN.json`、`resp-NNNN.txt`），上下文编辑也会写入同目录的 `requests.jsonl`；`shellloom trace` 读取这些文件，`trace --timeline` 读取 `journal.jsonl` 渲染只含元数据的可读时间线，`shellloom stats` 聚合模型/工具延迟、重试、工具失败与压缩次数；模型不会把它们当作上下文。
 
 ## 9. 扩展点
 

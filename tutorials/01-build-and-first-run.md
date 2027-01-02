@@ -11,7 +11,7 @@
 | libcurl 开发头文件 | macOS 系统 SDK 自带；Ubuntu/Debian：`sudo apt-get install libcurl4-openssl-dev` |
 | `pkg-config`（可选） | 用来取得 libcurl 编译参数；没有时会回退到 `-lcurl` |
 | bash | 工具调用与测试脚本使用 |
-| `python3`（可选） | 仅用于一项 PTY 交互测试；缺失时自动跳过 |
+| `python3`（可选） | 仅用于 PTY 交互与 MCP OAuth 两项测试；缺失时自动跳过 |
 
 支持 macOS 与 Linux，不支持原生 Windows（依赖 `fork`/`flock`/`termios`）。
 
@@ -42,10 +42,10 @@ make clean         # 删除 build/ 及旧布局遗留产物
 ```text
 120 checks, 0 failures
 
-passed: 926, failed: 0
+passed: 958, failed: 0
 ```
 
-> 有 `python3` 时端到端测试包含一项真实 PTY 用例，共 926 项；没有 `python3` 时跳过 PTY 与 MCP OAuth 用例，为 924 项。
+> 有 `python3` 时端到端测试包含真实 PTY 与 MCP OAuth 用例，共 958 项；没有 `python3` 时跳过这两项，为 956 项。
 
 教程自带的两个离线示例可以单独验证：
 

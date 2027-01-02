@@ -42,7 +42,7 @@ make tutorial-check   # 运行教程中的两个离线示例
   - `progress_updates` 提示词与静默提醒；
   - 同一会话的跨进程锁（`flock`）；
   - `SIGINT` 终止模型流与子进程组，收尾 transcript 并返回 130。
-- **调用追踪**：模型请求体与响应体记录在 `~/.shellloom/trace/<session-id>/`（会话目录之外，模型不可见），支持 `shellloom trace [ID] [--request N] [-o FILE] [--verify]`。
+- **调用追踪与轻量计时**：模型请求体与响应体记录在 `~/.shellloom/trace/<session-id>/`（会话目录之外，模型不可见），支持 `shellloom trace [ID] [--request N] [-o FILE] [--verify] [--timeline]`；`--timeline` 从 `log/journal.jsonl` 渲染可读时间线。`journal.jsonl` 记录 `model_call`（总耗时 `latency_s`、首 token `first_token_s`、token/状态）、`model_retry`（尝试次数、等待时间、原因/状态码）、`tool_result`（耗时、退出码、超时、字符数）、`compaction*`（耗时与 token 变化）、`turn_end`/`finish`（回合耗时与计数）等元数据，不含命令正文或 prompt 内容；`.state/meta.json` 累计 `model_latency_s`/`last_first_token_s`/`tool_time_s`/`tool_failures`/`compactions` 等字段。
 - **会话与导出**：完整保留上游布局（`prompt.md`、`config.json`、`task.md`、`transcript.json`、`log/journal.jsonl`、`log/harness.log`、`log/outputs/`、`log/result.md`、`.state/meta.json`、`.state/transcript.last_good.json`），支持 `sessions` 列表/导出 Markdown 或 HTML/删除、`-c` 续跑、`--resume`、`--fork`。
 - **Git worktree 会话**：`--worktree[=BRANCH]` 在新的交互或无界面会话中创建 `~/.shellloom/worktrees/<repo>/` 下的链接工作树与新分支（缺省分支名 `shellloom-<时间>-<随机>`），会话记录 `project` 与 `worktree` 元数据并按项目目录查找；`shellloom worktree merge [ID]` 或交互 `/worktree merge` 把已提交分支合并回主目录（脏工作区拒绝、冲突自动 abort），`worktree remove [ID] [--force]` 移除工作树并保留分支。
 - **Web UI（仅本机）**：`shellloom web [--port N] [--no-open] [--json]` 在 `127.0.0.1` 提供单页浏览器界面：会话列表/新建、流式文本与工具卡片（SSE）、文件 `/undo`、删除会话、连接 profile 保存/切换、`next_question` 后续问题建议；复用同一套 Agent 与会话目录，不引入 Node/Electron。
@@ -193,9 +193,9 @@ shellloom worktree remove [ID] [--force]  # 移除链接工作树（保留分支
 shellloom mcp [list]                      # MCP 服务器：add/remove/tools/call/resources/read-resource/prompts/get-prompt
 shellloom acp                             # ACP v1 编辑器集成
 shellloom web [--port N] [--no-open] [--json]  # 本机浏览器界面
-shellloom trace [ID] [--request N]        # 查看请求摘要或导出第 N 个请求；--verify 校验请求体哈希
+shellloom trace [ID] [--request N]        # 查看请求摘要或导出第 N 个请求；--verify 校验请求体哈希；--timeline 渲染时间线
 shellloom skills                          # 列出当前目录可见的技能及来源
-shellloom stats [--days N] [--by-model]   # 汇总最近会话的 token / 费用
+shellloom stats [--days N] [--by-model]   # 汇总 token / 费用、模型/工具延迟、重试/失败/压缩指标
 shellloom gc [--days N] [--dry-run]       # 清理旧 trash 与无主 trace
 shellloom models [SEARCH] [--provider NAME] [--json]  # 默认模型、内置目录、搜索与缓存状态
 shellloom models --sync [--catalog-url URL]  # 拉取 models.dev 目录到 ~/.shellloom/models.json
@@ -276,8 +276,8 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
 | 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Responses 按 `input_transformations` 裁剪被服务端移除的推理条目；Anthropic adaptive thinking/`output_config.effort`/signature 往返/`cache_control`、最近消息断点与长命令 `cache_keepalive`；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
 | 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
-| 调用追踪 | `~/.shellloom/trace/<id>/` 保存每个请求/响应体与哈希、上下文编辑记录；`trace [ID] [--request N] [-o FILE] [--verify]` |
-| 其他子命令 | `sessions show` 查看单个会话详情与计数；`skills` 列出当前目录可见技能；`stats` 汇总最近会话 token/费用；`gc` 清理旧 trash 与无主 trace（支持 `--dry-run`）；`models` 列出内置目录并支持 `--sync` 同步 models.dev 的价格、上下文窗口、输出上限与 reasoning effort 元数据；`check` 运行真实小回合自检 |
+| 调用追踪与计时 | `~/.shellloom/trace/<id>/` 保存每个请求/响应体与哈希、上下文编辑记录；`trace [ID] [--request N] [-o FILE] [--verify] [--timeline]`；journal/meta 记录模型/首 token/工具/重试/压缩/回合耗时与失败计数（仅元数据） |
+| 其他子命令 | `sessions show` 查看单个会话详情与计数；`skills` 列出当前目录可见技能；`stats` 汇总最近会话 token/费用、模型/工具延迟、重试、工具失败与压缩次数；`gc` 清理旧 trash 与无主 trace（支持 `--dry-run`）；`models` 列出内置目录并支持 `--sync` 同步 models.dev 的价格、上下文窗口、输出上限与 reasoning effort 元数据；`check` 运行真实小回合自检 |
 | 模型选项与拟合 | 新增会话、`--model` 与 `/model` 切换时应用 `model_defaults` 与 `model_options[model]`（上下文窗口、输出上限、图片上限、effort、request_extra、service_tier），并按 `models.json` 中按服务记录的 effort 级别拟合到最近可用档位 |
 | 上下文块 | 环境信息、用户级与项目级指令、信任决定、技能目录扫描；无界面模式下未信任项目的提示 |
 | CLI 与凭据 | `login`（ChatGPT OAuth / Google ADC / Bedrock/Azure/API-key 预设）/`logout`/`status`/`sessions`/`worktree`/`mcp`/`acp`/`web`/`update`/`export`/`doctor`/`version`/`help`；API key 环境变量 + `auth.json`（`0600`，含 ChatGPT 账号与 refresh token）；`--model/--effort/--provider/--api-base/--api-key-env/--auth/--region/--resource/--project/--profile/--worktree[=BRANCH]`；`--effort persistent` |
@@ -342,7 +342,7 @@ tests/
   README.md                       测试目录说明
   unit/test_unit.c                120 项单元检查
   e2e/fake_server.c               本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
-  e2e/run_tests.sh                926 项端到端检查
+  e2e/run_tests.sh                958 项端到端检查
   e2e/test_mcp_oauth.py           可选的 MCP OAuth 端到端测试（需要 python3）
   e2e/test_pty.py                 可选的真实 PTY 全屏 TUI 测试（编辑/补全/多行 paste/主题/提问卡片/steer/中断；仅测试阶段使用 Python）
   fixtures/mcp_stub.sh            端到端测试用的最小 stdio MCP 服务器
@@ -362,14 +362,14 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；926 项端到端检查全部通过**（无 `python3` 时跳过 PTY 与 MCP OAuth 用例，为 924 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；958 项端到端检查全部通过**（无 `python3` 时跳过 PTY 与 MCP OAuth 用例，为 956 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；
 - 非法参数 JSON、缺少 command、未知工具、大输出中间截断、`max_turns`；
 - transcript 手工编辑采纳、API 拒绝编辑后的回退、`-c` 续跑、`--fork`、`sessions` 列表/导出/删除；
 - 项目信任与 `AGENTS.md` 加载、容器式会话目录（含缺失目录/文件快速失败）、非流式 JSON、`--json` `schema: 1` 事件流（会话/模型调用/文本/推理/工具/用量/重试/结果、`error_code`、续跑/分叉、stderr 干净）、UTF-8 安全截断与会话标题、`/model` journal 字段、`login/status/doctor/logout`；
-- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）、Anthropic adaptive thinking/effort 与 cache_control 请求字段、gateway 模型路由与账号配置、`skills`/`stats`/`gc` 子命令、`models` 内置目录/目录同步与 `check` 自检、Anthropic 长命令 `cache_keepalive`；
+- `shell_environment_policy` 过滤与 `set`、`progress_updates` 静默提醒、用户 hooks（拦截/放行/post_turn）、本地图片冻结/请求展开/`image_max_bytes` 拒绝、call trace 摘要/请求导出/哈希校验/`--timeline` 时间线、轻量计时（首 token/模型与工具耗时/重试/回合耗时）与 `stats` 延迟/可靠性汇总、上下文压缩与 overflow 兜底摘要、交互式 `request_user_input`（启用/禁用）、Anthropic adaptive thinking/effort 与 cache_control 请求字段、gateway 模型路由与账号配置、`skills`/`stats`/`gc` 子命令、`models` 内置目录/目录同步与 `check` 自检、Anthropic 长命令 `cache_keepalive`；
 - DeepSeek Responses 预设与兼容（官方地址/模型识别、省略不支持字段、流式/非流式纯文本 reasoning 与 `response.reasoning_text.delta` 往返）、`parallel_tool_calls` 跨协议配置、模型别名价格/上下文窗口查询；
 - 交互式管道输入与真实 PTY 全屏 TUI（标题/状态栏、退格与历史、Ctrl-C、`/cost`、`?` 快捷键弹窗、`/` 命令与 `@` 文件/quoted 补全、bracketed paste 多行输入、`/theme`/`/thinking` 与 `/settings` 持久化、自定义快捷键、模糊选择器、`Ctrl-F` 搜索面板、Markdown 表格/代码、bash 实时输出、结构化提问卡片、steer 取回与 follow-up 队列、`/fork`/`/new`/`/tree`/`/resume` 会话切换、运行中中断）；
 - 连接 profiles（`active_profile`、`--profile`、`/profile list|NAME|save`）与服务预设占位符（Bedrock region、Azure resource/deployment、Vertex project）、逐轮文件快照与 `/undo`/`/rewind`（含外部修改冲突与 `--force`）、Git worktree 会话（`--worktree` 创建/错误/自动分支名、`worktree merge`/`remove`、冲突自动 abort、`/worktree`）；

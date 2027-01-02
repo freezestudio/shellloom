@@ -156,9 +156,10 @@ static void print_help(FILE *f) {
         "  update                        git pull --ff-only + make in this source checkout\n"
         "  export [--html] [ID] [-o FILE]          shortcut for sessions export\n"
         "  trace [ID] [--request N] [-o FILE]      show or dump recorded model requests\n"
+        "  trace [ID] --timeline                  show a readable timing timeline from the journal\n"
         "  trace [ID] --verify                    verify stored request bodies against hashes\n"
         "  skills                        list the skills visible in this directory\n"
-        "  stats [--days N] [--by-model]  token/cost usage across recent sessions\n"
+        "  stats [--days N] [--by-model]  token/cost/latency/reliability across recent sessions\n"
         "  gc [--days N] [--dry-run]     clean old trash and orphan call traces\n"
         "  models [--provider NAME]      show the default model and built-in catalog\n"
         "  check [SERVICE] [--provider P] [--api-base URL] [--model M]  live tiny agent check\n"
@@ -1553,12 +1554,125 @@ static char *trace_pretty_json(const char *raw) {
     return with_nl;
 }
 
+static int trace_timeline(const char *dir) {
+    char *logdir = path_join(dir, "log");
+    char *jp = path_join(logdir, "journal.jsonl");
+    free(logdir);
+    size_t len = 0;
+    char *raw = read_file(jp, &len);
+    if (!raw) {
+        fprintf(stderr, "%s has no journal.\n", path_basename(dir));
+        free(jp);
+        return 1;
+    }
+    free(jp);
+    printf("%s timeline\n", path_basename(dir));
+    double t0 = -1;
+    char *save = NULL;
+    for (char *line = strtok_r(raw, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        Json *rec = j_parse(line, strlen(line), NULL);
+        if (!rec || rec->type != J_OBJ) { j_free(rec); continue; }
+        double ts = j_get_num(rec, "ts", 0);
+        if (t0 < 0) t0 = ts;
+        double rel = ts >= t0 ? ts - t0 : 0;
+        long turn = (long)j_get_num(rec, "turn", 0);
+        const char *kind = j_get_str(rec, "kind");
+        if (!kind) kind = "";
+        StrBuf sb;
+        sb_init(&sb);
+        if (strcmp(kind, "user") == 0) {
+            sb_add(&sb, "user");
+            long images = (long)j_get_num(rec, "images", 0);
+            if (images > 0) sb_addf(&sb, "  images=%ld", images);
+        } else if (strcmp(kind, "assistant") == 0) {
+            sb_add(&sb, "assistant");
+        } else if (strcmp(kind, "model_call") == 0) {
+            sb_addf(&sb, "model.call  %.2fs", j_get_num(rec, "latency_s", 0));
+            Json *ft = j_get(rec, "first_token_s");
+            if (ft && ft->type == J_NUM) sb_addf(&sb, "  first_token %.2fs", ft->u.num);
+            if (j_get(rec, "input_tokens")) {
+                sb_addf(&sb, "  in %ld (cached %ld) out %ld",
+                        (long)j_get_num(rec, "input_tokens", 0),
+                        (long)j_get_num(rec, "cached_tokens", 0),
+                        (long)j_get_num(rec, "output_tokens", 0));
+            }
+            if (j_get(rec, "status")) {
+                const char *st = j_get_str(rec, "status");
+                if (st && *st) sb_addf(&sb, "  status=%s", st);
+            }
+        } else if (strcmp(kind, "model_retry") == 0) {
+            sb_addf(&sb, "retry  %ld/%ld  wait %.2fs",
+                    (long)j_get_num(rec, "attempt", 0), (long)j_get_num(rec, "max_attempts", 0),
+                    j_get_num(rec, "wait_s", 0));
+            const char *reason = j_get_str(rec, "reason");
+            if (reason && *reason) sb_addf(&sb, "  %s", reason);
+            Json *st = j_get(rec, "status");
+            if (st && st->type == J_NUM) sb_addf(&sb, "  status=%ld", (long)st->u.num);
+            const char *code = j_get_str(rec, "code");
+            if (code && *code) sb_addf(&sb, "  code=%s", code);
+        } else if (strcmp(kind, "tool_call") == 0) {
+            sb_addf(&sb, "tool.call  %s", j_get_str(rec, "tool") ? j_get_str(rec, "tool") : "");
+        } else if (strcmp(kind, "tool_result") == 0) {
+            const char *tool = j_get_str(rec, "tool");
+            sb_addf(&sb, "tool.result  %s", tool ? tool : "");
+            Json *dur = j_get(rec, "duration_s");
+            if (dur && dur->type == J_NUM) sb_addf(&sb, "  %.2fs", dur->u.num);
+            Json *ex = j_get(rec, "exit_code");
+            if (ex && ex->type == J_NUM) sb_addf(&sb, "  exit=%ld", (long)ex->u.num);
+            if (j_get_bool(rec, "killed", 0)) sb_add(&sb, "  killed");
+            Json *chars = j_get(rec, "chars");
+            if (chars && chars->type == J_NUM) sb_addf(&sb, "  chars=%ld", (long)chars->u.num);
+        } else if (strcmp(kind, "compaction_start") == 0) {
+            sb_addf(&sb, "compaction.start  tokens=%ld  reason=%s",
+                    (long)j_get_num(rec, "tokens_before", 0),
+                    j_get_str(rec, "reason") ? j_get_str(rec, "reason") : "");
+        } else if (strcmp(kind, "compaction") == 0) {
+            sb_addf(&sb, "compaction.done  %.2fs  tokens %ld -> %ld",
+                    j_get_num(rec, "duration_s", 0),
+                    (long)j_get_num(rec, "tokens_before", 0),
+                    (long)j_get_num(rec, "estimated_tokens_after", 0));
+            const char *reason = j_get_str(rec, "reason");
+            if (reason && *reason) sb_addf(&sb, "  reason=%s", reason);
+            if (j_get_bool(rec, "fallback", 0)) sb_add(&sb, "  fallback");
+        } else if (strcmp(kind, "compaction_failed") == 0) {
+            sb_addf(&sb, "compaction.failed  %.2fs", j_get_num(rec, "duration_s", 0));
+            const char *err = j_get_str(rec, "error");
+            if (err && *err) sb_addf(&sb, "  %s", err);
+        } else if (strcmp(kind, "turn_end") == 0) {
+            sb_addf(&sb, "turn_end  %.2fs  status=%s",
+                    j_get_num(rec, "duration_s", 0),
+                    j_get_str(rec, "status") ? j_get_str(rec, "status") : "");
+            if (j_get(rec, "turns")) sb_addf(&sb, "  turns=%ld", (long)j_get_num(rec, "turns", 0));
+            if (j_get(rec, "model_calls")) sb_addf(&sb, "  calls=%ld", (long)j_get_num(rec, "model_calls", 0));
+            if (j_get(rec, "tool_calls")) sb_addf(&sb, "  tools=%ld", (long)j_get_num(rec, "tool_calls", 0));
+        } else if (strcmp(kind, "finish") == 0) {
+            sb_addf(&sb, "finish  status=%s", j_get_str(rec, "status") ? j_get_str(rec, "status") : "");
+            Json *dur = j_get(rec, "duration_s");
+            if (dur && dur->type == J_NUM) sb_addf(&sb, "  %.2fs", dur->u.num);
+            if (j_get(rec, "turns")) sb_addf(&sb, "  turns=%ld", (long)j_get_num(rec, "turns", 0));
+        } else {
+            sb_add(&sb, kind);
+            const char *status = j_get_str(rec, "status");
+            if (status && *status) sb_addf(&sb, "  status=%s", status);
+            const char *reason = j_get_str(rec, "reason");
+            if (reason && *reason) sb_addf(&sb, "  reason=%s", reason);
+        }
+        char *text = sb_detach(&sb);
+        printf("+%7.2fs  turn %-3ld  %s\n", rel, turn, text);
+        free(text);
+        j_free(rec);
+    }
+    free(raw);
+    return 0;
+}
+
 static int cmd_trace(int argc, char **argv) {
     const char *id = NULL, *outfile = NULL;
     long req_num = -1;
-    int verify = 0;
+    int verify = 0, timeline = 0;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--verify") == 0) verify = 1;
+        else if (strcmp(argv[i], "--timeline") == 0) timeline = 1;
         else if (strcmp(argv[i], "--request") == 0 && i + 1 < argc) req_num = atol(argv[++i]);
         else if (starts_with(argv[i], "--request=")) req_num = atol(argv[i] + 10);
         else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) && i + 1 < argc) outfile = argv[++i];
@@ -1582,6 +1696,11 @@ static int cmd_trace(int argc, char **argv) {
             fprintf(stderr, "No session here yet (pass a session ID).\n");
             return 1;
         }
+    }
+    if (timeline) {
+        int trc = trace_timeline(dir);
+        free(dir);
+        return trc;
     }
     char *tdir = provider_trace_dir(dir);
     char *rpath = path_join(tdir, "requests.jsonl");
@@ -1742,6 +1861,9 @@ typedef struct {
     long long input, cached, output, reasoning;
     double cost;
     int cost_known;
+    long latency_n;
+    double model_latency_s, first_token_s, tool_time_s, retry_wait_s;
+    long first_token_n, retries, tool_n, tool_failures, compactions;
 } StatRow;
 
 static StatRow *stats_row(StatRow **rows, size_t *n, size_t *cap, const char *model) {
@@ -1752,6 +1874,60 @@ static StatRow *stats_row(StatRow **rows, size_t *n, size_t *cap, const char *mo
     r->model = xstrdup(model);
     r->cost_known = 1;
     return r;
+}
+
+static double stats_nonneg(double v) {
+    if (!(v >= 0) || v >= 1e12) return 0;
+    return v;
+}
+
+static void stats_journal_add(const char *dir, StatRow *a, StatRow *b) {
+    char *logdir = path_join(dir, "log");
+    char *jp = path_join(logdir, "journal.jsonl");
+    free(logdir);
+    size_t len = 0;
+    char *raw = read_file(jp, &len);
+    free(jp);
+    if (!raw) return;
+    char *save = NULL;
+    for (char *line = strtok_r(raw, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        Json *rec = j_parse(line, strlen(line), NULL);
+        if (!rec || rec->type != J_OBJ) { j_free(rec); continue; }
+        const char *kind = j_get_str(rec, "kind");
+        if (!kind) kind = "";
+        if (strcmp(kind, "model_call") == 0) {
+            double lat = stats_nonneg(j_get_num(rec, "latency_s", 0));
+            Json *ft = j_get(rec, "first_token_s");
+            int has_ft = ft && ft->type == J_NUM && ft->u.num >= 0;
+            double ftv = has_ft ? stats_nonneg(ft->u.num) : 0;
+            if (a) {
+                a->latency_n++; a->model_latency_s += lat;
+                if (has_ft) { a->first_token_n++; a->first_token_s += ftv; }
+            }
+            if (b) {
+                b->latency_n++; b->model_latency_s += lat;
+                if (has_ft) { b->first_token_n++; b->first_token_s += ftv; }
+            }
+        } else if (strcmp(kind, "model_retry") == 0) {
+            double wait = stats_nonneg(j_get_num(rec, "wait_s", 0));
+            if (a) { a->retries++; a->retry_wait_s += wait; }
+            if (b) { b->retries++; b->retry_wait_s += wait; }
+        } else if (strcmp(kind, "tool_result") == 0) {
+            double dur = stats_nonneg(j_get_num(rec, "duration_s", 0));
+            int failed = 0;
+            Json *ex = j_get(rec, "exit_code");
+            if (ex && ex->type == J_NUM && ex->u.num != 0) failed = 1;
+            if (j_get_bool(rec, "killed", 0)) failed = 1;
+            if (j_get(rec, "error")) failed = 1;
+            if (a) { a->tool_n++; a->tool_time_s += dur; if (failed) a->tool_failures++; }
+            if (b) { b->tool_n++; b->tool_time_s += dur; if (failed) b->tool_failures++; }
+        } else if (strcmp(kind, "compaction") == 0) {
+            if (a) a->compactions++;
+            if (b) b->compactions++;
+        }
+        j_free(rec);
+    }
+    free(raw);
 }
 
 static int cmd_stats(int argc, char **argv) {
@@ -1808,6 +1984,7 @@ static int cmd_stats(int argc, char **argv) {
         sat_add_ll(&b->input, in); sat_add_ll(&b->cached, cached);
         sat_add_ll(&b->output, out); sat_add_ll(&b->reasoning, reasoning);
         b->cost += cost; if (b->cost > 1e12) b->cost = 1e12; if (!known) b->cost_known = 0;
+        stats_journal_add(dirs[i], a, b);
         shown++;
         j_free(meta);
         j_free(cfg);
@@ -1825,12 +2002,22 @@ static int cmd_stats(int argc, char **argv) {
         if (t->reasoning > 0) printf("Reasoning tokens: %lld\n", t->reasoning);
         if (t->cost_known) printf("Cost: $%.4f\n", t->cost);
         else printf("Cost: $%.4f (some sessions have unknown cost)\n", t->cost);
+        double model_avg = t->latency_n > 0 ? t->model_latency_s / t->latency_n : 0;
+        double tool_avg = t->tool_n > 0 ? t->tool_time_s / t->tool_n : 0;
+        printf("Latency: model avg %.3fs", model_avg);
+        if (t->first_token_n > 0) printf(" (first token avg %.3fs)", t->first_token_s / t->first_token_n);
+        if (t->tool_n > 0) printf(" | tool avg %.3fs", tool_avg);
+        printf("\n");
+        printf("Reliability: retries %ld", t->retries);
+        if (t->retries > 0) printf(" (wait %.3fs)", t->retry_wait_s);
+        printf(" | tool failures %ld/%ld | compactions %ld\n", t->tool_failures, t->tool_n, t->compactions);
     }
     if (by_model) {
         for (size_t i = 0; i < nbym; i++) {
             StatRow *r = &by[i];
             printf("  %-28s %4ld calls  %10lld in  %10lld out", r->model, r->calls, r->input, r->output);
             if (r->cost_known) printf("  $%.4f", r->cost);
+            if (r->latency_n > 0) printf("  avg %.3fs", r->model_latency_s / r->latency_n);
             printf("\n");
         }
     }

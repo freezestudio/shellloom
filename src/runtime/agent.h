@@ -59,6 +59,9 @@ struct Agent {
     int lock_fd;
     double last_retry_waited;
     int got_text_delta;
+    double model_t0;           /* 当前模型请求开始时间（mono_now） */
+    double first_token_s;      /* 当前模型请求首个流式增量的耗时，-1 表示未记录 */
+    int in_provider_send;      /* provider_send 调用期间置 1，用于记录首 token 时间 */
     pthread_mutex_t inbox_lock;
     Json *inbox;               /* 运行中排队的用户文本（steer），在下一模型步骤前插入 */
     void *env_client;          /* 可选的远程执行环境 EnvClient（cfg.remote_env） */

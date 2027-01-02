@@ -171,6 +171,13 @@ static Json *meta_initial(void) {
     j_obj_set_num(m, "throttle_wait_s", 0);
     j_obj_set_num(m, "tool_calls", 0);
     j_obj_set_num(m, "bash_calls", 0);
+    j_obj_set_num(m, "tool_time_s", 0);
+    j_obj_set_num(m, "tool_failures", 0);
+    j_obj_set_num(m, "compactions", 0);
+    j_obj_set_num(m, "compaction_time_s", 0);
+    j_obj_set_num(m, "last_turn_duration_s", 0);
+    j_obj_set_num(m, "last_model_latency_s", 0);
+    j_obj_set_num(m, "last_first_token_s", -1);
     j_obj_set_num(m, "patches", 0);
     j_obj_set_num(m, "images", 0);
     j_obj_set_num(m, "viewed_images", 0);
@@ -950,6 +957,9 @@ static void account_reply(Agent *a, const ModelReply *r) {
     meta_set_num(a->meta, "last_context_tokens", (double)inp);
     a->has_context_est = 0;
     meta_set_num(a->meta, "model_latency_s", round_n(meta_num(a->meta, "model_latency_s") + r->latency_s, 10.0));
+    meta_set_num(a->meta, "last_model_latency_s", round_n(r->latency_s, 10.0));
+    if (r->first_token_s >= 0) meta_set_num(a->meta, "last_first_token_s", round_n(r->first_token_s, 10.0));
+    else meta_set_num(a->meta, "last_first_token_s", -1);
 
     Json *f = j_obj();
     if (r->model) j_obj_set_str(f, "model", r->model);
@@ -963,6 +973,7 @@ static void account_reply(Agent *a, const ModelReply *r) {
     if (has_cost) j_obj_set_num(f, "cost_usd", round_n(cost, 1e6));
     else j_obj_set_null(f, "cost_usd");
     j_obj_set_num(f, "latency_s", round_n(r->latency_s, 10.0));
+    if (r->first_token_s >= 0) j_obj_set_num(f, "first_token_s", round_n(r->first_token_s, 10.0));
     if (r->incomplete_reason) j_obj_set_str(f, "incomplete", r->incomplete_reason);
     agent_journal(a, "model_call", f);
 }
@@ -1447,6 +1458,7 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     j_obj_set_num(f, "tokens_before", (double)before);
     j_obj_set_str(f, "reason", reason ? reason : (opts.enabled ? "threshold" : "fallback"));
     compaction_journal(a, "compaction_start", f);
+    double comp_t0 = mono_now();
 
     StrBuf user_prompt;
     sb_init(&user_prompt);
@@ -1500,7 +1512,11 @@ static int agent_compact(Agent *a, int force, const char *reason) {
         err.message = cred_err;
         cred_err = NULL;
     } else {
+        a->model_t0 = mono_now();
+        a->first_token_s = -1;
+        a->in_provider_send = 1;
         rc = provider_send(&tmp, system, sum_items, tools, session_id, token, NULL, NULL, &reply, &err);
+        a->in_provider_send = 0;
     }
     free(cred_err);
     free(token);
@@ -1514,6 +1530,7 @@ static int agent_compact(Agent *a, int force, const char *reason) {
                                : xstrdup("summary was empty, incomplete, refused, or contained tool calls");
         Json *ff = j_obj();
         j_obj_set_str(ff, "error", detail);
+        j_obj_set_num(ff, "duration_s", round_n(mono_now() - comp_t0, 10.0));
         compaction_journal(a, "compaction_failed", ff);
         free(detail);
         provider_error_free(&err);
@@ -1543,6 +1560,7 @@ static int agent_compact(Agent *a, int force, const char *reason) {
         free(summary);
         Json *ff = j_obj();
         j_obj_set_str(ff, "error", "the summary would not reduce the context");
+        j_obj_set_num(ff, "duration_s", round_n(mono_now() - comp_t0, 10.0));
         compaction_journal(a, "compaction_failed", ff);
         return 0;
     }
@@ -1566,11 +1584,15 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     a->has_context_est = 1;
     agent_save_transcript(a, 0);
     agent_save_meta(a);
+    double comp_dur = mono_now() - comp_t0;
+    meta_add(a->meta, "compactions", 1);
+    meta_add(a->meta, "compaction_time_s", round_n(comp_dur, 10.0));
     Json *done = j_obj();
     j_obj_set_num(done, "tokens_before", (double)before);
     j_obj_set_num(done, "estimated_tokens_after", (double)after);
     j_obj_set_num(done, "old_items", (double)old_n);
     j_obj_set_num(done, "new_items", (double)j_len(a->items));
+    j_obj_set_num(done, "duration_s", round_n(comp_dur, 10.0));
     j_obj_set_str(done, "archive", archive);
     j_obj_set_str(done, "reason", reason ? reason : (opts.enabled ? "threshold" : "fallback"));
     j_obj_set_bool(done, "fallback", opts.enabled ? 0 : 1);
@@ -2543,6 +2565,8 @@ static char *tool_bash(Agent *a, const Json *args, int k, int *cancelled) {
     }
     char *raw_out = read_command_output(outfile, cmd);
     meta_add(a->meta, "bash_calls", 1);
+    meta_add(a->meta, "tool_time_s", round_n(dur, 10.0));
+    if (rc != 0 || killed) meta_add(a->meta, "tool_failures", 1);
     Json *jf = j_obj();
     j_obj_set_str(jf, "tool", "bash");
     j_obj_set_num(jf, "exit_code", rc);
@@ -2613,6 +2637,9 @@ static int sleep_cancel(double seconds) {
 static void on_delta_cb(const char *kind, const char *delta, void *ud) {
     Agent *a = ud;
     if (kind && strcmp(kind, "text") == 0 && delta && *delta) a->got_text_delta = 1;
+    if (a->in_provider_send && a->first_token_s < 0 && delta && *delta) {
+        a->first_token_s = mono_now() - a->model_t0;
+    }
     if (a->cb.delta) a->cb.delta(kind, delta, a->cb.ud);
 }
 
@@ -2664,11 +2691,16 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
         err.retry_after = -1;
         http_set_cancel_check(cancel_check);
         a->got_text_delta = 0;
+        a->first_token_s = -1;
         Json *wire_items = expand_image_refs(a, a->items);
         a->cfg.trace_turn = meta_long(a->meta, "turn");
+        a->model_t0 = mono_now();
+        a->in_provider_send = 1;
         int rc = provider_send(&a->cfg, a->prompt, wire_items, tools, session_id, token, on_delta_cb, a, reply, &err);
+        a->in_provider_send = 0;
         j_free(wire_items);
         if (rc == 0) {
+            if (reply->first_token_s < 0 && a->first_token_s >= 0) reply->first_token_s = a->first_token_s;
             if (!a->got_text_delta && reply->reply && *reply->reply && a->cb.delta) {
                 a->cb.delta("text", reply->reply, a->cb.ud);
             }
@@ -2763,6 +2795,16 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
         char *reason_dup = xstrdup(reason);
         meta_add(a->meta, "throttle_waits", 1);
         meta_add(a->meta, "throttle_wait_s", round_n(delay, 10.0));
+        {
+            Json *rf = j_obj();
+            j_obj_set_str(rf, "reason", reason);
+            j_obj_set_num(rf, "wait_s", round_n(delay, 10.0));
+            j_obj_set_num(rf, "attempt", (double)retries);
+            j_obj_set_num(rf, "max_attempts", (double)limit);
+            if (!err.network && err.status > 0) j_obj_set_num(rf, "status", (double)err.status);
+            if (err.code) j_obj_set_str(rf, "code", err.code);
+            agent_journal(a, "model_retry", rf);
+        }
         if (a->cb.retry) a->cb.retry(reason_dup, delay, retries, limit, a->cb.ud);
         provider_error_free(&err);
         int slept = sleep_cancel(delay);
@@ -3268,6 +3310,14 @@ static int run_turn(Agent *a, int interactive, char **status_out, char **summary
             }
             double wait = retry_base_s();
             agent_log(a, "model returned no assistant text or tool calls; retrying in %gs (%d/2)", wait, empty_replies);
+            {
+                Json *rf = j_obj();
+                j_obj_set_str(rf, "reason", "the model sent an empty reply");
+                j_obj_set_num(rf, "wait_s", round_n(wait, 10.0));
+                j_obj_set_num(rf, "attempt", (double)empty_replies);
+                j_obj_set_num(rf, "max_attempts", 2);
+                agent_journal(a, "model_retry", rf);
+            }
             if (a->cb.retry) a->cb.retry("the model sent an empty reply", wait, empty_replies, 2, a->cb.ud);
             if (sleep_cancel(wait) != 0) {
                 *status_out = xstrdup("cancelled");
@@ -3486,6 +3536,10 @@ int agent_submit_with_images(Agent *a, const char *text, char **images, int nima
     meta_set_str(a->meta, "status", "running");
     agent_save_transcript(a, 1);
     if (a->edited_pending) agent_save_meta(a);
+    long turn_before = meta_long(a->meta, "turn");
+    long calls_before = meta_long(a->meta, "model_calls");
+    long tools_before = meta_long(a->meta, "tool_calls");
+    double turn_t0 = mono_now();
     char *status = NULL, *summary = NULL;
     run_turn(a, interactive, &status, &summary);
     agent_snapshot_finish(a);
@@ -3507,10 +3561,18 @@ int agent_submit_with_images(Agent *a, const char *text, char **images, int nima
         meta_set_str(a->meta, "status", status);
         meta_set_str(a->meta, "finish_summary", summary);
     }
-    if (strcmp(status, "error") == 0 || strcmp(status, "cancelled") == 0) {
+    double turn_dur = mono_now() - turn_t0;
+    meta_set_num(a->meta, "last_turn_duration_s", round_n(turn_dur, 10.0));
+    {
         Json *f = j_obj();
         j_obj_set_str(f, "status", status);
-        j_obj_set_str(f, "summary", summary);
+        if (strcmp(status, "error") == 0 || strcmp(status, "cancelled") == 0) {
+            j_obj_set_str(f, "summary", summary);
+        }
+        j_obj_set_num(f, "duration_s", round_n(turn_dur, 10.0));
+        j_obj_set_num(f, "turns", (double)(meta_long(a->meta, "turn") - turn_before));
+        j_obj_set_num(f, "model_calls", (double)(meta_long(a->meta, "model_calls") - calls_before));
+        j_obj_set_num(f, "tool_calls", (double)(meta_long(a->meta, "tool_calls") - tools_before));
         agent_journal(a, "turn_end", f);
     }
     agent_save_meta(a);
@@ -3564,8 +3626,13 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
         agent_snapshot_turn(a, "resumed headless turn");
     }
     if (a->cb.session_start) a->cb.session_start(resumed, a->cb.ud);
+    long turn_before = meta_long(a->meta, "turn");
+    long calls_before = meta_long(a->meta, "model_calls");
+    long tools_before = meta_long(a->meta, "tool_calls");
+    double run_t0 = mono_now();
     char *status = NULL, *summary = NULL;
     run_turn(a, 0, &status, &summary);
+    double run_dur = mono_now() - run_t0;
     agent_snapshot_finish(a);
     if (!status) status = xstrdup("error");
     if (!summary) summary = xstrdup("");
@@ -3576,6 +3643,19 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
     }
     meta_set_str(a->meta, "status", status);
     meta_set_str(a->meta, "finish_summary", summary);
+    meta_set_num(a->meta, "last_turn_duration_s", round_n(run_dur, 10.0));
+    {
+        Json *te = j_obj();
+        j_obj_set_str(te, "status", status);
+        if (strcmp(status, "error") == 0 || strcmp(status, "cancelled") == 0) {
+            j_obj_set_str(te, "summary", summary);
+        }
+        j_obj_set_num(te, "duration_s", round_n(run_dur, 10.0));
+        j_obj_set_num(te, "turns", (double)(meta_long(a->meta, "turn") - turn_before));
+        j_obj_set_num(te, "model_calls", (double)(meta_long(a->meta, "model_calls") - calls_before));
+        j_obj_set_num(te, "tool_calls", (double)(meta_long(a->meta, "tool_calls") - tools_before));
+        agent_journal(a, "turn_end", te);
+    }
     char *result_path = path_join(a->log_dir, "result.md");
     char *result = xasprintf("# %s\n\n%s\n", status, summary);
     write_file_atomic(result_path, result, strlen(result), 0644);
@@ -3586,6 +3666,10 @@ int agent_run_headless(Agent *a, char **status_out, char **summary_out) {
     char *sum_short = utf8_truncate_dup(summary, 2000);
     j_obj_set_str(f, "summary", sum_short);
     free(sum_short);
+    j_obj_set_num(f, "duration_s", round_n(run_dur, 10.0));
+    j_obj_set_num(f, "turns", (double)(meta_long(a->meta, "turn") - turn_before));
+    j_obj_set_num(f, "model_calls", (double)(meta_long(a->meta, "model_calls") - calls_before));
+    j_obj_set_num(f, "tool_calls", (double)(meta_long(a->meta, "tool_calls") - tools_before));
     agent_journal(a, "finish", f);
     agent_save_transcript(a, 1);
     agent_save_meta(a);

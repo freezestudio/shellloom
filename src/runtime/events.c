@@ -122,6 +122,12 @@ static void add_usage_fields(Json *o, const Json *meta) {
     j_obj_set_num(o, "reasoning_tokens", j_get_num(meta, "reasoning_tokens", 0));
     j_obj_set_num(o, "cost_usd", j_get_num(meta, "cost_usd", 0));
     j_obj_set_bool(o, "cost_known", j_get_bool(meta, "cost_known", 1));
+    j_obj_set_num(o, "model_latency_s", j_get_num(meta, "model_latency_s", 0));
+    j_obj_set_num(o, "last_model_latency_s", j_get_num(meta, "last_model_latency_s", 0));
+    j_obj_set_num(o, "last_first_token_s", j_get_num(meta, "last_first_token_s", -1));
+    j_obj_set_num(o, "tool_time_s", j_get_num(meta, "tool_time_s", 0));
+    j_obj_set_num(o, "tool_failures", j_get_num(meta, "tool_failures", 0));
+    j_obj_set_num(o, "compactions", j_get_num(meta, "compactions", 0));
 }
 
 static void on_usage(long turn, const Json *meta, void *ud) {

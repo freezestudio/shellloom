@@ -36,6 +36,7 @@ typedef struct {
     char *refusal_category;
     char *model;
     double latency_s;
+    double first_token_s;   /* 流式响应首个内容事件/增量的耗时，-1 表示未记录（如非流式） */
 } ModelReply;
 
 typedef struct {
