@@ -112,9 +112,11 @@ static void test_json(void) {
     free(esc);
     j_free(o);
 
-    char *compact = j_stringify_compact(j_parse("{\"a\": 1, \"b\": [true, false]}", strlen("{\"a\": 1, \"b\": [true, false]}"), NULL));
+    Json *mini = j_parse("{\"a\": 1, \"b\": [true, false]}", strlen("{\"a\": 1, \"b\": [true, false]}"), NULL);
+    char *compact = j_stringify_compact(mini);
     CHECK(compact && strcmp(compact, "{\"a\":1,\"b\":[true,false]}") == 0, "compact serialization");
     free(compact);
+    j_free(mini);
 }
 
 static void test_sha256(void) {

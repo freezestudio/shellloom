@@ -981,7 +981,7 @@ static void account_reply(Agent *a, const ModelReply *r) {
 char *agent_status_line(Agent *a) {
     Json *m = a->meta;
     long used = meta_long(m, "last_context_tokens");
-    char used_s[64], win_s[64] = "", in_s[64], cached_s[64], out_s[64], cost_s[64] = "";
+    char used_s[64], win_s[128] = "", in_s[64], cached_s[64], out_s[64], cost_s[64] = "";
     format_commas(used, used_s, sizeof(used_s));
     if (a->cfg.context_window > 0) {
         char w[64];
@@ -1248,12 +1248,24 @@ static char *read_command_output(const char *path, const char *cmd) {
     return raw;
 }
 
-static int parse_timeout(Json *args, long def) {
+static long parse_timeout(Json *args, long def) {
     Json *t = j_get(args, "timeout_s");
-    if (!t || t->type == J_NULL) return (int)def;
-    if (t->type == J_NUM) return (int)t->u.num;
-    if (t->type == J_STR) return atoi(t->u.str);
-    return (int)def;
+    if (!t || t->type == J_NULL) return def;
+    if (t->type == J_NUM) {
+        double v = t->u.num;
+        if (!isfinite(v)) return -1;
+        if (v > 2147483647.0) return 2147483647L;
+        if (v < -2147483647.0) return -2147483647L;
+        return (long)v;
+    }
+    if (t->type == J_STR && t->u.str) {
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(t->u.str, &end, 10);
+        if (end == t->u.str || errno == ERANGE) return -1;
+        return v;
+    }
+    return def;
 }
 
 /* ------------------------------------------------------------------ 可选上下文压缩 */
@@ -1487,7 +1499,9 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     tmp.reasoning_effort = (char *)"high";
     long cap = a->cfg.max_output_tokens > 0 && a->cfg.max_output_tokens < 16384 ? a->cfg.max_output_tokens : 16384;
     if (a->cfg.context_window > 0) {
-        long room = a->cfg.context_window - compact_estimate(a->items) - compact_estimate(j_str(system)) - 1024;
+        Json *sys_item = j_str(system);
+        long room = a->cfg.context_window - compact_estimate(a->items) - compact_estimate(sys_item) - 1024;
+        j_free(sys_item);
         if (room < cap) cap = room;
     }
     if (cap < 256) cap = 256;
@@ -1499,6 +1513,7 @@ static int agent_compact(Agent *a, int force, const char *reason) {
     Json *tools = j_arr();
     ModelReply reply;
     ProviderError err;
+    memset(&reply, 0, sizeof(reply));
     memset(&err, 0, sizeof(err));
     err.retry_after = -1;
     const char *cred_kind = "none";
@@ -2680,6 +2695,7 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
     }
     free(cred_err);
     while (1) {
+        model_reply_free(reply);
         if (sl_cancel) {
             model_error_aborted(last_err);
             free(token);
@@ -2835,7 +2851,7 @@ static int budget_stop(Agent *a, char **status, char **summary) {
 }
 
 static char *context_full_text(Agent *a) {
-    char win[64] = "";
+    char win[128] = "";
     if (a->cfg.context_window > 0) {
         char w[64];
         format_commas(a->cfg.context_window, w, sizeof(w));
@@ -3815,6 +3831,7 @@ char *agent_suggest_next_question(Agent *a, char **err_out) {
     free(cred_err);
     ModelReply reply;
     ProviderError err;
+    memset(&reply, 0, sizeof(reply));
     memset(&err, 0, sizeof(err));
     err.retry_after = -1;
     http_set_cancel_check(cancel_check);

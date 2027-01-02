@@ -910,8 +910,8 @@ static int cmd_mcp(int argc, char **argv) {
                 for (int i = cmd_start + 1; i < argc; i++) j_arr_push(args, j_str(argv[i]));
                 j_obj_set(spec, "args", args);
                 if (j_len(env) > 0) j_obj_set(spec, "env", j_dup(env));
-                if (persistent) j_obj_set_bool(spec, "persistent", 1);
             }
+            if (persistent) j_obj_set_bool(spec, "persistent", 1);
             Json *servers = j_get(settings, "mcp_servers");
             if (!servers || servers->type != J_OBJ) {
                 servers = j_obj();
@@ -1434,9 +1434,35 @@ static int cmd_doctor(void) {
     printf("[%s] profile directory writable: %s\n", ok ? "ok" : "FAIL", home);
     if (!ok) problems++;
     free(probe);
-    Json *settings = settings_read();
-    printf("[ok] settings readable: %s/config.json\n", home);
-    {
+    char *settings_file = path_join(home, "config.json");
+    Json *settings = NULL;
+    int settings_ok = 1;
+    if (file_exists(settings_file)) {
+        size_t slen = 0;
+        char *raw = read_file(settings_file, &slen);
+        char *perr = NULL;
+        Json *parsed = raw ? j_parse(raw, slen, &perr) : NULL;
+        free(raw);
+        if (!parsed) {
+            printf("[FAIL] settings readable: %s%s%s\n", settings_file,
+                   perr ? ": " : "", perr ? perr : "could not read file");
+            problems++;
+            settings_ok = 0;
+        } else if (parsed->type != J_OBJ) {
+            printf("[FAIL] settings readable: %s: top-level value must be an object\n", settings_file);
+            problems++;
+            j_free(parsed);
+            settings_ok = 0;
+        } else {
+            settings = parsed;
+            printf("[ok] settings readable: %s\n", settings_file);
+        }
+        free(perr);
+    } else {
+        settings = j_obj();
+        printf("[ok] settings readable: %s\n", settings_file);
+    }
+    if (settings_ok && settings) {
         SchemaErrors errs;
         schema_errors_init(&errs);
         if (config_validate_settings(settings, &errs)) {
@@ -1452,6 +1478,7 @@ static int cmd_doctor(void) {
         schema_errors_free(&errs);
     }
     j_free(settings);
+    free(settings_file);
     char *argv_bash[] = {"bash", "-lc", "echo ok", NULL};
     char *out = NULL;
     int rc = run_capture(argv_bash, NULL, &out, NULL);
@@ -2789,10 +2816,10 @@ int main(int argc, char **argv) {
     int npos = 0;
     for (int i = start; i < argc; i++) {
         const char *arg = argv[i];
-        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) { print_help(stdout); return 0; }
-        if (strcmp(arg, "--version") == 0) { printf("%s %s\n", SL_NAME, SL_VERSION); return 0; }
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) { print_help(stdout); j_free(ov); free(pos); return 0; }
+        if (strcmp(arg, "--version") == 0) { printf("%s %s\n", SL_NAME, SL_VERSION); j_free(ov); free(pos); return 0; }
         if (strcmp(arg, "-p") == 0 || strcmp(arg, "--print") == 0) {
-            if (i + 1 >= argc) { fprintf(stderr, "%s needs a task\n", arg); return 2; }
+            if (i + 1 >= argc) { fprintf(stderr, "%s needs a task\n", arg); j_free(ov); free(pos); return 2; }
             has_print = 1;
             print_task = argv[++i];
         } else if (strcmp(arg, "-c") == 0 || strcmp(arg, "--continue") == 0) {
@@ -2804,7 +2831,7 @@ int main(int argc, char **argv) {
             has_resume = 1;
             resume_id = arg + 9;
         } else if (strcmp(arg, "--session") == 0) {
-            if (i + 1 >= argc) { fprintf(stderr, "--session needs an ID\n"); return 2; }
+            if (i + 1 >= argc) { fprintf(stderr, "--session needs an ID\n"); j_free(ov); free(pos); return 2; }
             has_resume = 1;
             resume_id = argv[++i];
         } else if (strcmp(arg, "--fork") == 0 || strcmp(arg, "--fork-session") == 0) {
@@ -2812,7 +2839,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--json") == 0) {
             json_mode = 1;
         } else if (strcmp(arg, "--profile") == 0) {
-            if (i + 1 >= argc) { fprintf(stderr, "--profile needs a name\n"); return 2; }
+            if (i + 1 >= argc) { fprintf(stderr, "--profile needs a name\n"); j_free(ov); free(pos); return 2; }
             profile_arg = argv[++i];
         } else if (starts_with(arg, "--profile=")) {
             profile_arg = arg + 10;
@@ -2823,14 +2850,14 @@ int main(int argc, char **argv) {
             worktree_branch = arg + 11;
             if (!*worktree_branch) {
                 fprintf(stderr, "--worktree= needs a branch name (use --worktree for an automatic one)\n");
-                return 2;
+                j_free(ov); free(pos); return 2;
             }
         } else if (strcmp(arg, "--model") == 0 || strcmp(arg, "--effort") == 0 || strcmp(arg, "--provider") == 0 ||
                    strcmp(arg, "--api-base") == 0 || strcmp(arg, "--api-key-env") == 0 ||
                    strcmp(arg, "--region") == 0 || strcmp(arg, "--resource") == 0 ||
                    strcmp(arg, "--project") == 0 || strcmp(arg, "--auth") == 0 ||
                    strcmp(arg, "--remote-env") == 0) {
-            if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); return 2; }
+            if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", arg); j_free(ov); free(pos); return 2; }
             const char *val = argv[++i];
             if (strcmp(arg, "--model") == 0) override_set(ov, "model", val);
             else if (strcmp(arg, "--effort") == 0) override_set(ov, "effort", val);
@@ -2854,7 +2881,7 @@ int main(int argc, char **argv) {
         else if (starts_with(arg, "--auth=")) override_set(ov, "auth", arg + 7);
         else if (arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "Unknown option %s (see `shellloom --help`).\n", arg);
-            return 2;
+            j_free(ov); free(pos); return 2;
         } else {
             pos[npos++] = argv[i];
         }
@@ -2862,11 +2889,11 @@ int main(int argc, char **argv) {
     const char *prov_override = j_get_str(ov, "provider");
     if (prov_override && !provider_valid_name(prov_override)) {
         fprintf(stderr, "Unknown provider %s; choose openai-responses, anthropic or openai-chat.\n", prov_override);
-        return 2;
+        j_free(ov); free(pos); return 2;
     }
     if (worktree_flag && (has_resume || cont || fork_flag)) {
         fprintf(stderr, "--worktree creates a new session and cannot be combined with --resume, --continue or --fork.\n");
-        return 2;
+        j_free(ov); free(pos); return 2;
     }
     const char *wt_req = worktree_flag ? (worktree_branch ? worktree_branch : "") : NULL;
     const char *env_session = getenv("SHELLLOOM_SESSION");
@@ -2874,13 +2901,13 @@ int main(int argc, char **argv) {
                          env_session && *env_session;
     if (json_mode && !has_print && !container_mode) {
         fprintf(stderr, "--json is only supported in headless mode (with -p, or with SHELLLOOM_SESSION).\n");
-        return 2;
+        j_free(ov); free(pos); return 2;
     }
 
     char cwdbuf[PATH_MAX];
     if (!getcwd(cwdbuf, sizeof(cwdbuf))) {
         fprintf(stderr, "shellloom: cannot determine the current directory\n");
-        return 1;
+        j_free(ov); free(pos); return 1;
     }
     char resolved[PATH_MAX];
     char *cwd = xstrdup(realpath(cwdbuf, resolved) ? resolved : cwdbuf);
@@ -2903,6 +2930,7 @@ int main(int argc, char **argv) {
             int rc = headless_fail_code(json_mode, problem, 1, "invalid_session");
             free(problem);
             free(cwd);
+            j_free(ov); free(pos);
             return rc;
         }
         Agent *a = agent_new(env_session, 0);
@@ -2918,6 +2946,7 @@ int main(int argc, char **argv) {
         free(status); free(summary);
         agent_free(a);
         free(cwd);
+        j_free(ov); free(pos);
         return rc;
     }
 
@@ -2941,7 +2970,7 @@ int main(int argc, char **argv) {
                 if (has_print && json_mode) headless_fail_code(1, msg, 1, matches > 1 ? "session_not_unique" : "session_not_found");
                 else fprintf(stderr, "%s\n", msg);
                 free(msg);
-                free(cwd); return 1;
+                free(cwd); j_free(ov); free(pos); return 1;
             }
         } else {
             selected = session_for_cwd(cwd, has_print ? 0 : 1);
@@ -2949,7 +2978,7 @@ int main(int argc, char **argv) {
                 const char *msg = "No earlier session in this directory to resume.";
                 if (has_print && json_mode) headless_fail_code(1, msg, 1, "session_not_found");
                 else fprintf(stderr, "%s\n", msg);
-                free(cwd); return 1;
+                free(cwd); j_free(ov); free(pos); return 1;
             }
         }
     } else if (cont) {
@@ -2965,7 +2994,7 @@ int main(int argc, char **argv) {
             if (has_print && json_mode) headless_fail_code(1, msg, 1, "session_fork");
             else fprintf(stderr, "%s\n", msg);
             free(msg);
-            free(selected); free(cwd); return 1;
+            free(selected); free(cwd); j_free(ov); free(pos); return 1;
         }
         if (!(has_print && json_mode))
             fprintf(stderr, "Forked %s into %s.\n", path_basename(selected), path_basename(copy));

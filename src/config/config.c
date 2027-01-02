@@ -1379,13 +1379,14 @@ int settings_set_trust(const char *cwd, int trusted) {
 /* ------------------------------------------------------------------ 新会话配置 */
 
 static const char *USER_SETTING_KEYS[] = {
-    "model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
-    "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
-    "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-    "request_user_input", "next_question", "send_reasoning", "image_max_bytes", "context_window",
-    "max_output_tokens", "model_options", "service_tier", "cache_keepalive_s", "cache_keepalive_max",
-    "snapshots", "remote_env",
-    "parallel_tool_calls", NULL};
+    "model", "reasoning_effort", "reasoning_summary", "api_base", "auth", "api_key_env",
+    "stream", "prompt_cache_key", "keep_reasoning_items", "bash_timeout_s", "tool_output_max_chars",
+    "request_extra", "shell_environment_policy", "retry_budget_s", "request_max_retries",
+    "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms",
+    "compaction", "progress_updates", "request_user_input", "next_question", "send_reasoning",
+    "image_max_bytes", "context_window", "max_output_tokens", "max_turns", "max_cost_usd",
+    "pricing_per_token", "status_line", "model_options", "service_tier", "cache_keepalive_s",
+    "cache_keepalive_max", "snapshots", "remote_env", "parallel_tool_calls", NULL};
 
 static const char *PROVIDER_SETTING_KEYS[] = {
     "model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens",
@@ -1607,7 +1608,6 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     if (j_get_str(overrides, "auth")) j_obj_set_str(cfg, "auth", j_get_str(overrides, "auth"));
     else if (gw_route && j_get_str(gw_route, "auth")) j_obj_set_str(cfg, "auth", j_get_str(gw_route, "auth"));
     else if (!j_get_str(cfg, "auth")) j_obj_set_str(cfg, "auth", "auto");
-    j_obj_set_null(cfg, "retry_budget_s");
     if (gw) {
         j_obj_set(cfg, "gateway", j_dup(gw));
         Json *racc = j_get(gw_route, "accounts");
@@ -1624,10 +1624,10 @@ Json *config_new_session_json(const char *cwd, int interactive, const Json *sett
     }
     if (!j_get(settings, "progress_updates") && !interactive) j_obj_set_bool(cfg, "progress_updates", 0);
     if (!j_get(cfg, "request_user_input")) j_obj_set_bool(cfg, "request_user_input", 0);
-    j_obj_set_bool(cfg, "stream", 1);
-    j_obj_set_bool(cfg, "prompt_cache_key", 1);
+    if (!j_get(cfg, "stream")) j_obj_set_bool(cfg, "stream", 1);
+    if (!j_get(cfg, "prompt_cache_key")) j_obj_set_bool(cfg, "prompt_cache_key", 1);
     if (!j_get(cfg, "parallel_tool_calls")) j_obj_set_bool(cfg, "parallel_tool_calls", 1);
-    j_obj_set_bool(cfg, "keep_reasoning_items", 1);
+    if (!j_get(cfg, "keep_reasoning_items")) j_obj_set_bool(cfg, "keep_reasoning_items", 1);
     if (!j_get(cfg, "status_line")) j_obj_set_bool(cfg, "status_line", 1);
     if (!j_get(cfg, "bash_timeout_s")) j_obj_set_num(cfg, "bash_timeout_s", 120);
     if (!j_get(cfg, "tool_output_max_chars")) j_obj_set_num(cfg, "tool_output_max_chars", 40000);

@@ -336,7 +336,8 @@ static int acp_open_session(Json *id, const Json *params, int load) {
         }
         s->id = xstrdup(path_basename(dir));
         s->dir = xstrdup(dir);
-        s->a = agent_new(dir, 1);
+        free(dir);
+        s->a = agent_new(s->dir, 1);
         agent_start(s->a);
     }
     AcpSession *slot = acp_add_session(s);
@@ -380,7 +381,10 @@ static void acp_replay(AcpSession *s) {
             }
             sb_free(&text);
         } else if (type && strcmp(type, "function_call") == 0) {
-            acp_tool_start(j_get_str(it, "name"), j_get(it, "arguments"), NULL, s);
+            const char *args_s = j_get_str(it, "arguments");
+            Json *args = args_s ? j_parse(args_s, strlen(args_s), NULL) : NULL;
+            acp_tool_start(j_get_str(it, "name"), args && args->type == J_OBJ ? args : NULL, NULL, s);
+            j_free(args);
         } else if (type && strcmp(type, "function_call_output") == 0) {
             acp_tool_end("bash", NULL, j_get_str(it, "output"), s);
         }
@@ -558,8 +562,8 @@ static int acp_dispatch_line(const char *line, size_t len) {
     Json *id_present = j_get(msg, "id");
     Json *id = id_present;
     if (!jsonrpc || strcmp(jsonrpc, "2.0") != 0 || !method || !*method) {
+        acp_reply_error(NULL, -32600, "Invalid request");
         j_free(msg);
-        acp_reply_error(id, -32600, "Invalid request");
         return -1;
     }
     int is_notification = id_present == NULL;

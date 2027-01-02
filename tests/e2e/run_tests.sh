@@ -1158,7 +1158,7 @@ stop_server
 # ------------------------------------------------------------------ 22h. Web UI（仅本机 HTTP + SSE）
 new_case web_ui basic
 printf '{"model":"fake-model","api_base":"http://127.0.0.1:%s/v1","api_key_env":"OPENAI_API_KEY"}\n' "$PORT" > "$HOME_DIR/config.json"
-( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+( cd "$WORK" && exec env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
     "$BIN" web --no-open --json > "$CASE/web.out" 2> "$CASE/web.err" ) &
 WEB_PID=$!
 i=0
@@ -1205,7 +1205,7 @@ stop_server
 # ------------------------------------------------------------------ 22h1. Web UI 后续问题建议（next_question）
 new_case web_suggestion suggest_once
 printf '{"model":"fake-model","api_base":"http://127.0.0.1:%s/v1","api_key_env":"OPENAI_API_KEY","next_question":true}\n' "$PORT" > "$HOME_DIR/config.json"
-( cd "$WORK" && env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
+( cd "$WORK" && exec env SHELLLOOM_HOME="$HOME_DIR" SHELLLOOM_NO_CATALOG_SYNC=1 OPENAI_API_KEY=dummy SHELLLOOM_RETRY_BASE_MS=2 \
     "$BIN" web --no-open --json > "$CASE/web.out" 2> "$CASE/web.err" ) &
 WEB_PID=$!
 i=0
@@ -1860,6 +1860,7 @@ fi
 if command -v git >/dev/null 2>&1; then
     new_case worktree_headless basic
     git -C "$WORK" init -q
+    git -C "$WORK" symbolic-ref HEAD refs/heads/main
     git -C "$WORK" config user.email test@example.com
     git -C "$WORK" config user.name Test
     printf 'base\n' > "$WORK/base.txt"
@@ -1891,6 +1892,7 @@ if command -v git >/dev/null 2>&1; then
 
     new_case worktree_cli basic
     git -C "$WORK" init -q
+    git -C "$WORK" symbolic-ref HEAD refs/heads/main
     git -C "$WORK" config user.email test@example.com
     git -C "$WORK" config user.name Test
     printf 'base\n' > "$WORK/base.txt"
@@ -1924,6 +1926,7 @@ if command -v git >/dev/null 2>&1; then
 
     new_case worktree_conflict final_only
     git -C "$WORK" init -q
+    git -C "$WORK" symbolic-ref HEAD refs/heads/main
     git -C "$WORK" config user.email test@example.com
     git -C "$WORK" config user.name Test
     printf 'base\n' > "$WORK/base.txt"
@@ -1945,6 +1948,7 @@ if command -v git >/dev/null 2>&1; then
 
     new_case worktree_repl basic
     git -C "$WORK" init -q
+    git -C "$WORK" symbolic-ref HEAD refs/heads/main
     git -C "$WORK" config user.email test@example.com
     git -C "$WORK" config user.name Test
     printf 'base\n' > "$WORK/base.txt"
@@ -1971,6 +1975,7 @@ if command -v git >/dev/null 2>&1; then
     check_ne "$RC" "0" "worktree outside git repo fails"
     check_has "$(cat "$CASE/stderr")" "Not inside a Git repository" "worktree outside git repo message"
     git -C "$WORK" init -q
+    git -C "$WORK" symbolic-ref HEAD refs/heads/main
     git -C "$WORK" config user.email test@example.com
     git -C "$WORK" config user.name Test
     printf 'base\n' > "$WORK/base.txt"

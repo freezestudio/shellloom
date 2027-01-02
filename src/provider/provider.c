@@ -1464,7 +1464,12 @@ static Json *chat_content_from_canonical(const Json *content) {
             if (t && (strcmp(t, "input_image") == 0 || strcmp(t, "image_url") == 0 || strcmp(t, "image") == 0)) has_image = 1;
         }
     }
-    if (!has_image) return j_str(content_plain(content));
+    if (!has_image) {
+        char *plain = content_plain(content);
+        Json *out = j_str(plain);
+        free(plain);
+        return out;
+    }
     Json *parts = j_arr();
     for (size_t i = 0; i < content->u.arr.len; i++) {
         Json *p = content->u.arr.items[i];
@@ -2093,6 +2098,7 @@ static void chat_consume_json(const Json *resp, ModelReply *out) {
             const char *name = (fn && fn->type == J_OBJ) ? j_get_str(fn, "name") : NULL;
             const char *args = (fn && fn->type == J_OBJ) ? j_get_str(fn, "arguments") : NULL;
             int s = chat_new_slot(&tmp, 1, (int)i, id);
+            free(tmp.slots[s].name);
             tmp.slots[s].name = xstrdup(name ? name : "");
             if (args) sb_add(&tmp.slots[s].args, args);
         }

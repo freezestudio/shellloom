@@ -203,14 +203,25 @@ static char *form_encode_pairs(const char *const *keys, const char *const *vals,
 }
 
 static void oauth_http_reply(int fd, int status, const char *body) {
-    char resp[1024];
+    char html[1024];
+    int hn = snprintf(html, sizeof(html), "<html><body><p>%s</p></body></html>\n", body);
+    if (hn < 0) return;
+    size_t html_len = (size_t)hn < sizeof(html) ? (size_t)hn : sizeof(html) - 1;
+    char resp[1400];
     const char *reason = status == 200 ? "OK" : (status == 400 ? "Bad Request" : "Not Found");
     int n = snprintf(resp, sizeof(resp),
                      "HTTP/1.1 %d %s\r\nContent-Type: text/html; charset=utf-8\r\n"
-                     "Content-Length: %zu\r\nConnection: close\r\n\r\n"
-                     "<html><body><p>%s</p></body></html>\n",
-                     status, reason, strlen(body), body);
-    if (n > 0) { ssize_t w = write(fd, resp, (size_t)n); (void)w; }
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%.*s",
+                     status, reason, html_len, (int)html_len, html);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(resp) ? (size_t)n : sizeof(resp) - 1;
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(fd, resp + off, len - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+    }
 }
 
 static char *expand_env_str(const char *s) {

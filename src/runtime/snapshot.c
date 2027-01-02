@@ -343,6 +343,9 @@ int snapshot_undo(const char *session_dir, const char *workdir, int force, long 
     Json *last = j_arr_get(entries, j_len(entries) - 1);
     const char *commit = last && last->type == J_OBJ ? j_get_str(last, "commit") : NULL;
     const char *label = last && last->type == J_OBJ ? j_get_str(last, "label") : "";
+    char label_buf[256];
+    snprintf(label_buf, sizeof(label_buf), "%s", label ? label : "");
+    const char *label_safe = label_buf;
     const char *after = last && last->type == J_OBJ ? j_get_str(last, "after") : NULL;
     Json *iv = last && last->type == J_OBJ ? j_get(last, "items") : NULL;
     long stored_items = (iv && iv->type == J_NUM && iv->u.num >= 0) ? (long)iv->u.num : -1;
@@ -429,12 +432,12 @@ int snapshot_undo(const char *session_dir, const char *workdir, int force, long 
     free(diffout);
     if (had_entry) *had_entry = 1;
     if (items_out) *items_out = stored_items;
-    if (label_out) *label_out = xstrdup(label ? label : "");
+    if (label_out) *label_out = xstrdup(label_safe);
     if (nchanges == 0) {
         snap_drop_last(entries);
         snap_save_entries(session_dir, entries);
         char *sum = xasprintf("No file changes since before \"%.200s\". /undo again to go further back.",
-                              (label && *label) ? label : "your message");
+                              (label_safe[0]) ? label_safe : "your message");
         if (summary_out) *summary_out = sum;
         else free(sum);
         snap_changes_free(changes, nchanges);
@@ -499,7 +502,7 @@ int snapshot_undo(const char *session_dir, const char *workdir, int force, long 
     StrBuf sb;
     sb_init(&sb);
     sb_addf(&sb, "Undone: %d file(s) restored to before \"%.200s\"", nchanges,
-            (label && *label) ? label : "your message");
+            (label_safe[0]) ? label_safe : "your message");
     int shown = 0;
     for (int i = 0; i < nchanges && shown < 12; i++) {
         sb_add(&sb, shown == 0 ? ": " : ", ");

@@ -258,6 +258,7 @@ static char *web_session_title(const char *dir) {
             if (kind && strcmp(kind, "user") == 0 && text && *text) {
                 const char *body = session_strip_context_prefix(text);
                 char *trim = trim_dup(body);
+                if (!*trim) { free(trim); j_free(rec); continue; }
                 title = utf8_truncate_dup(trim, 80);
                 free(trim);
                 j_free(rec);
@@ -585,7 +586,7 @@ static void handle_sessions_list(int fd, const char *query) {
 
 static void handle_session_create(int fd, const char *body, size_t blen) {
     Json *b = body && blen ? j_parse(body, blen, NULL) : j_obj();
-    if (b && b->type != J_OBJ) {
+    if (!b || b->type != J_OBJ) {
         j_free(b);
         error_reply(fd, 400, "Request body must be a JSON object.");
         return;
@@ -659,11 +660,14 @@ static void handle_prompt(int fd, const char *id, const char *body, size_t blen)
         return;
     }
     const char *text = j_get_str(b, "text");
-    if (!text || !*text) {
+    char *text_trim = text ? trim_dup(text) : xstrdup("");
+    if (!text || !text_trim[0]) {
+        free(text_trim);
         j_free(b);
         error_reply(fd, 400, "Message text is required.");
         return;
     }
+    free(text_trim);
     Agent *a = web_agent(id, NULL);
     if (!a) {
         j_free(b);
@@ -800,6 +804,16 @@ static void handle_profile(int fd, const char *id, const char *body, size_t blen
     }
     if (!id || !*id) {
         /* 仅切换全局 active_profile（新会话使用） */
+        Json *settings = settings_read();
+        char *verr = NULL;
+        if (config_profile_merge_settings(settings, name, &verr) != 0) {
+            error_reply(fd, 400, verr ? verr : "Unknown profile.");
+            free(verr);
+            j_free(settings);
+            j_free(b);
+            return;
+        }
+        j_free(settings);
         int rc = config_set_active_profile(name);
         j_free(b);
         if (rc != 0) error_reply(fd, 500, "Could not write settings.");

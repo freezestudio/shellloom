@@ -188,7 +188,7 @@ char **session_list_all(int *count) {
         }
         closedir(d);
     }
-    qsort(arr, (size_t)n, sizeof(char *), cmp_str_desc);
+    if (n > 1) qsort(arr, (size_t)n, sizeof(char *), cmp_str_desc);
     free(root);
     if (count) *count = n;
     return arr;

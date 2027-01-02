@@ -937,9 +937,11 @@ static void rpc_dispatch(Rpc *r, Json *cmd, Json *id) {
         const char *command = j_get_str(cmd, "command_text");
         if (!command) command = j_get_str(cmd, "cmd");
         if (!command && type_act) command = j_get_str(cmd, "command");
-        if (!command && !type_act) {
-            /* 旧写法：{"command":"bash","args":...} */
-            command = j_get_str(cmd, "command_text");
+        if (!command) {
+            /* 兼容旧写法：{"command":"bash","args":{"command":"..."}} 或 args 为字符串 */
+            Json *a = j_get(cmd, "args");
+            if (a && a->type == J_OBJ) command = j_get_str(a, "command");
+            else if (a && a->type == J_STR) command = a->u.str;
         }
         if (!command || !*command) { rpc_error(r, id, "bash", "bash needs `command` (use {\"type\":\"bash\",\"command\":\"...\"})"); return; }
         long timeout = (long)j_get_num(cmd, "timeout_s", 120);

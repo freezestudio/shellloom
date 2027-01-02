@@ -2318,12 +2318,18 @@ static void render_footer(Tui *t, Row *r) {
         const char *frames = spinner_frames();
         /* 每一帧按 100ms 计算 */
         int fi = (int)((now - t->phase_started) * 10.0) % 10;
-        long fbytes = 0;
-        for (int i = 0; i < fi; i++) fbytes += (long)utf8_next_cp(frames, strlen(frames), (size_t)fbytes);
+        size_t flen = strlen(frames);
+        size_t fbytes = 0;
+        for (int i = 0; i < fi; i++) {
+            size_t next = utf8_next_cp(frames, flen, fbytes);
+            if (next <= fbytes) break;
+            fbytes = next;
+        }
         char spin[8] = {0};
-        size_t sl = utf8_next_cp(frames, strlen(frames), (size_t)fbytes) - (size_t)fbytes;
+        size_t sl = fbytes < flen ? utf8_next_cp(frames, flen, fbytes) - fbytes : 0;
         if (sl >= sizeof(spin)) sl = sizeof(spin) - 1;
-        memcpy(spin, frames + fbytes, sl);
+        if (fbytes + sl > flen) sl = flen > fbytes ? flen - fbytes : 0;
+        if (sl) memcpy(spin, frames + fbytes, sl);
         char el[32];
         fmt_elapsed(now - t->turn_started, el, sizeof(el));
         if (t->running_tool[0])
@@ -4215,12 +4221,12 @@ static void tui_model_picker(Tui *t) {
         input_set(t, "/model ");
         t->dirty = 1;
     }
-    free_string_array(items, n);
+    free_string_array(items, n + 1);
 }
 
 static void tui_effort_picker(Tui *t) {
     char *levels_s = config_model_efforts(&t->a->cfg, t->a->cfg.model);
-    char *items[10];
+    char **items = xcalloc(10, sizeof(char *));
     int n = 0;
     if (levels_s && *levels_s) {
         char *copy = xstrdup(levels_s);
