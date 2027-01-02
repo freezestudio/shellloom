@@ -1628,9 +1628,13 @@ static int trace_timeline(const char *dir) {
                 if (st && *st) sb_addf(&sb, "  status=%s", st);
             }
         } else if (strcmp(kind, "model_retry") == 0) {
-            sb_addf(&sb, "retry  %ld/%ld  wait %.2fs",
-                    (long)j_get_num(rec, "attempt", 0), (long)j_get_num(rec, "max_attempts", 0),
-                    j_get_num(rec, "wait_s", 0));
+            long max_attempts = (long)j_get_num(rec, "max_attempts", 0);
+            if (max_attempts > 0)
+                sb_addf(&sb, "retry  %ld/%ld  wait %.2fs", (long)j_get_num(rec, "attempt", 0), max_attempts,
+                        j_get_num(rec, "wait_s", 0));
+            else
+                sb_addf(&sb, "retry  %ld/∞  wait %.2fs", (long)j_get_num(rec, "attempt", 0),
+                        j_get_num(rec, "wait_s", 0));
             const char *reason = j_get_str(rec, "reason");
             if (reason && *reason) sb_addf(&sb, "  %s", reason);
             Json *st = j_get(rec, "status");

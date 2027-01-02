@@ -42,10 +42,10 @@ make clean         # 删除 build/ 及旧布局遗留产物
 ```text
 120 checks, 0 failures
 
-passed: 958, failed: 0
+passed: 971, failed: 0
 ```
 
-> 有 `python3` 时端到端测试包含真实 PTY 与 MCP OAuth 用例，共 958 项；没有 `python3` 时跳过这两项，为 956 项。
+> 有 `python3` 时端到端测试包含真实 PTY 与 MCP OAuth 用例，共 971 项；没有 `python3` 时跳过这两项，为 969 项。
 
 教程自带的两个离线示例可以单独验证：
 

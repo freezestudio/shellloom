@@ -289,7 +289,7 @@ function handleEvent(ev, w, st) {
     st.tool = null;
   } else if (ev.type === 'retry') {
     const body = w.querySelector('.body');
-    body.textContent += '\n[retry ' + ev.attempt + '/' + ev.max + ' in ' + ev.wait_s + 's: ' + (ev.reason || '') + ']\n';
+    body.textContent += '\n[retry ' + ev.attempt + '/' + (ev.max > 0 ? ev.max : '∞') + ' in ' + ev.wait_s + 's: ' + (ev.reason || '') + ']\n';
   } else if (ev.type === 'done') {
     if (ev.status && ev.status !== 'replied' && ev.status !== 'done') {
       const e = document.createElement('div'); e.className = 'note err'; e.textContent = '[' + ev.status + '] ' + (ev.summary || '');

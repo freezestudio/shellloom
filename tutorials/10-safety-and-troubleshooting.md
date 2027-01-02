@@ -34,7 +34,6 @@
 | 交互输入图片依赖路径或系统剪贴板工具 | 输入或粘贴本地图片路径会自动冻结为附件；`Ctrl-V` 需要 macOS 的 `pngpaste`/`osascript` 或 Linux 的 `wl-paste`/`xclip`，也可手工在 transcript 中加入 `input_image` 条目 |
 | 原生 Windows 不支持 | 需要 macOS 或 Linux |
 | transcript 为规范 Responses 格式 | 上游 FreeHand 的会话目录不能直接读取 |
-| `unbounded_connection_retries` 已解析但当前未生效 | 连接重试仍受 `request_max_retries` / `stream_max_retries` 限制 |
 | 工具输出按字节上限截断 | 截断会回退到 UTF-8 字符边界，不切断多字节字符；完整输出在 `log/outputs/` |
 
 更完整的“与上游 FreeHand 的差异”对照见 [根 README](../README.md)。

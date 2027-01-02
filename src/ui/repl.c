@@ -107,7 +107,10 @@ static void ui_tool_end(const char *name, const Json *args, const char *result, 
 static void ui_retry(const char *reason, double wait_s, int attempt, int max_attempts, void *ud) {
     (void)ud;
     ui_ensure_nl((ReplUi *)ud);
-    fprintf(stdout, "[retry %d/%d in %.1fs: %s]\n", attempt, max_attempts, wait_s, reason ? reason : "");
+    if (max_attempts > 0)
+        fprintf(stdout, "[retry %d/%d in %.1fs: %s]\n", attempt, max_attempts, wait_s, reason ? reason : "");
+    else
+        fprintf(stdout, "[retry %d/∞ in %.1fs: %s]\n", attempt, wait_s, reason ? reason : "");
     fflush(stdout);
     ((ReplUi *)ud)->at_line_start = 1;
 }

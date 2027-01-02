@@ -299,6 +299,35 @@ for SCEN in retry_429 retry_500 stream_fail_once; do
     stop_server
 done
 
+# 7b. 网络连接失败：默认无界重试，可关闭或受 retry_budget_s 限制
+new_case network_unbounded drop_many
+printf '{"request_max_retries":1,"stream_max_retries":1}' > "$HOME_DIR/config.json"
+run_resp "retry network"
+check_eq "$RC" "0" "network unbounded exit code"
+check_file_eq "$CASE/stdout" "Recovered from dropped connections." "network unbounded recovers past retry limits"
+check_eq "$(req_count "$REQLOG")" "5" "network unbounded kept retrying past limit"
+check_file_has "$(sd)/log/journal.jsonl" '"reason":"Empty reply from server"' "network unbounded journal records connection failure"
+check_file_has "$(sd)/log/journal.jsonl" '"unbounded":true' "network unbounded journal marks unbounded retry"
+check_file_has "$(sd)/log/journal.jsonl" '"max_attempts":0' "network unbounded journal has no fixed max"
+stop_server
+
+new_case network_bounded drop_many
+printf '{"request_max_retries":1,"stream_max_retries":1,"unbounded_connection_retries":false}' > "$HOME_DIR/config.json"
+run_resp "retry network"
+check_eq "$RC" "1" "network bounded exit code"
+check_has "$(cat "$CASE/stderr")" "No answer from 127.0.0.1" "network bounded reports connection failure"
+check_eq "$(req_count "$REQLOG")" "2" "network bounded stops after retry limit"
+check_eq "$(grep -c '"kind":"model_retry"' "$(sd)/log/journal.jsonl")" "1" "network bounded journal has one retry"
+stop_server
+
+new_case network_budget drop_many
+printf '{"request_max_retries":1,"stream_max_retries":1,"retry_budget_s":0.0035}' > "$HOME_DIR/config.json"
+run_resp "retry network"
+check_eq "$RC" "1" "network budget exit code"
+check_eq "$(req_count "$REQLOG")" "2" "network budget caps connection retries"
+check_eq "$(grep -c '"kind":"model_retry"' "$(sd)/log/journal.jsonl")" "1" "network budget journal has one retry"
+stop_server
+
 # ------------------------------------------------------------------ 8. 分类器拒绝
 new_case refusal refusal
 run_resp "something disallowed"

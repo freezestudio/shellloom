@@ -564,6 +564,7 @@ static void handle(int fd, const char *req, size_t reqlen) {
     body = body ? body + 4 : req + reqlen;
     g_count++;
     log_request(req, reqlen);
+    if (strcmp(g_scenario, "drop_many") == 0 && g_count <= 4) return;
     {
         const char *hp = strstr(req, "\r\nHost: ");
         if (hp) {
@@ -746,6 +747,8 @@ static void handle(int fd, const char *req, size_t reqlen) {
     } else if (strcmp(g_scenario, "retry_500") == 0) {
         if (g_count == 1) send_json(fd, 500, NULL, "{\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}");
         else responses_final(fd, "Recovered from 500.");
+    } else if (strcmp(g_scenario, "drop_many") == 0) {
+        responses_final(fd, "Recovered from dropped connections.");
     } else if (strcmp(g_scenario, "stream_fail_once") == 0) {
         if (g_count == 1) responses_stream_fail_once(fd);
         else responses_final(fd, "Recovered from a failed stream.");

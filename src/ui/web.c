@@ -457,6 +457,7 @@ static void web_cb_retry(const char *reason, double wait_s, int attempt, int max
     j_obj_set_num(o, "wait_s", wait_s);
     j_obj_set_num(o, "attempt", attempt);
     j_obj_set_num(o, "max", max_attempts);
+    if (max_attempts <= 0) j_obj_set_bool(o, "unbounded", 1);
     sse_emit(ws, o);
     j_free(o);
 }

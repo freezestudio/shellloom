@@ -110,6 +110,7 @@ static void on_retry(const char *reason, double wait_s, int attempt, int max_att
     j_obj_set_num(o, "wait_s", wait_s);
     j_obj_set_num(o, "attempt", (double)attempt);
     j_obj_set_num(o, "max_attempts", (double)max_attempts);
+    if (max_attempts <= 0) j_obj_set_bool(o, "unbounded", 1);
     emit(o);
 }
 

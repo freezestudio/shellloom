@@ -133,7 +133,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 
 | 情况 | 是否重试 |
 |---|---|
-| 连接失败/网络错误/流提前中断/流内失败（非致命码） | 是，直到上限 |
+| 连接失败/网络错误/流提前中断/流内失败（非致命码） | 是；网络错误默认无界重试（`unbounded_connection_retries`），其余直到上限 |
 | 408、409 | 是，直到上限 |
 | 429 | 仅当错误码是限流类（如 `rate_limit_exceeded`/`rate_limit_error`）或带 `Retry-After` 时重试 |
 | 5xx | 是，直到 `request_max_retries` |
@@ -143,7 +143,7 @@ transcript 的规范 items + prompt.md（已展开占位符） + 工具 schema
 
 等待时间：优先 `Retry-After`；否则指数退避 `0.2s × 2^attempt`，带 0.9–1.1 抖动（上限指数 6）。测试用 `SHELLLOOM_RETRY_BASE_MS=2` 把基数降到 2ms。可选 `retry_budget_s` 限制单次模型调用累计等待时间。
 
-> 说明：`unbounded_connection_retries` 字段会被读写保存，但当前 `call_model()` 的连接重试仍受上述重试上限约束。
+网络错误（连接失败、超时、空响应等）在 `unbounded_connection_retries` 为 true（默认）时不受重试次数上限约束，会一直退避重试直到取消；设为 false 时与其它可重试错误一样受上述上限约束。`retry_budget_s` 仍然是对累计等待时间（不含请求耗时）的额外上限。无界重试在 journal 中记录 `"unbounded": true` 与 `"max_attempts": 0`。
 
 ## 8. 恢复动作（在 `run_turn` 中）
 

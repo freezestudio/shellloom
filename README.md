@@ -273,7 +273,7 @@ SHELLLOOM_SESSION=/freehand shellloom
 | 循环与停止条件 | `max_turns`、`max_cost_usd`、`stopped_refusal`、`context_full`、`stopped_usage_limit`、空回复最多重试 3 次、不完整输出（`length`/`max_tokens`）继续 |
 | 上下文压缩 | 可选滚动摘要 `compaction`（阈值、reserve、keep_recent、model_overrides）；关闭时在窗口边缘或 overflow 错误时做一次兜底摘要，原始 transcript 归档到 `log/outputs/compaction-*.json` |
 | 计量 | 53 个模型价格 + 长上下文阶梯价、`pricing_per_token` 覆盖、缓存读/写 token、推理 token、provider 上报费用、状态行格式化 |
-| 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败、`retry_budget_s`、可取消退避 |
+| 重试 | 429（含 rate limit code / Retry-After）、408/409、5xx（`request_max_retries`）、流内失败与断流（`stream_max_retries`）、网络失败（默认 `unbounded_connection_retries` 持续重试直到取消）、`retry_budget_s`、可取消退避 |
 | 协议 | `openai-responses`、`anthropic`、`openai-chat`；SSE 流式与 JSON 非流式；usage 归一化；加密推理往返与 DeepSeek 纯文本 reasoning 往返；Responses 按 `input_transformations` 裁剪被服务端移除的推理条目；Anthropic adaptive thinking/`output_config.effort`/signature 往返/`cache_control`、最近消息断点与长命令 `cache_keepalive`；Chat `reasoning_content` 互操作与各厂商 effort 字段；Anthropic 工具 ID 归一化；本地图片冻结并在请求时展开 |
 | 会话 | 创建/续跑/分叉/ID 前缀匹配/按目录查找/回收站；Markdown 与 HTML 导出；会话锁；崩溃后未配对调用修复；`journal.jsonl` / `meta.json` / `result.md` |
 | 调用追踪与计时 | `~/.shellloom/trace/<id>/` 保存每个请求/响应体与哈希、上下文编辑记录；`trace [ID] [--request N] [-o FILE] [--verify] [--timeline]`；journal/meta 记录模型/首 token/工具/重试/压缩/回合耗时与失败计数（仅元数据） |
@@ -342,7 +342,7 @@ tests/
   README.md                       测试目录说明
   unit/test_unit.c                120 项单元检查
   e2e/fake_server.c               本机假模型服务（Responses / Chat / Anthropic 的 SSE 与 JSON 场景）
-  e2e/run_tests.sh                958 项端到端检查
+  e2e/run_tests.sh                971 项端到端检查
   e2e/test_mcp_oauth.py           可选的 MCP OAuth 端到端测试（需要 python3）
   e2e/test_pty.py                 可选的真实 PTY 全屏 TUI 测试（编辑/补全/多行 paste/主题/提问卡片/steer/中断；仅测试阶段使用 Python）
   fixtures/mcp_stub.sh            端到端测试用的最小 stdio MCP 服务器
@@ -362,7 +362,7 @@ tutorials/
 make test
 ```
 
-当前基线：**120 项单元检查全部通过；958 项端到端检查全部通过**（无 `python3` 时跳过 PTY 与 MCP OAuth 用例，为 956 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
+当前基线：**120 项单元检查全部通过；971 项端到端检查全部通过**（无 `python3` 时跳过 PTY 与 MCP OAuth 用例，为 969 项；无 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。端到端测试使用 `tests/e2e/fake_server.c` 构建出的 `build/tests/fake_server` 在本机回放真实协议帧，不调用任何真实模型 API，覆盖：
 
 - Responses / Chat / Anthropic 三种协议的流式与非流式基本闭环、工具调用、并行工具调用、推理/思考块往返；
 - 429、500、流内失败、空回复重试、分类器拒绝、上下文溢出、401 认证失败、超时杀进程组、非零退出码、stderr 合并；

@@ -12,7 +12,7 @@ make test
 
 1. 构建 `build/bin/shellloom`、`build/tests/fake_server`、`build/tests/test_unit`；
 2. 运行 `build/tests/test_unit`：只链接库式模块，覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断；当前 120 项检查；
-3. 运行 `tests/e2e/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 958 项检查（有 `python3` 时包含真实 PTY 与 MCP OAuth 用例，否则为 956 项）。
+3. 运行 `tests/e2e/run_tests.sh`：启动假服务逐个场景回放协议帧并断言，当前 971 项检查（有 `python3` 时包含真实 PTY 与 MCP OAuth 用例，否则为 969 项）。
 
 测试源码位于 `tests/unit/`、`tests/e2e/` 与 `tests/fixtures/`，所有产物都在 `build/` 下。单独运行：
 

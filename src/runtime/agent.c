@@ -2676,7 +2676,6 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
     if (req_retries < 0) req_retries = 0;
     if (stream_retries < 0) stream_retries = 0;
     int limit = (int)(stream_retries > req_retries ? stream_retries : req_retries);
-    if (limit < 1) limit = 1;
     int retries = 0;
     double waited = 0;
     a->last_retry_waited = 0;
@@ -2754,8 +2753,11 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
             return -1;
         }
         int retryable = 0;
+        int unbounded = 0;
         if (err.network) {
-            retryable = retries < limit;
+            /* 丢失的远程网络（含连接超时）默认一直重试，直到取消或触发 retry_budget_s。 */
+            unbounded = a->cfg.unbounded_connection_retries;
+            retryable = unbounded || retries < limit;
         } else if (err.stream_failure) {
             int fatal = 0;
             if (err.code && provider_non_retryable(err.code)) fatal = 1;
@@ -2816,12 +2818,13 @@ static int call_model(Agent *a, ModelReply *reply, ProviderError *last_err) {
             j_obj_set_str(rf, "reason", reason);
             j_obj_set_num(rf, "wait_s", round_n(delay, 10.0));
             j_obj_set_num(rf, "attempt", (double)retries);
-            j_obj_set_num(rf, "max_attempts", (double)limit);
+            j_obj_set_num(rf, "max_attempts", (double)(unbounded ? 0 : limit));
+            if (unbounded) j_obj_set_bool(rf, "unbounded", 1);
             if (!err.network && err.status > 0) j_obj_set_num(rf, "status", (double)err.status);
             if (err.code) j_obj_set_str(rf, "code", err.code);
             agent_journal(a, "model_retry", rf);
         }
-        if (a->cb.retry) a->cb.retry(reason_dup, delay, retries, limit, a->cb.ud);
+        if (a->cb.retry) a->cb.retry(reason_dup, delay, retries, unbounded ? 0 : limit, a->cb.ud);
         provider_error_free(&err);
         int slept = sleep_cancel(delay);
         free(reason_dup);

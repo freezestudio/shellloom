@@ -3992,7 +3992,9 @@ static void cb_model_call(long turn, void *ud) {
 
 static void cb_retry(const char *reason, double wait_s, int attempt, int max_attempts, void *ud) {
     Tui *t = ud;
-    char *msg = xasprintf("retry %d/%d in %.1fs: %s", attempt, max_attempts, wait_s, reason ? reason : "");
+    char *msg = max_attempts > 0
+                    ? xasprintf("retry %d/%d in %.1fs: %s", attempt, max_attempts, wait_s, reason ? reason : "")
+                    : xasprintf("retry %d/∞ in %.1fs: %s", attempt, wait_s, reason ? reason : "");
     pthread_mutex_lock(&t->mu);
     tui_add_block(t, BK_NOTICE, msg);
     snprintf(t->phase, sizeof(t->phase), "Retrying");

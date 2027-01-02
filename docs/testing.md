@@ -9,9 +9,9 @@
 | 单元测试 | `tests/unit/test_unit.c` | `make test-unit`（`build/tests/test_unit`） | 只链接 `core`、`config`、`provider`、`runtime/snapshot`、`runtime/worktree`、`integrations/mcp` 的对象（不含 CLI/UI/repl/agent/session/acp/web）；覆盖 JSON、SHA-256、价格表、配置合并、提供方辅助函数、UTF-8 安全截断 |
 | 端到端测试 | `tests/e2e/run_tests.sh` | `make test-e2e`（或直接运行脚本） | 为每个用例创建临时 `HOME` 与工作目录，启动 `build/tests/fake_server` 回放协议帧，然后断言 stdout/stderr、会话文件与请求内容 |
 | MCP OAuth 测试 | `tests/e2e/test_mcp_oauth.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 启动假服务验证资源元数据发现、动态客户端注册、PKCE 授权码回调、令牌存储权限、带 Bearer 调用、过期刷新与 `mcp logout`；缺少 `python3` 时跳过 |
-| PTY 测试 | `tests/e2e/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里用屏幕模拟器验证全屏 TUI：标题/状态栏、编辑与历史、`?` 快捷键弹窗、`/` 命令补全、`@` 文件/引号路径补全、bracketed paste 多行输入、`/theme` `/thinking` `/settings` 持久化、自定义快捷键与模糊选择器、`Ctrl-F` 搜索面板、Markdown 表格/代码、bash 实时输出、结构化提问卡片、steer 取回与 follow-up 队列、`/fork` `/new` `/tree` `/resume`、运行中插话与 Ctrl-C 中断；缺少 `python3` 时跳过该用例并在文档中记为 956 项（同时跳过 MCP OAuth 用例） |
+| PTY 测试 | `tests/e2e/test_pty.py` | 存在 `python3` 时由 `run_tests.sh` 自动执行 | 在真实伪终端里用屏幕模拟器验证全屏 TUI：标题/状态栏、编辑与历史、`?` 快捷键弹窗、`/` 命令补全、`@` 文件/引号路径补全、bracketed paste 多行输入、`/theme` `/thinking` `/settings` 持久化、自定义快捷键与模糊选择器、`Ctrl-F` 搜索面板、Markdown 表格/代码、bash 实时输出、结构化提问卡片、steer 取回与 follow-up 队列、`/fork` `/new` `/tree` `/resume`、运行中插话与 Ctrl-C 中断；缺少 `python3` 时跳过该用例并在文档中记为 969 项（同时跳过 MCP OAuth 用例） |
 
-`make test` 依次构建并运行以上全部测试；`make test-unit` / `make test-e2e` 可分开执行。所有测试源码都在 `tests/{unit,e2e,fixtures}/`，构建出的测试二进制在 `build/tests/`。`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**120 项单元检查、958 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 与 MCP OAuth 用例，端到端为 956 项；没有 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。`run_tests.sh` 默认导出 `SHELLLOOM_NO_CATALOG_SYNC=1`，避免后台模型目录同步访问外网；`catalog_auto` 用例会显式取消该变量验证后台同步。测试目录结构另见 [tests/README.md](../tests/README.md)。
+`make test` 依次构建并运行以上全部测试；`make test-unit` / `make test-e2e` 可分开执行。所有测试源码都在 `tests/{unit,e2e,fixtures}/`，构建出的测试二进制在 `build/tests/`。`.github/workflows/ci.yml` 在 push 和 pull request 上执行同样的 `make test` 与 `make tutorial-check`。当前基线：**120 项单元检查、971 项端到端检查**，全部通过（没有 `python3` 时跳过 PTY 与 MCP OAuth 用例，端到端为 969 项；没有 `git` 时额外跳过 `/undo`、`/rewind` 与 worktree 用例）。`run_tests.sh` 默认导出 `SHELLLOOM_NO_CATALOG_SYNC=1`，避免后台模型目录同步访问外网；`catalog_auto` 用例会显式取消该变量验证后台同步。测试目录结构另见 [tests/README.md](../tests/README.md)。
 
 ## 2. 假模型服务 `build/tests/fake_server`
 
@@ -46,6 +46,7 @@ curl -sN -X POST http://127.0.0.1:18765/v1/responses \
 | `prune_reasoning` | 第二次响应通过 `input_transformations` 声明移除先前的 reasoning，验证后续请求与 transcript 已裁剪 |
 | `edit_once` | 执行修改已有文件、删除文件并新建文件，用于验证 `/undo` 恢复工作目录与 `/rewind` 同时回退文件与对话 |
 | `retry_429` / `retry_500` | 第一次返回可重试错误，第二次成功 |
+| `drop_many` | 前 4 次读取请求后直接断开连接，第 5 次成功，用于验证网络错误的无界重试与可配置上限 |
 | `stream_fail_once` | 第一次流内失败，第二次成功 |
 | `refusal` | 分类器拒绝 |
 | `context_full` | 上下文溢出 |

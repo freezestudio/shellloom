@@ -202,6 +202,7 @@ static void cb_retry(const char *reason, double wait_s, int attempt, int max_att
     j_obj_set_num(o, "wait_s", wait_s);
     j_obj_set_num(o, "attempt", (double)attempt);
     j_obj_set_num(o, "max_attempts", (double)max_attempts);
+    if (max_attempts <= 0) j_obj_set_bool(o, "unbounded", 1);
     rpc_emit_event(r, o);
 }
 
@@ -1094,6 +1095,7 @@ static void rpc_dispatch(Rpc *r, Json *cmd, Json *id) {
         int enabled = j_get_bool(cmd, "enabled", 1);
         r->a->cfg.request_max_retries = enabled ? 4 : 0;
         r->a->cfg.stream_max_retries = enabled ? 5 : 0;
+        r->a->cfg.unbounded_connection_retries = enabled ? 1 : 0;
         agent_save_config(r->a);
         Json *f = j_obj();
         j_obj_set_bool(f, "enabled", enabled);
